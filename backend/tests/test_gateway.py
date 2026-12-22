@@ -1417,3 +1417,100 @@ async def test_smart_router_semantic_cache_and_prompt_hub():
             assert r_sem2.headers.get("X-OmniGate-Cache") == "HIT"
         finally:
             await client.patch("/api/plugins/semantic_cache", json={"enabled": False})
+
+
+@pytest.mark.asyncio
+async def test_cross_model_fallback_rbac_auditor_billing_csv_and_plugin_ide():
+    """Verify cross-model fallback chains, RBAC read-only auditor, CSV export, and plugin source IDE."""
+    from app.config import settings
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Cross-model fallback chain: disable all keys on chat-smart? Instead open circuit on mock keys for chat-smart?
+        # Even cleaner: configure a fallback chain "missing-primary-model -> chat-fast"
+        plugins = (await client.get("/api/plugins")).json()
+        rf = next(p for p in plugins if p["name"] == "router_fallback")
+        orig_cfg = dict(rf["config"])
+        new_cfg = dict(orig_cfg)
+        new_cfg["fallback_chains"] = ["missing-primary-model -> chat-fast"]
+        await client.patch("/api/plugins/router_fallback", json={"config": new_cfg})
+        try:
+            app_key = (await client.post("/api/keys", json={"name": "CrossFB App", "budget_cny": 10})).json()["plain_key"]
+            r_fb = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {app_key}"},
+                json={"model": "missing-primary-model", "messages": [{"role": "user", "content": "跨模型降级测试"}]},
+            )
+            assert r_fb.status_code == 200
+            assert r_fb.headers.get("X-OmniGate-Fallback") == "true"
+            assert "mock-fast" in r_fb.json()["choices"][0]["message"]["content"]
+        finally:
+            await client.patch("/api/plugins/router_fallback", json={"config": orig_cfg})
+
+        # 2. Billing CSV export returns UTF-8-BOM CSV with headers
+        r_csv = await client.get("/api/billing/export?days=30")
+        assert r_csv.status_code == 200
+        assert "text/csv" in r_csv.headers.get("content-type", "")
+        assert "Request ID" in r_csv.text
+
+        # 3. External plugin source IDE: rejects invalid syntax, accepts valid plugin & cleans up
+        r_bad_syntax = await client.put(
+            "/api/plugins/external-files/temp_test_ext.py",
+            json={"code": "def broken(:\n    pass"},
+        )
+        assert r_bad_syntax.status_code == 400
+
+        valid_src = (
+            "from app.core.plugin_engine import BasePlugin, PluginContext\n"
+            "class TempIdePlugin(BasePlugin):\n"
+            "    name = 'temp_ide_plugin'\n"
+            "    title = 'Temp IDE Plugin'\n"
+            "    default_enabled = False\n"
+            "    hooks = ['before_request']\n"
+            "    async def before_request(self, ctx: PluginContext, config: dict):\n"
+            "        return 'ok'\n"
+        )
+        r_save = await client.put("/api/plugins/external-files/temp_test_ext.py", json={"code": valid_src})
+        assert r_save.status_code == 200
+        assert any(p["name"] == "temp_ide_plugin" for p in r_save.json()["reload"]["loaded"])
+        r_del = await client.delete("/api/plugins/external-files/temp_test_ext.py")
+        assert r_del.status_code == 200
+
+    # 4. RBAC: auditor can GET /api/stats & /api/billing/export, but gets 403 on POST/PATCH/DELETE!
+    prev_auth = settings.omnigate_admin_auth_enabled
+    settings.omnigate_admin_auth_enabled = True
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_admin = await client.post(
+                "/api/auth/login",
+                json={"username": settings.omnigate_admin_user, "password": settings.omnigate_admin_password},
+            )
+            admin_hdr = {"Authorization": f"Bearer {r_admin.json()['access_token']}"}
+
+            r_u = await client.post(
+                "/api/users",
+                headers=admin_hdr,
+                json={"username": "audit_user", "password": "audit_pass_123", "role": "auditor"},
+            )
+            assert r_u.status_code == 200
+            uid = r_u.json()["id"]
+
+            r_aud_login = await client.post(
+                "/api/auth/login",
+                json={"username": "audit_user", "password": "audit_pass_123"},
+            )
+            assert r_aud_login.status_code == 200
+            assert r_aud_login.json()["role"] == "auditor"
+            aud_hdr = {"Authorization": f"Bearer {r_aud_login.json()['access_token']}"}
+
+            # Read allowed
+            assert (await client.get("/api/stats", headers=aud_hdr)).status_code == 200
+            assert (await client.get("/api/billing/export?days=7", headers=aud_hdr)).status_code == 200
+            # Write forbidden (403)
+            assert (await client.post("/api/keys", headers=aud_hdr, json={"name": "Nope", "budget_cny": 1})).status_code == 403
+            # Super-admin-only route forbidden (403)
+            assert (await client.get("/api/users", headers=aud_hdr)).status_code == 403
+
+            # Cleanup
+            assert (await client.delete(f"/api/users/{uid}", headers=admin_hdr)).status_code == 200
+    finally:
+        settings.omnigate_admin_auth_enabled = prev_auth

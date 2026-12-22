@@ -11,7 +11,7 @@ from collections import deque
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
 from app.config import settings
 
@@ -123,13 +123,32 @@ def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode((data + pad).encode("ascii"))
 
 
-def create_admin_token(username: str) -> tuple[str, int]:
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return f"pbkdf2:sha256:{base64.urlsafe_b64encode(salt).decode('ascii')}:{base64.urlsafe_b64encode(dk).decode('ascii')}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, algo, salt_b64, dk_b64 = stored_hash.split(":", 3)
+        if scheme != "pbkdf2" or algo != "sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(dk_b64.encode("ascii"))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def create_admin_token(username: str, role: str = "super_admin") -> tuple[str, int]:
     now = int(time.time())
     expires_in = max(300, int(settings.omnigate_jwt_expire_hours) * 3600)
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
         "sub": username,
-        "role": "admin",
+        "role": role,
         "iat": now,
         "exp": now + expires_in,
     }
@@ -165,13 +184,26 @@ def verify_admin_credentials(username: str, password: str) -> bool:
     return u_ok and p_ok
 
 
-async def require_admin_auth(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+async def require_admin_auth(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
     if not settings.omnigate_admin_auth_enabled:
-        return {"sub": settings.omnigate_admin_user, "role": "admin", "auth_enabled": False}
+        return {"sub": settings.omnigate_admin_user, "role": "super_admin", "auth_enabled": False}
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="需要管理员登录后才能访问控制台接口")
     token = authorization[7:].strip()
-    return verify_admin_token(token)
+    payload = verify_admin_token(token)
+    role = str(payload.get("role") or "super_admin")
+    if role == "auditor" and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+        raise HTTPException(status_code=403, detail="权限不足：只读审计员角色仅允许查看与导出，无法修改配置")
+    return payload
+
+
+async def require_super_admin(user: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
+    if settings.omnigate_admin_auth_enabled and str(user.get("role") or "") not in {"super_admin", "admin"}:
+        raise HTTPException(status_code=403, detail="权限不足：该操作仅限超级管理员执行")
+    return user
 
 
 # ==================== App Key Masking & Hashing ====================

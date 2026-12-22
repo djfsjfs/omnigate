@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timedelta, timezone
+import io
 import json
+import re
 import secrets
 import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
@@ -17,22 +21,26 @@ from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.plugin_engine import plugin_manager
-from app.core.plugin_loader import load_external_plugins
+from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
 from app.core.providers import breaker_key_for_api_key, provider_registry
 from app.core.security import (
     create_admin_token,
     decrypt_secret,
     encrypt_secret,
+    hash_password,
     is_encrypted_secret,
     login_rate_limiter,
     require_admin_auth,
+    require_super_admin,
     validate_upstream_base_url,
     verify_admin_credentials,
     verify_admin_token,
+    verify_password,
 )
 from app.db.database import get_db
 from app.db.models import (
+    AdminUser,
     AlertWebhook,
     AppModelGrant,
     AuditLog,
@@ -71,20 +79,30 @@ class AdminLoginRequest(BaseModel):
 @auth_router.get("/status")
 async def auth_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     if not settings.omnigate_admin_auth_enabled:
-        return {"auth_enabled": False, "authenticated": True, "user": settings.omnigate_admin_user}
+        return {"auth_enabled": False, "authenticated": True, "user": settings.omnigate_admin_user, "role": "super_admin"}
     if authorization and authorization.lower().startswith("bearer "):
         try:
             payload = verify_admin_token(authorization[7:].strip())
-            return {"auth_enabled": True, "authenticated": True, "user": payload.get("sub")}
+            return {
+                "auth_enabled": True,
+                "authenticated": True,
+                "user": payload.get("sub"),
+                "role": payload.get("role") or "super_admin",
+            }
         except HTTPException:
             pass
-    return {"auth_enabled": True, "authenticated": False, "user": None}
+    return {"auth_enabled": True, "authenticated": False, "user": None, "role": None}
 
 
 @auth_router.post("/login")
-async def admin_login(body: AdminLoginRequest, request: Request) -> dict[str, Any]:
+async def admin_login(
+    body: AdminLoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "unknown"
-    rate_key = f"{client_ip}:{body.username.strip().lower()}"
+    uname = body.username.strip()
+    rate_key = f"{client_ip}:{uname.lower()}"
     allowed, retry_after = login_rate_limiter.check_allowed(rate_key)
     if not allowed:
         raise HTTPException(
@@ -92,22 +110,35 @@ async def admin_login(body: AdminLoginRequest, request: Request) -> dict[str, An
             detail=f"登录失败次数过多，请在 {retry_after} 秒后重试",
             headers={"Retry-After": str(retry_after)},
         )
-    if not verify_admin_credentials(body.username, body.password):
+
+    role: str | None = None
+    db_user = (await db.execute(select(AdminUser).where(AdminUser.username == uname))).scalar_one_or_none()
+    if db_user is not None:
+        if not db_user.active:
+            raise HTTPException(status_code=403, detail="该账号已被停用，请联系超级管理员")
+        if verify_password(body.password, db_user.password_hash):
+            role = db_user.role
+    elif verify_admin_credentials(uname, body.password):
+        role = "super_admin"
+
+    if role is None:
         login_rate_limiter.record_failure(rate_key)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+
     login_rate_limiter.clear(rate_key)
-    token, expires_in = create_admin_token(body.username.strip())
+    token, expires_in = create_admin_token(uname, role=role)
     return {
         "access_token": token,
         "token_type": "bearer",
         "expires_in": expires_in,
-        "user": body.username.strip(),
+        "user": uname,
+        "role": role,
     }
 
 
 @auth_router.get("/me")
 async def admin_me(user: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
-    return {"user": user.get("sub"), "role": user.get("role", "admin")}
+    return {"user": user.get("sub"), "role": user.get("role", "super_admin")}
 
 
 # ==================== PLUGINS ====================
@@ -1294,3 +1325,221 @@ async def delete_prompt(prompt_id: int, db: AsyncSession = Depends(get_db)) -> d
     await db.delete(pt)
     await db.commit()
     return {"ok": True, "deleted_id": prompt_id}
+
+
+# ==================== BILLING CSV EXPORT ====================
+
+
+@router.get("/billing/export")
+async def export_billing_csv(
+    days: int | None = Query(default=30, ge=1, le=365),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    since = (datetime.now(timezone.utc) - timedelta(days=days)) if days else None
+    stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(5000)
+    if since is not None:
+        stmt = stmt.where(AuditLog.created_at >= since)
+    rows = (await db.execute(stmt)).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "时间(UTC)",
+            "Request ID",
+            "应用 Key(脱敏)",
+            "对外模型",
+            "命中供应商",
+            "API Key 标签",
+            "HTTP 状态",
+            "首字延迟(ms)",
+            "总耗时(ms)",
+            "输入 Tokens",
+            "输出 Tokens",
+            "费用(CNY)",
+            "标签",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
+                r.request_id,
+                _mask_app_key(r.key_value),
+                r.logical_model,
+                r.provider_name,
+                r.provider_key_label,
+                r.status_code,
+                r.ttft_ms,
+                r.total_ms,
+                r.prompt_tokens,
+                r.completion_tokens,
+                f"{r.cost_cny:.6f}",
+                r.tags,
+            ]
+        )
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    filename = f"omnigate_billing_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ==================== RBAC ADMIN USERS (SUPER_ADMIN ONLY) ====================
+
+
+class AdminUserCreateRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "developer"  # super_admin | developer | auditor
+
+
+class AdminUserUpdateRequest(BaseModel):
+    password: str | None = None
+    role: str | None = None
+    active: bool | None = None
+
+
+def _admin_user_to_dict(u: AdminUser) -> dict[str, Any]:
+    return {
+        "id": u.id,
+        "username": u.username,
+        "role": u.role,
+        "active": u.active,
+        "created_at": u.created_at.isoformat() if u.created_at else None,
+    }
+
+
+@router.get("/users", dependencies=[Depends(require_super_admin)])
+async def list_admin_users(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(AdminUser).order_by(AdminUser.id))).scalars().all()
+    return [_admin_user_to_dict(u) for u in rows]
+
+
+@router.post("/users", dependencies=[Depends(require_super_admin)])
+async def create_admin_user(body: AdminUserCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    uname = body.username.strip()
+    if len(uname) < 2:
+        raise HTTPException(status_code=400, detail="用户名长度不能少于 2 位")
+    if len(body.password) < 6:
+        raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
+    if body.role not in {"super_admin", "developer", "auditor"}:
+        raise HTTPException(status_code=400, detail="不支持的角色类型（可选 super_admin / developer / auditor）")
+    u = AdminUser(
+        username=uname,
+        password_hash=hash_password(body.password),
+        role=body.role,
+        active=True,
+    )
+    db.add(u)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"用户名已存在: {uname}") from exc
+    await db.refresh(u)
+    return _admin_user_to_dict(u)
+
+
+@router.patch("/users/{user_id}", dependencies=[Depends(require_super_admin)])
+async def update_admin_user(
+    user_id: int,
+    body: AdminUserUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    u = await db.get(AdminUser, user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    if body.role is not None:
+        if body.role not in {"super_admin", "developer", "auditor"}:
+            raise HTTPException(status_code=400, detail="不支持的角色类型")
+        u.role = body.role
+    if body.active is not None:
+        u.active = body.active
+    if body.password:
+        if len(body.password) < 6:
+            raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
+        u.password_hash = hash_password(body.password)
+    await db.commit()
+    await db.refresh(u)
+    return _admin_user_to_dict(u)
+
+
+@router.delete("/users/{user_id}", dependencies=[Depends(require_super_admin)])
+async def delete_admin_user(user_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    u = await db.get(AdminUser, user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    await db.delete(u)
+    await db.commit()
+    return {"ok": True, "deleted_id": user_id}
+
+
+# ==================== EXTERNAL PLUGIN SOURCE EDITOR (plugins_ext/*.py) ====================
+
+_SAFE_PLUGIN_FILENAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{1,60}\.py$")
+
+
+class ExternalPluginSourceRequest(BaseModel):
+    code: str
+
+
+@router.get("/plugins/external-files", dependencies=[Depends(require_super_admin)])
+async def list_external_plugin_files() -> list[dict[str, Any]]:
+    target_dir = resolve_plugins_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    files: list[dict[str, Any]] = []
+    for py_file in sorted(target_dir.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        files.append(
+            {
+                "filename": py_file.name,
+                "code": py_file.read_text(encoding="utf-8"),
+                "size_bytes": py_file.stat().st_size,
+            }
+        )
+    return files
+
+
+@router.put("/plugins/external-files/{filename}", dependencies=[Depends(require_super_admin)])
+async def save_external_plugin_file(
+    filename: str,
+    body: ExternalPluginSourceRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=400, detail="文件名不合法（仅允许字母开头、字母数字下划线 + .py 后缀）")
+    try:
+        compile(body.code, filename, "exec")
+    except SyntaxError as exc:
+        raise HTTPException(status_code=400, detail=f"Python 语法检查未通过（第 {exc.lineno} 行）：{exc.msg}") from exc
+
+    target_dir = resolve_plugins_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_file = target_dir / filename
+    target_file.write_text(body.code, encoding="utf-8")
+
+    reload_res = load_external_plugins()
+    await plugin_manager.sync_from_db(db)
+    return {"ok": True, "filename": filename, "reload": reload_res}
+
+
+@router.delete("/plugins/external-files/{filename}", dependencies=[Depends(require_super_admin)])
+async def delete_external_plugin_file(
+    filename: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=400, detail="文件名不合法")
+    target_dir = resolve_plugins_dir()
+    target_file = target_dir / filename
+    if not target_file.exists():
+        raise HTTPException(status_code=404, detail="外部插件文件不存在")
+    target_file.unlink()
+    reload_res = load_external_plugins()
+    await plugin_manager.sync_from_db(db)
+    return {"ok": True, "deleted": filename, "reload": reload_res}

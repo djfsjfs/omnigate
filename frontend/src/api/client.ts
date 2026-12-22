@@ -211,6 +211,20 @@ export interface AuditLogItem {
   created_at: string | null
 }
 
+export interface AdminUserItem {
+  id: number
+  username: string
+  role: 'super_admin' | 'developer' | 'auditor'
+  active: boolean
+  created_at: string | null
+}
+
+export interface ExternalPluginFileItem {
+  filename: string
+  code: string
+  size_bytes: number
+}
+
 export interface PromptTemplateItem {
   id: number
   name: string
@@ -303,9 +317,9 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () => req<{ status: string; service: string; storage_backend?: string }>('/health'),
   getAuthStatus: () =>
-    req<{ auth_enabled: boolean; authenticated: boolean; user: string | null }>('/api/auth/status'),
+    req<{ auth_enabled: boolean; authenticated: boolean; user: string | null; role?: string | null }>('/api/auth/status'),
   login: (username: string, password: string) =>
-    req<{ access_token: string; token_type: string; expires_in: number; user: string }>('/api/auth/login', {
+    req<{ access_token: string; token_type: string; expires_in: number; user: string; role?: string }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
@@ -398,4 +412,20 @@ export const api = {
   updatePrompt: (id: number, body: Record<string, unknown>) =>
     req<PromptTemplateItem>(`/api/prompts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deletePrompt: (id: number) => req(`/api/prompts/${id}`, { method: 'DELETE' }),
+
+  getUsers: () => req<AdminUserItem[]>('/api/users'),
+  createUser: (body: { username: string; password: string; role: string }) =>
+    req<AdminUserItem>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (id: number, body: Partial<{ password: string; role: string; active: boolean }>) =>
+    req<AdminUserItem>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteUser: (id: number) => req(`/api/users/${id}`, { method: 'DELETE' }),
+
+  getExternalPluginFiles: () => req<ExternalPluginFileItem[]>('/api/plugins/external-files'),
+  saveExternalPluginFile: (filename: string, code: string) =>
+    req<{ ok: boolean; filename: string; reload: { loaded: { name: string }[]; errors: { file: string; error: string }[] } }>(
+      `/api/plugins/external-files/${encodeURIComponent(filename)}`,
+      { method: 'PUT', body: JSON.stringify({ code }) }
+    ),
+  deleteExternalPluginFile: (filename: string) =>
+    req(`/api/plugins/external-files/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
 }

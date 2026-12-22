@@ -183,4 +183,38 @@ class BillingAuditPlugin(BasePlugin):
                 detail=f"模型 {ctx.logical_model} · 错误码 {ctx.blocked_code} · {ctx.blocked_message}",
             )
 
+        # Fire async shadow traffic mirror if sampled by router_fallback
+        shadow_target = ctx.extra_params.pop("_shadow_target_model", None)
+        if shadow_target and ctx.status_code == 200 and not ctx.extra_params.get("_is_shadow"):
+            import asyncio
+            import copy
+            from app.core.plugin_engine import PluginContext as _PC, plugin_manager as _pm
+            from app.core.upstream import execute_non_stream_with_fallback as _exec_ns
+            from app.db.database import AsyncSessionLocal as _ASL
+
+            async def _run_shadow() -> None:
+                try:
+                    async with _ASL() as sdb:
+                        s_ctx = _PC(
+                            api_key=ctx.api_key,
+                            logical_model=str(shadow_target),
+                            messages=copy.deepcopy(ctx.original_messages),
+                            stream=False,
+                            temperature=ctx.temperature,
+                            max_tokens=ctx.max_tokens,
+                            extra_params={"_is_shadow": True},
+                            db=sdb,
+                        )
+                        s_ctx.add_tag("shadow")
+                        await _pm.run_before_request(s_ctx)
+                        await _exec_ns(s_ctx)
+                        await _pm.run_after_response(s_ctx)
+                except Exception:
+                    pass
+
+            try:
+                asyncio.get_running_loop().create_task(_run_shadow())
+            except RuntimeError:
+                pass
+
         return f"计费落库：{ctx.prompt_tokens}+{ctx.completion_tokens} tok · {cost_summary} · {ctx.total_ms}ms"

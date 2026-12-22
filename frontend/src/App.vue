@@ -6,8 +6,10 @@ import {
   getAuthHeaders,
   onUnauthorized,
   setAdminToken,
+  type AdminUserItem,
   type AlertWebhookItem,
   type AuditLogItem,
+  type ExternalPluginFileItem,
   type ManagedModelItem,
   type ModelSummaryItem,
   type PlaygroundMessage,
@@ -106,9 +108,201 @@ const authChecking = ref(true)
 const authEnabled = ref(true)
 const isAuthenticated = ref(false)
 const adminUser = ref('')
+const adminRole = ref('super_admin')
 const loginForm = ref({ username: 'admin', password: '' })
 const loginLoading = ref(false)
 const loginError = ref('')
+
+const isSuperAdmin = computed(() => !authEnabled.value || adminRole.value === 'super_admin' || adminRole.value === 'admin')
+const ROLE_LABEL_MAP: Record<string, string> = {
+  super_admin: '超管',
+  admin: '超管',
+  developer: '开发者',
+  auditor: '只读审计',
+}
+
+// RBAC Users Modal
+const adminUsers = ref<AdminUserItem[]>([])
+const showUsersModal = ref(false)
+const newUserForm = ref({ username: '', password: '', role: 'auditor' as 'super_admin' | 'developer' | 'auditor' })
+
+async function openUsersModal() {
+  showUsersModal.value = true
+  try {
+    adminUsers.value = await api.getUsers()
+  } catch (e: unknown) {
+    showToast(`加载成员列表失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function createRbacUser() {
+  if (!newUserForm.value.username.trim() || newUserForm.value.password.length < 6) {
+    showToast('请输入用户名与至少 6 位密码', 'warn')
+    return
+  }
+  try {
+    await api.createUser({ ...newUserForm.value })
+    newUserForm.value = { username: '', password: '', role: 'auditor' }
+    adminUsers.value = await api.getUsers()
+    showToast('已创建控制台成员')
+  } catch (e: unknown) {
+    showToast(`创建失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function toggleRbacUserActive(u: AdminUserItem) {
+  try {
+    await api.updateUser(u.id, { active: !u.active })
+    adminUsers.value = await api.getUsers()
+  } catch (e: unknown) {
+    showToast(`操作失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function removeRbacUser(u: AdminUserItem) {
+  if (!window.confirm(`确定删除成员「${u.username}」吗？`)) return
+  try {
+    await api.deleteUser(u.id)
+    adminUsers.value = await api.getUsers()
+    showToast(`已删除成员：${u.username}`, 'warn')
+  } catch (e: unknown) {
+    showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+// External Plugin Browser IDE Modal
+const showPluginIdeModal = ref(false)
+const extPluginFiles = ref<ExternalPluginFileItem[]>([])
+const activeExtFilename = ref('')
+const extCodeDraft = ref('')
+const newExtFilename = ref('')
+const savingExtPlugin = ref(false)
+
+const NEW_PLUGIN_STARTER = (stem: string) => `from __future__ import annotations
+from typing import Any
+from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
+
+
+class Custom${stem.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase())}Plugin(BasePlugin):
+    name = "${stem}"
+    title = "自定义扩展策略 (${stem})"
+    description = "通过浏览器在线插件编辑器创建的动态热插拔扩展插件。"
+    default_priority = 32
+    phase = "pre"
+    default_fail_mode = "open"
+    default_enabled = False
+    hooks = ["before_request"]
+    default_config = {"max_prompt_chars": 8000}
+    config_schema = [
+        {
+            "key": "max_prompt_chars",
+            "label": "最大提示词字符数",
+            "type": "integer",
+            "unit": "字符",
+            "min": 100,
+            "max": 200000,
+            "description": "超出长度时记录告警或拦截。",
+        }
+    ]
+
+    async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
+        limit = int(config.get("max_prompt_chars", 8000))
+        total_len = sum(len(str(m.get("content") or "")) for m in ctx.messages)
+        if total_len > limit:
+            raise PluginBlockError(400, "prompt_too_long", f"输入字符数({total_len})超出策略上限({limit})", self.name)
+        return f"自定义扩展检查通过（{total_len}/{limit} 字符）"
+`
+
+async function openPluginIdeModal() {
+  showPluginIdeModal.value = true
+  try {
+    const files = await api.getExternalPluginFiles()
+    extPluginFiles.value = files
+    if (files.length) {
+      activeExtFilename.value = files[0].filename
+      extCodeDraft.value = files[0].code
+    } else {
+      activeExtFilename.value = ''
+      extCodeDraft.value = ''
+    }
+  } catch (e: unknown) {
+    showToast(`加载插件源码失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+function selectExtPluginFile(f: ExternalPluginFileItem) {
+  activeExtFilename.value = f.filename
+  extCodeDraft.value = f.code
+}
+
+function createDraftExtPluginFile() {
+  const clean = newExtFilename.value.trim().replace(/\.py$/i, '')
+  if (!/^[a-zA-Z][a-zA-Z0-9_]{1,50}$/.test(clean)) {
+    showToast('文件名仅支持字母开头及字母/数字/下划线', 'warn')
+    return
+  }
+  const fname = `${clean}.py`
+  activeExtFilename.value = fname
+  extCodeDraft.value = NEW_PLUGIN_STARTER(clean)
+  newExtFilename.value = ''
+}
+
+async function saveAndReloadExtPlugin() {
+  if (!activeExtFilename.value) {
+    showToast('请先选择或新建一个插件文件', 'warn')
+    return
+  }
+  savingExtPlugin.value = true
+  try {
+    const res = await api.saveExternalPluginFile(activeExtFilename.value, extCodeDraft.value)
+    extPluginFiles.value = await api.getExternalPluginFiles()
+    await loadPlugins()
+    if (res.reload.errors.length) {
+      showToast(`已保存，但加载报错：${res.reload.errors[0].error}`, 'warn')
+    } else {
+      showToast(`已保存 ${activeExtFilename.value} 并热重载生效`)
+    }
+  } catch (e: unknown) {
+    showToast(`${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    savingExtPlugin.value = false
+  }
+}
+
+async function deleteActiveExtPlugin() {
+  if (!activeExtFilename.value) return
+  if (!window.confirm(`确定删除外部插件源码「${activeExtFilename.value}」吗？`)) return
+  try {
+    await api.deleteExternalPluginFile(activeExtFilename.value)
+    await openPluginIdeModal()
+    await loadPlugins()
+    showToast('已删除外部插件并重新加载', 'warn')
+  } catch (e: unknown) {
+    showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+// Billing CSV Export (Authenticated Download)
+async function downloadBillingCsv(days = 30) {
+  try {
+    const res = await fetch(`/api/billing/export?days=${days}`, {
+      headers: { ...getAuthHeaders() },
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `omnigate_billing_${days}d.csv`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    showToast(`已导出近 ${days} 天对账单 CSV（支持 Excel 直接打开）`)
+  } catch (e: unknown) {
+    showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
 
 // Data stores
 const pluginScope = ref('global')
@@ -1091,6 +1285,8 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showKeyModal.value) { showKeyModal.value = false; return }
     if (showAlertModal.value) { showAlertModal.value = false; return }
     if (showPromptModal.value) { showPromptModal.value = false; return }
+    if (showUsersModal.value) { showUsersModal.value = false; return }
+    if (showPluginIdeModal.value) { showPluginIdeModal.value = false; return }
     if (showProvKeyModal.value) { showProvKeyModal.value = false; return }
     if (showProviderModal.value) { showProviderModal.value = false; return }
   }
@@ -2197,6 +2393,7 @@ async function submitAdminLogin() {
     const res = await api.login(loginForm.value.username.trim(), loginForm.value.password)
     setAdminToken(res.access_token)
     adminUser.value = res.user
+    adminRole.value = res.role || 'super_admin'
     isAuthenticated.value = true
     loginForm.value.password = ''
     await loadAll()
@@ -2226,6 +2423,7 @@ onMounted(async () => {
     authEnabled.value = st.auth_enabled
     isAuthenticated.value = st.authenticated
     adminUser.value = st.user || ''
+    adminRole.value = st.role || 'super_admin'
     if (st.authenticated) {
       await loadAll()
     }
@@ -2476,9 +2674,15 @@ onUnmounted(() => {
           <svg :class="loading ? 'animate-spin' : ''" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           <span>{{ loading ? '同步中...' : '刷新全部数据' }}</span>
         </button>
-        <div v-if="authEnabled && adminUser" class="pt-1.5 border-t og-border flex items-center justify-between gap-2">
-          <span class="og-muted truncate">管理员 · <span class="font-mono">{{ adminUser }}</span></span>
-          <button @click="logoutAdmin" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer shrink-0">退出</button>
+        <div v-if="authEnabled && adminUser" class="pt-1.5 border-t og-border flex items-center justify-between gap-1.5">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="og-muted truncate font-mono">{{ adminUser }}</span>
+            <span class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] shrink-0">{{ ROLE_LABEL_MAP[adminRole] || adminRole }}</span>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button v-if="isSuperAdmin" @click="openUsersModal" class="og-btn-ghost px-1.5 py-0.5 rounded border cursor-pointer">成员</button>
+            <button @click="logoutAdmin" class="og-btn-ghost px-1.5 py-0.5 rounded border cursor-pointer">退出</button>
+          </div>
         </div>
       </div>
     </aside>
@@ -3302,6 +3506,9 @@ onUnmounted(() => {
                 {{ k.name }} ({{ k.key_masked }})
               </option>
             </select>
+            <button v-if="isSuperAdmin" @click="openPluginIdeModal" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
+              🧩 插件源码编辑
+            </button>
             <button @click="reloadExternalPlugins" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
               热重载扩展插件
             </button>
@@ -4404,6 +4611,12 @@ onUnmounted(() => {
           <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button
+              @click="downloadBillingCsv(30)"
+              class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              导出对账单 CSV
+            </button>
+            <button
               @click="copyTextWithToast(`${gatewayOrigin}/metrics`, 'Prometheus /metrics 地址')"
               class="og-btn-ghost px-3 py-1.5 rounded-lg border font-mono cursor-pointer"
             >
@@ -4938,6 +5151,12 @@ onUnmounted(() => {
               placeholder="搜索 Request ID / 模型 / 供应商 / 摘要..."
               class="og-input border rounded-lg px-3 py-1.5 w-60"
             />
+            <button
+              @click="downloadBillingCsv(30)"
+              class="og-badge-success px-2.5 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              导出 CSV
+            </button>
             <div class="flex flex-wrap gap-1">
               <button
                 v-for="f in [
@@ -5312,6 +5531,130 @@ onUnmounted(() => {
           <button @click="showKeyModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
           <button @click="saveApplicationKey" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
             {{ editingKeyId ? '保存修改' : '创建并生成 Key' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: RBAC ADMIN USERS ==================== -->
+    <div v-if="showUsersModal" @click.self="showUsersModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="font-semibold text-sm">控制台成员与角色权限 (RBAC)</h3>
+            <div class="og-muted mt-0.5">只读审计员仅可查看与导出账单；开发者可管理模型/策略；超管拥有全部权限。</div>
+          </div>
+          <button @click="showUsersModal = false" class="og-muted cursor-pointer">✕</button>
+        </div>
+
+        <div class="og-surface border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+          <input v-model="newUserForm.username" placeholder="新成员账号" class="sm:col-span-4 og-input border rounded-lg px-2.5 py-1.5" />
+          <input v-model="newUserForm.password" type="password" placeholder="密码 (≥6位)" class="sm:col-span-3 og-input border rounded-lg px-2.5 py-1.5" />
+          <select v-model="newUserForm.role" class="sm:col-span-3 og-input border rounded-lg px-2.5 py-1.5 cursor-pointer">
+            <option value="auditor">只读审计员</option>
+            <option value="developer">业务开发者</option>
+            <option value="super_admin">超级管理员</option>
+          </select>
+          <button @click="createRbacUser" class="sm:col-span-2 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+            添加
+          </button>
+        </div>
+
+        <div class="border og-border rounded-xl overflow-hidden">
+          <table class="w-full text-left">
+            <thead class="og-surface og-muted border-b og-border">
+              <tr>
+                <th class="px-3 py-2 font-medium">用户名</th>
+                <th class="px-3 py-2 font-medium">角色</th>
+                <th class="px-3 py-2 font-medium">状态</th>
+                <th class="px-3 py-2 font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y og-border">
+              <tr v-if="!adminUsers.length">
+                <td colspan="4" class="px-3 py-5 text-center og-muted">暂无额外成员（当前使用环境变量超级管理员）</td>
+              </tr>
+              <tr v-for="u in adminUsers" :key="u.id" class="og-row-hover">
+                <td class="px-3 py-2 font-mono font-medium">{{ u.username }}</td>
+                <td class="px-3 py-2">
+                  <span class="og-badge-accent px-2 py-0.5 rounded">{{ ROLE_LABEL_MAP[u.role] || u.role }}</span>
+                </td>
+                <td class="px-3 py-2">
+                  <span :class="u.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">{{ u.active ? '启用' : '停用' }}</span>
+                </td>
+                <td class="px-3 py-2 space-x-1.5 whitespace-nowrap">
+                  <button @click="toggleRbacUserActive(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">{{ u.active ? '停用' : '启用' }}</button>
+                  <button @click="removeRbacUser(u)" class="og-badge-danger px-2 py-0.5 rounded cursor-pointer">删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: EXTERNAL PLUGIN SOURCE IDE ==================== -->
+    <div v-if="showPluginIdeModal" @click.self="showPluginIdeModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full h-[80vh] flex flex-col overflow-hidden shadow-2xl">
+        <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-2 shrink-0">
+          <div>
+            <h3 class="font-semibold text-sm">在线扩展插件编辑器（plugins_ext/*.py）</h3>
+            <div class="og-muted">保存前自动执行 Python AST 语法预检并一键热重载至策略中心</div>
+          </div>
+          <button @click="showPluginIdeModal = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+        </div>
+
+        <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12">
+          <!-- Left File Explorer -->
+          <div class="md:col-span-4 border-b md:border-b-0 md:border-r og-border p-3 space-y-3 overflow-y-auto">
+            <div class="flex gap-1.5">
+              <input v-model="newExtFilename" placeholder="my_policy" class="og-input flex-1 border rounded-lg px-2.5 py-1.5 font-mono" />
+              <button @click="createDraftExtPluginFile" class="og-badge-accent px-2.5 py-1.5 rounded-lg font-medium shrink-0 cursor-pointer">+ 新建</button>
+            </div>
+            <div class="space-y-1.5">
+              <button
+                v-for="f in extPluginFiles"
+                :key="f.filename"
+                @click="selectExtPluginFile(f)"
+                :class="activeExtFilename === f.filename ? 'og-nav-active' : 'og-surface og-row-hover border-transparent'"
+                class="w-full px-3 py-2 rounded-lg border text-left font-mono flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <span class="truncate">{{ f.filename }}</span>
+                <span class="og-muted text-[10px] shrink-0">{{ f.size_bytes }}B</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Right Code Editor -->
+          <div class="md:col-span-8 p-4 flex flex-col gap-2.5 min-h-0">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono font-semibold" style="color: var(--og-accent-text)">
+                {{ activeExtFilename ? `plugins_ext/${activeExtFilename}` : '请选择或新建插件文件' }}
+              </span>
+              <button
+                v-if="activeExtFilename && extPluginFiles.some((f) => f.filename === activeExtFilename)"
+                @click="deleteActiveExtPlugin"
+                class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer"
+              >
+                删除文件
+              </button>
+            </div>
+            <textarea
+              v-model="extCodeDraft"
+              spellcheck="false"
+              class="og-code flex-1 w-full border rounded-xl p-3.5 font-mono text-xs leading-relaxed resize-none"
+            />
+          </div>
+        </div>
+
+        <div class="px-5 py-3 border-t og-border flex items-center justify-end gap-2 shrink-0">
+          <button @click="showPluginIdeModal = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">关闭</button>
+          <button
+            @click="saveAndReloadExtPlugin"
+            :disabled="savingExtPlugin || !activeExtFilename"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer"
+          >
+            {{ savingExtPlugin ? '校验并重载中...' : '语法检查并保存热重载' }}
           </button>
         </div>
       </div>
