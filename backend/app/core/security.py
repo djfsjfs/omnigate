@@ -17,9 +17,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.rbac import ALL_PERMISSION_CODES, PERMISSION_LABEL_MAP, expand_permissions
+from app.core.rbac import (
+    ALL_PERMISSION_CODES,
+    PERMISSION_LABEL_MAP,
+    build_user_sidebar_tree,
+    expand_permissions,
+)
 from app.db.database import get_db
-from app.db.models import AdminAuditLog, AdminUser, Role, VirtualKey
+from app.db.models import AdminAuditLog, AdminUser, MenuItem, Role, VirtualKey
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -200,6 +205,7 @@ class AuthPrincipal:
     data_scope: str  # "all" | "own"
     permissions: list[str] = field(default_factory=list)
     allowed_app_ids: list[int] = field(default_factory=list)
+    menus: list[dict[str, Any]] = field(default_factory=list)
     is_super_admin: bool = False
     is_env_root: bool = False
 
@@ -225,9 +231,16 @@ class AuthPrincipal:
             "data_scope": self.data_scope,
             "permissions": self.permissions,
             "allowed_app_ids": self.allowed_app_ids,
+            "menus": self.menus,
             "is_super_admin": self.is_super_admin,
             "is_env_root": self.is_env_root,
         }
+
+
+async def get_all_menus_and_perm_codes(db: AsyncSession) -> tuple[list[MenuItem], set[str]]:
+    menu_rows = list((await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all())
+    extra_codes = {m.perm_code.strip() for m in menu_rows if m.perm_code and m.perm_code.strip()}
+    return menu_rows, extra_codes
 
 
 async def resolve_principal_from_username(
@@ -254,8 +267,10 @@ async def resolve_principal_from_username(
         except Exception:
             allowed_app_ids = []
 
+    menu_rows, extra_codes = await get_all_menus_and_perm_codes(db)
     role_row = (await db.execute(select(Role).where(Role.code == role_code))).scalar_one_or_none()
     if role_code in {"super_admin", "admin"}:
+        all_perms = expand_permissions(["*"], extra_codes)
         return AuthPrincipal(
             user_id=user_id,
             username=username,
@@ -263,8 +278,9 @@ async def resolve_principal_from_username(
             role_code="super_admin",
             role_name=role_row.name if role_row else "超级管理员",
             data_scope="all",
-            permissions=list(ALL_PERMISSION_CODES),
+            permissions=all_perms,
             allowed_app_ids=allowed_app_ids,
+            menus=build_user_sidebar_tree(menu_rows, all_perms, is_super_admin=True),
             is_super_admin=True,
             is_env_root=is_env_root and db_user is None,
         )
@@ -274,7 +290,9 @@ async def resolve_principal_from_username(
             raw_perms = json.loads(role_row.permissions_json or "[]")
         except Exception:
             raw_perms = []
-        perms = expand_permissions(raw_perms if isinstance(raw_perms, list) else [])
+        raw_list = raw_perms if isinstance(raw_perms, list) else []
+        perms = expand_permissions(raw_list, extra_codes)
+        is_super = "*" in raw_list
         return AuthPrincipal(
             user_id=user_id,
             username=username,
@@ -284,7 +302,8 @@ async def resolve_principal_from_username(
             data_scope=role_row.data_scope or "all",
             permissions=perms,
             allowed_app_ids=allowed_app_ids,
-            is_super_admin="*" in raw_perms,
+            menus=build_user_sidebar_tree(menu_rows, perms, is_super_admin=is_super),
+            is_super_admin=is_super,
             is_env_root=False,
         )
 
@@ -297,6 +316,7 @@ async def resolve_principal_from_username(
         data_scope="own",
         permissions=[],
         allowed_app_ids=allowed_app_ids,
+        menus=build_user_sidebar_tree(menu_rows, [], is_super_admin=False),
         is_super_admin=False,
         is_env_root=False,
     )
@@ -308,6 +328,8 @@ async def get_current_principal(
     db: AsyncSession = Depends(get_db),
 ) -> AuthPrincipal:
     if not settings.omnigate_admin_auth_enabled:
+        menu_rows, extra_codes = await get_all_menus_and_perm_codes(db)
+        all_perms = expand_permissions(["*"], extra_codes)
         return AuthPrincipal(
             user_id=None,
             username=settings.omnigate_admin_user,
@@ -315,8 +337,9 @@ async def get_current_principal(
             role_code="super_admin",
             role_name="超级管理员",
             data_scope="all",
-            permissions=list(ALL_PERMISSION_CODES),
+            permissions=all_perms,
             allowed_app_ids=[],
+            menus=build_user_sidebar_tree(menu_rows, all_perms, is_super_admin=True),
             is_super_admin=True,
             is_env_root=True,
         )

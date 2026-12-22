@@ -6,10 +6,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.rbac import DEFAULT_SYSTEM_ROLES
+from app.core.rbac import DEFAULT_SYSTEM_MENUS, DEFAULT_SYSTEM_ROLES
 from app.db.models import (
     AppModelGrant,
     KeyPluginOverride,
+    MenuItem,
     Provider,
     ProviderApiKey,
     ProviderModel,
@@ -291,5 +292,32 @@ async def seed_initial_data(db: AsyncSession) -> None:
                     permissions_json=json.dumps(rdef["permissions"], ensure_ascii=False),
                 )
             )
+
+    # Idempotently seed built-in Menu & Button resource tree (never overwrites user edits)
+    existing_menus = {m.code: m for m in (await db.execute(select(MenuItem))).scalars().all()}
+    for mdef in DEFAULT_SYSTEM_MENUS:
+        if mdef["code"] in existing_menus:
+            continue
+        pcode = mdef.get("parent_code")
+        parent_id = existing_menus[pcode].id if (pcode and pcode in existing_menus) else None
+        item = MenuItem(
+            parent_id=parent_id,
+            code=mdef["code"],
+            name=mdef["name"],
+            node_type=mdef["node_type"],
+            route_type=mdef.get("route_type", "builtin"),
+            component_key=mdef.get("component_key", ""),
+            external_url=mdef.get("external_url", ""),
+            perm_code=mdef.get("perm_code", ""),
+            icon=mdef.get("icon", ""),
+            sort_order=int(mdef.get("sort_order", 100)),
+            visible=True,
+            enabled=True,
+            is_system=True,
+            description=mdef.get("description", ""),
+        )
+        db.add(item)
+        await db.flush()
+        existing_menus[item.code] = item
 
     await db.commit()

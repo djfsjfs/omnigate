@@ -24,12 +24,20 @@ from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
 from app.core.providers import breaker_key_for_api_key, provider_registry
-from app.core.rbac import ALL_PERMISSION_CODES, PERMISSION_GROUPS, expand_permissions
+from app.core.rbac import (
+    ALL_PERMISSION_CODES,
+    PERMISSION_GROUPS,
+    build_menu_tree,
+    build_user_sidebar_tree,
+    expand_permissions,
+    serialize_menu_row,
+)
 from app.core.security import (
     AuthPrincipal,
     create_admin_token,
     decrypt_secret,
     encrypt_secret,
+    get_all_menus_and_perm_codes,
     get_current_principal,
     hash_password,
     is_encrypted_secret,
@@ -53,6 +61,7 @@ from app.db.models import (
     AppModelGrant,
     AuditLog,
     KeyPluginOverride,
+    MenuItem,
     PluginConfig,
     PromptTemplate,
     Provider,
@@ -96,6 +105,8 @@ async def auth_status(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if not settings.omnigate_admin_auth_enabled:
+        menu_rows, extra_codes = await get_all_menus_and_perm_codes(db)
+        all_perms = expand_permissions(["*"], extra_codes)
         return {
             "auth_enabled": False,
             "authenticated": True,
@@ -104,8 +115,9 @@ async def auth_status(
             "role": "super_admin",
             "role_name": "超级管理员",
             "data_scope": "all",
-            "permissions": list(ALL_PERMISSION_CODES),
+            "permissions": all_perms,
             "allowed_app_ids": [],
+            "menus": build_user_sidebar_tree(menu_rows, all_perms, is_super_admin=True),
             "is_super_admin": True,
             "is_env_root": True,
         }
@@ -1589,11 +1601,12 @@ class RoleUpdateRequest(BaseModel):
     permissions: list[str] | None = None
 
 
-def _role_to_dict(r: Role, member_count: int = 0) -> dict[str, Any]:
+def _role_to_dict(r: Role, member_count: int = 0, extra_codes: set[str] | None = None) -> dict[str, Any]:
     try:
         raw_perms = json.loads(r.permissions_json or "[]")
     except Exception:
         raw_perms = []
+    raw_list = raw_perms if isinstance(raw_perms, list) else []
     return {
         "id": r.id,
         "code": r.code,
@@ -1601,8 +1614,8 @@ def _role_to_dict(r: Role, member_count: int = 0) -> dict[str, Any]:
         "description": r.description,
         "is_system": r.is_system,
         "data_scope": r.data_scope or "all",
-        "permissions": list(ALL_PERMISSION_CODES) if "*" in raw_perms else expand_permissions(raw_perms),
-        "is_wildcard": "*" in raw_perms,
+        "permissions": expand_permissions(raw_list, extra_codes),
+        "is_wildcard": "*" in raw_list,
         "member_count": member_count,
         "updated_at": r.updated_at.isoformat() if r.updated_at else None,
         "created_at": r.created_at.isoformat() if r.created_at else None,
@@ -1614,14 +1627,245 @@ async def list_permission_catalog() -> list[dict[str, Any]]:
     return PERMISSION_GROUPS
 
 
+@router.get("/rbac/permission-tree", dependencies=[Depends(require_perm("rbac:manage"))])
+async def get_permission_tree(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = list((await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all())
+    return build_menu_tree(rows)
+
+
+_SAFE_MENU_CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,60}$")
+_SAFE_PERM_CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.:-]{1,78}$")
+
+
+class MenuCreateRequest(BaseModel):
+    parent_id: int | None = None
+    code: str
+    name: str
+    node_type: str = "menu"  # directory | menu | button
+    route_type: str = "builtin"  # builtin | iframe | external
+    component_key: str = ""
+    external_url: str = ""
+    perm_code: str = ""
+    icon: str = ""
+    sort_order: int = 100
+    visible: bool = True
+    enabled: bool = True
+    description: str = ""
+
+
+class MenuUpdateRequest(BaseModel):
+    parent_id: int | None = None
+    clear_parent: bool = False
+    name: str | None = None
+    route_type: str | None = None
+    component_key: str | None = None
+    external_url: str | None = None
+    perm_code: str | None = None
+    icon: str | None = None
+    sort_order: int | None = None
+    visible: bool | None = None
+    enabled: bool | None = None
+    description: str | None = None
+
+
+def _validate_menu_url(url: str, route_type: str) -> str:
+    cleaned = (url or "").strip()
+    if route_type not in {"iframe", "external"}:
+        return cleaned
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="内嵌页面或外链菜单必须填写目标 URL")
+    low = cleaned.lower()
+    if low.startswith(("javascript:", "data:", "vbscript:")):
+        raise HTTPException(status_code=400, detail="不允许使用不安全的 URL 协议")
+    if not (cleaned.startswith("/") or low.startswith(("http://", "https://"))):
+        raise HTTPException(status_code=400, detail="URL 必须以 /（站内路径）或 http://、https:// 开头")
+    return cleaned
+
+
+@router.get("/rbac/menus", dependencies=[Depends(require_perm("rbac:manage"))])
+async def list_rbac_menus(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    rows = list((await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all())
+    return {
+        "items": [serialize_menu_row(r) for r in rows],
+        "tree": build_menu_tree(rows),
+    }
+
+
+@router.post("/rbac/menus")
+async def create_rbac_menu(
+    body: MenuCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    code = body.code.strip()
+    if not _SAFE_MENU_CODE_RE.match(code):
+        raise HTTPException(status_code=400, detail="资源标识仅支持字母开头，含字母/数字/下划线/短横线（2~61位）")
+    if body.node_type not in {"directory", "menu", "button"}:
+        raise HTTPException(status_code=400, detail="节点类型仅支持 directory / menu / button")
+    if body.route_type not in {"builtin", "iframe", "external"}:
+        raise HTTPException(status_code=400, detail="打开方式仅支持 builtin / iframe / external")
+
+    if body.parent_id is not None:
+        parent = await db.get(MenuItem, body.parent_id)
+        if parent is None:
+            raise HTTPException(status_code=400, detail="上级节点不存在")
+        if body.node_type == "button" and parent.node_type != "menu":
+            raise HTTPException(status_code=400, detail="按钮权限必须挂在「菜单」节点下")
+        if body.node_type == "menu" and parent.node_type != "directory":
+            raise HTTPException(status_code=400, detail="菜单的上级只能是「目录」节点（或留空作为顶级菜单）")
+        if body.node_type == "directory":
+            raise HTTPException(status_code=400, detail="目录仅支持作为顶级分组节点")
+
+    ext_url = _validate_menu_url(body.external_url, body.route_type if body.node_type == "menu" else "builtin")
+    perm_code = body.perm_code.strip()
+    if not perm_code and body.node_type in {"menu", "button"}:
+        prefix = "menu" if body.node_type == "menu" else "btn"
+        perm_code = f"{prefix}:{code.lower()}"
+    if perm_code and not _SAFE_PERM_CODE_RE.match(perm_code):
+        raise HTTPException(status_code=400, detail="权限标识格式不合法（示例：reports:read 或 menu:grafana）")
+
+    comp_key = body.component_key.strip() if body.node_type == "menu" and body.route_type == "builtin" else ""
+    item = MenuItem(
+        parent_id=body.parent_id,
+        code=code,
+        name=body.name.strip() or code,
+        node_type=body.node_type,
+        route_type=body.route_type if body.node_type == "menu" else "builtin",
+        component_key=comp_key,
+        external_url=ext_url,
+        perm_code=perm_code if body.node_type != "directory" else "",
+        icon=body.icon.strip(),
+        sort_order=int(body.sort_order),
+        visible=bool(body.visible),
+        enabled=bool(body.enabled),
+        is_system=False,
+        description=body.description.strip(),
+    )
+    db.add(item)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"资源标识已存在: {code}") from exc
+    await db.refresh(item)
+    await record_admin_audit(
+        db,
+        principal,
+        action="menu.create",
+        resource_type="menu",
+        resource_name=f"{item.name} ({item.code})",
+        detail=f"type={item.node_type}, route={item.route_type}, perm={item.perm_code or '-'}",
+        request=request,
+    )
+    return serialize_menu_row(item)
+
+
+@router.patch("/rbac/menus/{menu_id}")
+async def update_rbac_menu(
+    menu_id: int,
+    body: MenuUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    item = await db.get(MenuItem, menu_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="菜单资源不存在")
+
+    if body.clear_parent:
+        if item.node_type == "button":
+            raise HTTPException(status_code=400, detail="按钮必须归属于某个菜单节点")
+        item.parent_id = None
+    elif body.parent_id is not None and body.parent_id != item.parent_id:
+        if body.parent_id == item.id:
+            raise HTTPException(status_code=400, detail="不能将自身设为上级节点")
+        parent = await db.get(MenuItem, body.parent_id)
+        if parent is None:
+            raise HTTPException(status_code=400, detail="上级节点不存在")
+        if item.node_type == "button" and parent.node_type != "menu":
+            raise HTTPException(status_code=400, detail="按钮权限必须挂在「菜单」节点下")
+        if item.node_type == "menu" and parent.node_type != "directory":
+            raise HTTPException(status_code=400, detail="菜单的上级只能是「目录」节点")
+        item.parent_id = body.parent_id
+
+    if body.name is not None and body.name.strip():
+        item.name = body.name.strip()
+    if body.route_type is not None and item.node_type == "menu":
+        if body.route_type not in {"builtin", "iframe", "external"}:
+            raise HTTPException(status_code=400, detail="打开方式仅支持 builtin / iframe / external")
+        item.route_type = body.route_type
+    if body.component_key is not None and item.node_type == "menu":
+        item.component_key = body.component_key.strip()
+    if body.external_url is not None and item.node_type == "menu":
+        item.external_url = _validate_menu_url(body.external_url, item.route_type)
+    elif item.node_type == "menu" and item.route_type in {"iframe", "external"}:
+        item.external_url = _validate_menu_url(item.external_url, item.route_type)
+    if body.perm_code is not None and item.node_type != "directory":
+        pc = body.perm_code.strip()
+        if pc and not _SAFE_PERM_CODE_RE.match(pc):
+            raise HTTPException(status_code=400, detail="权限标识格式不合法")
+        item.perm_code = pc
+    if body.icon is not None:
+        item.icon = body.icon.strip()
+    if body.sort_order is not None:
+        item.sort_order = int(body.sort_order)
+    if body.visible is not None:
+        item.visible = bool(body.visible)
+    if body.enabled is not None:
+        if item.code == "menu_rbac" and not body.enabled:
+            raise HTTPException(status_code=400, detail="系统核心「权限中心」菜单不可停用，以防管理员被锁定")
+        item.enabled = bool(body.enabled)
+    if body.description is not None:
+        item.description = body.description.strip()
+
+    await db.commit()
+    await db.refresh(item)
+    await record_admin_audit(
+        db,
+        principal,
+        action="menu.update",
+        resource_type="menu",
+        resource_name=f"{item.name} ({item.code})",
+        detail=f"sort={item.sort_order}, visible={item.visible}, enabled={item.enabled}",
+        request=request,
+    )
+    return serialize_menu_row(item)
+
+
+@router.delete("/rbac/menus/{menu_id}")
+async def delete_rbac_menu(
+    menu_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    item = await db.get(MenuItem, menu_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="菜单资源不存在")
+    if item.is_system:
+        raise HTTPException(status_code=400, detail="系统内置菜单/按钮不可删除，如需隐藏请关闭「显示」或「启用」开关")
+    child_cnt = (await db.scalar(select(func.count(MenuItem.id)).where(MenuItem.parent_id == menu_id))) or 0
+    if child_cnt > 0:
+        raise HTTPException(status_code=400, detail=f"该节点下仍有 {child_cnt} 个子节点，请先删除或移走子节点")
+    label = f"{item.name} ({item.code})"
+    await db.delete(item)
+    await db.commit()
+    await record_admin_audit(
+        db, principal, action="menu.delete", resource_type="menu", resource_name=label, request=request
+    )
+    return {"ok": True, "deleted_id": menu_id}
+
+
 @router.get("/rbac/roles", dependencies=[Depends(require_perm("rbac:manage"))])
 async def list_roles(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     roles = (await db.execute(select(Role).order_by(desc(Role.is_system), Role.id))).scalars().all()
+    _, extra_codes = await get_all_menus_and_perm_codes(db)
     counts_rows = (
         await db.execute(select(AdminUser.role, func.count(AdminUser.id)).group_by(AdminUser.role))
     ).all()
     count_map = {str(r[0]): int(r[1]) for r in counts_rows}
-    return [_role_to_dict(r, count_map.get(r.code, 0)) for r in roles]
+    return [_role_to_dict(r, count_map.get(r.code, 0), extra_codes) for r in roles]
 
 
 @router.post("/rbac/roles")
@@ -1636,7 +1880,8 @@ async def create_role(
         raise HTTPException(status_code=400, detail="角色标识仅支持小写字母开头，含小写字母/数字/下划线（2~41位）")
     if body.data_scope not in {"all", "own"}:
         raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
-    cleaned_perms = expand_permissions(body.permissions)
+    _, extra_codes = await get_all_menus_and_perm_codes(db)
+    cleaned_perms = expand_permissions(body.permissions, extra_codes)
     r = Role(
         code=code,
         name=body.name.strip() or code,
@@ -1661,7 +1906,7 @@ async def create_role(
         detail=f"data_scope={r.data_scope}, perms={len(cleaned_perms)}",
         request=request,
     )
-    return _role_to_dict(r, 0)
+    return _role_to_dict(r, 0, extra_codes)
 
 
 @router.patch("/rbac/roles/{role_id}")
@@ -1675,6 +1920,7 @@ async def update_role(
     r = await db.get(Role, role_id)
     if r is None:
         raise HTTPException(status_code=404, detail="角色不存在")
+    _, extra_codes = await get_all_menus_and_perm_codes(db)
     if body.name is not None and body.name.strip():
         r.name = body.name.strip()
     if body.description is not None:
@@ -1685,7 +1931,7 @@ async def update_role(
                 raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
             r.data_scope = body.data_scope
         if body.permissions is not None:
-            cleaned_perms = expand_permissions(body.permissions)
+            cleaned_perms = expand_permissions(body.permissions, extra_codes)
             r.permissions_json = json.dumps(cleaned_perms, ensure_ascii=False)
     await db.commit()
     await db.refresh(r)
@@ -1699,7 +1945,7 @@ async def update_role(
         detail=f"data_scope={r.data_scope}",
         request=request,
     )
-    return _role_to_dict(r, int(cnt))
+    return _role_to_dict(r, int(cnt), extra_codes)
 
 
 @router.delete("/rbac/roles/{role_id}")

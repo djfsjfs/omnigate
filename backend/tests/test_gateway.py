@@ -1680,3 +1680,148 @@ async def test_rbac_custom_roles_data_scope_live_reload_and_admin_audit():
             assert (await client.delete(f"/api/rbac/roles/{fin_role_id}", headers=admin_hdr)).status_code == 200
     finally:
         settings.omnigate_admin_auth_enabled = prev_auth
+
+
+@pytest.mark.asyncio
+async def test_rbac_dynamic_menu_and_button_management_and_sidebar_filtering():
+    """Verify dynamic Directory/Menu/Button resource tree CRUD, iframe URL guard, role permission linkage, and live sidebar filtering."""
+    from app.config import settings
+
+    prev_auth = settings.omnigate_admin_auth_enabled
+    settings.omnigate_admin_auth_enabled = True
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_admin = await client.post(
+                "/api/auth/login",
+                json={"username": settings.omnigate_admin_user, "password": settings.omnigate_admin_password},
+            )
+            assert r_admin.status_code == 200
+            admin_hdr = {"Authorization": f"Bearer {r_admin.json()['access_token']}"}
+
+            # 1. Seeded 24 menu/button nodes & 5 directory roots
+            r_menus = await client.get("/api/rbac/menus", headers=admin_hdr)
+            assert r_menus.status_code == 200
+            items = r_menus.json()["items"]
+            assert len(items) == 24
+            by_code = {m["code"]: m for m in items}
+            assert "dir_system" in by_code and "menu_rbac" in by_code
+
+            r_tree = await client.get("/api/rbac/permission-tree", headers=admin_hdr)
+            assert r_tree.status_code == 200
+            assert len(r_tree.json()) == 5
+
+            # System menu cannot be deleted; core menu_rbac cannot be disabled
+            assert (await client.delete(f"/api/rbac/menus/{by_code['menu_rbac']['id']}", headers=admin_hdr)).status_code == 400
+            assert (
+                await client.patch(
+                    f"/api/rbac/menus/{by_code['menu_rbac']['id']}", headers=admin_hdr, json={"enabled": False}
+                )
+            ).status_code == 400
+
+            # Unsafe URL scheme rejected
+            assert (
+                await client.post(
+                    "/api/rbac/menus",
+                    headers=admin_hdr,
+                    json={
+                        "parent_id": by_code["dir_system"]["id"],
+                        "code": "menu_xss",
+                        "name": "Bad Menu",
+                        "node_type": "menu",
+                        "route_type": "iframe",
+                        "external_url": "javascript:alert(1)",
+                    },
+                )
+            ).status_code == 400
+
+            # 2. Dynamically create an iframe menu + child button without redeploy
+            r_new_menu = await client.post(
+                "/api/rbac/menus",
+                headers=admin_hdr,
+                json={
+                    "parent_id": by_code["dir_system"]["id"],
+                    "code": "menu_api_docs",
+                    "name": "API 接口文档",
+                    "node_type": "menu",
+                    "route_type": "iframe",
+                    "external_url": "/docs",
+                    "perm_code": "docs:read",
+                    "icon": "file-text",
+                    "sort_order": 90,
+                },
+            )
+            assert r_new_menu.status_code == 200
+            docs_menu_id = r_new_menu.json()["id"]
+
+            r_new_btn = await client.post(
+                "/api/rbac/menus",
+                headers=admin_hdr,
+                json={
+                    "parent_id": docs_menu_id,
+                    "code": "btn_docs_export",
+                    "name": "导出 OpenAPI 规范",
+                    "node_type": "button",
+                    "perm_code": "docs:export",
+                },
+            )
+            assert r_new_btn.status_code == 200
+            docs_btn_id = r_new_btn.json()["id"]
+
+            # 3. Assign dynamic menu & button perm_codes to a custom role & verify filtered sidebar
+            r_role = await client.post(
+                "/api/rbac/roles",
+                headers=admin_hdr,
+                json={
+                    "code": "docs_viewer",
+                    "name": "接口文档访客",
+                    "data_scope": "own",
+                    "permissions": ["docs:read", "docs:export"],
+                },
+            )
+            assert r_role.status_code == 200
+            assert set(r_role.json()["permissions"]) == {"docs:read", "docs:export"}
+            docs_role_id = r_role.json()["id"]
+
+            r_u = await client.post(
+                "/api/users",
+                headers=admin_hdr,
+                json={"username": "docs_guest", "password": "docs_pass_123", "role": "docs_viewer"},
+            )
+            assert r_u.status_code == 200
+            docs_uid = r_u.json()["id"]
+
+            r_login = await client.post(
+                "/api/auth/login", json={"username": "docs_guest", "password": "docs_pass_123"}
+            )
+            assert r_login.status_code == 200
+            guest_hdr = {"Authorization": f"Bearer {r_login.json()['access_token']}"}
+
+            # Guest sidebar has ONLY dir_system -> menu_api_docs
+            sidebar = r_login.json()["menus"]
+            assert len(sidebar) == 1
+            assert sidebar[0]["code"] == "dir_system"
+            assert [m["code"] for m in sidebar[0]["children"]] == ["menu_api_docs"]
+
+            # Hiding menu immediately removes it from guest's /api/auth/me sidebar!
+            assert (
+                await client.patch(f"/api/rbac/menus/{docs_menu_id}", headers=admin_hdr, json={"visible": False})
+            ).status_code == 200
+            r_me = await client.get("/api/auth/me", headers=guest_hdr)
+            assert r_me.status_code == 200
+            assert r_me.json()["menus"] == []
+
+            # 4. Parent menu with child button cannot be deleted until child is removed
+            assert (await client.delete(f"/api/rbac/menus/{docs_menu_id}", headers=admin_hdr)).status_code == 400
+            assert (await client.delete(f"/api/rbac/menus/{docs_btn_id}", headers=admin_hdr)).status_code == 200
+            assert (await client.delete(f"/api/rbac/menus/{docs_menu_id}", headers=admin_hdr)).status_code == 200
+
+            # Audit log recorded menu lifecycle
+            r_audit = await client.get("/api/admin-audit-logs?resource_type=menu&limit=20", headers=admin_hdr)
+            assert r_audit.status_code == 200
+            assert {"menu.create", "menu.update", "menu.delete"}.issubset({a["action"] for a in r_audit.json()})
+
+            # Cleanup
+            assert (await client.delete(f"/api/users/{docs_uid}", headers=admin_hdr)).status_code == 200
+            assert (await client.delete(f"/api/rbac/roles/{docs_role_id}", headers=admin_hdr)).status_code == 200
+    finally:
+        settings.omnigate_admin_auth_enabled = prev_auth

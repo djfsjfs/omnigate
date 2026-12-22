@@ -289,3 +289,27 @@ class AdminAuditLog(Base):
     detail: Mapped[str] = mapped_column(String(512), default="")
     client_ip: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class MenuItem(Base):
+    """动态菜单与按钮资源树（目录 directory / 菜单 menu / 按钮 button）"""
+
+    __tablename__ = "menus"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, default=None)
+    code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    node_type: Mapped[str] = mapped_column(String(16), default="menu")  # directory | menu | button
+    route_type: Mapped[str] = mapped_column(String(16), default="builtin")  # builtin | iframe | external
+    component_key: Mapped[str] = mapped_column(String(64), default="")  # providers, models, plugins, ...
+    external_url: Mapped[str] = mapped_column(String(512), default="")  # for iframe / external
+    perm_code: Mapped[str] = mapped_column(String(80), default="", index=True)
+    icon: Mapped[str] = mapped_column(String(32), default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=100)
+    visible: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

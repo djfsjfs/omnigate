@@ -12,6 +12,7 @@ import {
   type AuditLogItem,
   type ExternalPluginFileItem,
   type ManagedModelItem,
+  type MenuTreeNode,
   type ModelSummaryItem,
   type PermissionGroup,
   type PlaygroundMessage,
@@ -27,7 +28,8 @@ import {
   type VirtualKeyItem,
 } from './api/client'
 
-type TabId = 'providers' | 'models' | 'plugins' | 'prompts' | 'tester' | 'overview' | 'keys' | 'logs' | 'rbac'
+type BuiltinTabId = 'providers' | 'models' | 'plugins' | 'prompts' | 'tester' | 'overview' | 'keys' | 'logs' | 'rbac'
+type TabId = BuiltinTabId | `custom:${string}`
 
 const theme = ref<'light' | 'dark'>(
   (localStorage.getItem('omnigate_theme') as 'light' | 'dark') || 'light'
@@ -43,12 +45,13 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
-const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs', 'rbac']
+const VALID_TABS: BuiltinTabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs', 'rbac']
 
 function readTabFromHash(): TabId {
   if (typeof window === 'undefined') return 'providers'
-  const raw = window.location.hash.replace(/^#\/?/, '').trim() as TabId
-  return VALID_TABS.includes(raw) ? raw : 'providers'
+  const raw = window.location.hash.replace(/^#\/?/, '').trim()
+  if (raw.startsWith('custom:') && raw.length > 7) return raw as TabId
+  return VALID_TABS.includes(raw as BuiltinTabId) ? (raw as BuiltinTabId) : 'providers'
 }
 
 const activeTab = ref<TabId>(readTabFromHash())
@@ -78,7 +81,7 @@ const hoveredChartIdx = ref<number | null>(null)
 // Login password visibility
 const showLoginPassword = ref(false)
 
-const TAB_TITLE_MAP: Record<TabId, string> = {
+const TAB_TITLE_MAP: Record<BuiltinTabId, string> = {
   providers: '供应商管理',
   models: '模型管理',
   plugins: '策略中心',
@@ -89,10 +92,78 @@ const TAB_TITLE_MAP: Record<TabId, string> = {
   logs: '审计日志',
   rbac: '权限中心',
 }
+
+// Dynamic sidebar menu tree from backend RBAC (Directory -> Menu)
+const dynamicMenuTree = ref<MenuTreeNode[]>([])
+const iframeReloadTick = ref(0)
+
+const flatSidebarMenus = computed<MenuTreeNode[]>(() => {
+  const out: MenuTreeNode[] = []
+  for (const grp of dynamicMenuTree.value) {
+    for (const m of grp.children || []) {
+      if (m.node_type === 'menu') out.push(m)
+    }
+  }
+  return out
+})
+
+const activeCustomMenu = computed<MenuTreeNode | null>(() => {
+  if (!activeTab.value.startsWith('custom:')) return null
+  const code = activeTab.value.slice(7)
+  return flatSidebarMenus.value.find((m) => m.code === code) || null
+})
+
+function resolveBuiltinTabKey(m: MenuTreeNode): BuiltinTabId {
+  const raw = m.component_key === 'apps' ? 'keys' : m.component_key
+  return VALID_TABS.includes(raw as BuiltinTabId) ? (raw as BuiltinTabId) : 'providers'
+}
+
+function isMenuActive(m: MenuTreeNode): boolean {
+  if (m.route_type === 'iframe') return activeTab.value === `custom:${m.code}`
+  if (m.route_type === 'external') return false
+  return activeTab.value === resolveBuiltinTabKey(m)
+}
+
+function openSidebarMenu(m: MenuTreeNode) {
+  if (m.route_type === 'external') {
+    if (m.external_url) window.open(m.external_url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  if (m.route_type === 'iframe') {
+    activeTab.value = `custom:${m.code}`
+    return
+  }
+  const target = resolveBuiltinTabKey(m)
+  activeTab.value = target
+  if (target === 'models') modelPageMode.value = 'list'
+  if (target === 'rbac') loadRbacData()
+}
+
+function menuBadge(m: MenuTreeNode): { text: string; cls: string } | null {
+  if (m.route_type === 'iframe') return { text: '内嵌', cls: 'og-badge-accent' }
+  if (m.route_type === 'external') return { text: '外链 ↗', cls: 'og-surface' }
+  const k = resolveBuiltinTabKey(m)
+  if (k === 'providers') return { text: String(providers.value.length), cls: 'og-badge-accent' }
+  if (k === 'models') return { text: String(managedModels.value.length), cls: 'og-badge-accent' }
+  if (k === 'plugins') return { text: `${enabledPluginCount.value}/${plugins.value.length}`, cls: 'og-surface' }
+  if (k === 'prompts') return { text: String(promptTemplates.value.length), cls: 'og-surface' }
+  if (k === 'keys') return { text: String(keys.value.length), cls: 'og-badge-accent' }
+  if (k === 'tester') return { text: '实时', cls: 'og-badge-success' }
+  if (k === 'rbac' && rolesList.value.length) return { text: String(rolesList.value.length), cls: 'og-surface' }
+  return null
+}
+
 watch(
-  activeTab,
-  (tab) => {
-    document.title = `${TAB_TITLE_MAP[tab] || '控制台'} · OmniGate`
+  [activeTab, flatSidebarMenus],
+  ([tab]) => {
+    let title = '控制台'
+    if (tab.startsWith('custom:')) {
+      title = activeCustomMenu.value?.name || '自定义页面'
+    } else {
+      const dyn = flatSidebarMenus.value.find((m) => m.route_type === 'builtin' && resolveBuiltinTabKey(m) === tab)
+      title = dyn?.name || TAB_TITLE_MAP[tab as BuiltinTabId] || '控制台'
+    }
+    document.title = `${title} · OmniGate`
     if (typeof window !== 'undefined' && window.location.hash !== `#${tab}`) {
       window.history.replaceState(null, '', `#${tab}`)
     }
@@ -136,6 +207,7 @@ function applyPrincipalState(st: {
   role_name?: string
   data_scope?: 'all' | 'own'
   permissions?: string[]
+  menus?: MenuTreeNode[]
   is_super_admin?: boolean
   is_env_root?: boolean
 }) {
@@ -145,12 +217,31 @@ function applyPrincipalState(st: {
   adminRoleName.value = st.role_name || st.role || '超级管理员'
   adminDataScope.value = st.data_scope || 'all'
   adminPermissions.value = Array.isArray(st.permissions) ? st.permissions : []
+  if (Array.isArray(st.menus)) {
+    dynamicMenuTree.value = st.menus
+  }
   adminIsSuper.value = Boolean(st.is_super_admin)
   adminIsEnvRoot.value = Boolean(st.is_env_root)
 }
 
+async function refreshAuthPrincipal() {
+  try {
+    const st = await api.getAuthStatus()
+    if (st.authenticated) {
+      applyPrincipalState(st)
+      ensurePermittedActiveTab()
+    }
+  } catch {
+    // ignore transient errors
+  }
+}
+
 function ensurePermittedActiveTab() {
-  const tabPermMap: Record<TabId, () => boolean> = {
+  if (activeTab.value.startsWith('custom:')) {
+    const code = activeTab.value.slice(7)
+    if (flatSidebarMenus.value.some((m) => m.code === code)) return
+  }
+  const tabPermMap: Record<BuiltinTabId, () => boolean> = {
     providers: () => can('providers:read'),
     models: () => can('models:read'),
     plugins: () => can('plugins:read'),
@@ -161,7 +252,13 @@ function ensurePermittedActiveTab() {
     logs: () => can('logs:read'),
     rbac: () => can('rbac:manage') || can('admin_audit:read'),
   }
-  if (!tabPermMap[activeTab.value]()) {
+  const curIsBuiltin = VALID_TABS.includes(activeTab.value as BuiltinTabId)
+  if (!curIsBuiltin || !tabPermMap[activeTab.value as BuiltinTabId]()) {
+    const firstSidebar = flatSidebarMenus.value.find((m) => m.route_type !== 'external')
+    if (firstSidebar) {
+      openSidebarMenu(firstSidebar)
+      return
+    }
     const firstAllowed = VALID_TABS.find((t) => tabPermMap[t]())
     if (firstAllowed) activeTab.value = firstAllowed
   }
@@ -190,13 +287,263 @@ async function submitChangePassword() {
   }
 }
 
-// ==================== PERMISSION CENTER (RBAC: USERS + ROLES + ADMIN AUDIT) ====================
-const rbacSubTab = ref<'users' | 'roles' | 'audit'>('users')
+// ==================== PERMISSION CENTER (RBAC: USERS + ROLES + MENUS + ADMIN AUDIT) ====================
+const rbacSubTab = ref<'users' | 'roles' | 'menus' | 'audit'>('users')
 const permissionCatalog = ref<PermissionGroup[]>([])
+const permissionTree = ref<MenuTreeNode[]>([])
+const rbacMenuItems = ref<MenuTreeNode[]>([])
+const rbacMenuTree = ref<MenuTreeNode[]>([])
 const rolesList = ref<RoleItem[]>([])
 const adminUsers = ref<AdminUserItem[]>([])
 const adminAuditLogs = ref<AdminAuditLogItem[]>([])
 const adminAuditFilter = ref('all')
+
+const BUILTIN_COMPONENT_OPTIONS = [
+  { key: 'providers', label: '供应商管理 (providers)' },
+  { key: 'models', label: '模型管理 (models)' },
+  { key: 'plugins', label: '策略中心 (plugins)' },
+  { key: 'prompts', label: 'Prompt 模板 (prompts)' },
+  { key: 'keys', label: '应用管理 (keys)' },
+  { key: 'tester', label: '在线调试 (tester)' },
+  { key: 'overview', label: '监控大盘 (overview)' },
+  { key: 'logs', label: '审计日志 (logs)' },
+  { key: 'rbac', label: '权限中心 (rbac)' },
+]
+
+const flattenedMenuRows = computed<{ node: MenuTreeNode; depth: number; parentName: string }[]>(() => {
+  const out: { node: MenuTreeNode; depth: number; parentName: string }[] = []
+  const walk = (nodes: MenuTreeNode[], depth: number, parentName: string) => {
+    for (const n of nodes) {
+      out.push({ node: n, depth, parentName })
+      if (n.children && n.children.length) {
+        walk(n.children, depth + 1, n.name)
+      }
+    }
+  }
+  walk(rbacMenuTree.value, 0, '顶级')
+  return out
+})
+
+const directoryOptions = computed(() => rbacMenuItems.value.filter((m) => m.node_type === 'directory'))
+const menuParentOptions = computed(() => rbacMenuItems.value.filter((m) => m.node_type === 'menu'))
+
+// Menu & Button Drawer
+const showMenuDrawer = ref(false)
+const editingMenuId = ref<number | null>(null)
+const menuForm = ref({
+  parent_id: null as number | null,
+  code: '',
+  name: '',
+  node_type: 'menu' as 'directory' | 'menu' | 'button',
+  route_type: 'iframe' as 'builtin' | 'iframe' | 'external',
+  component_key: '',
+  external_url: '',
+  perm_code: '',
+  icon: 'globe',
+  sort_order: 100,
+  visible: true,
+  enabled: true,
+  description: '',
+})
+
+function openCreateMenuDrawer(nodeType: 'directory' | 'menu' | 'button', parentId: number | null = null) {
+  editingMenuId.value = null
+  const defaultParent =
+    nodeType === 'directory'
+      ? null
+      : parentId !== null
+        ? parentId
+        : nodeType === 'menu'
+          ? directoryOptions.value[0]?.id ?? null
+          : menuParentOptions.value[0]?.id ?? null
+  menuForm.value = {
+    parent_id: defaultParent,
+    code: '',
+    name: '',
+    node_type: nodeType,
+    route_type: nodeType === 'menu' ? 'iframe' : 'builtin',
+    component_key: '',
+    external_url: '',
+    perm_code: '',
+    icon: nodeType === 'directory' ? 'layers' : nodeType === 'menu' ? 'globe' : '',
+    sort_order: 100,
+    visible: true,
+    enabled: true,
+    description: '',
+  }
+  showMenuDrawer.value = true
+}
+
+function openEditMenuDrawer(node: MenuTreeNode) {
+  editingMenuId.value = node.id
+  menuForm.value = {
+    parent_id: node.parent_id,
+    code: node.code,
+    name: node.name,
+    node_type: node.node_type,
+    route_type: node.route_type,
+    component_key: node.component_key,
+    external_url: node.external_url,
+    perm_code: node.perm_code,
+    icon: node.icon,
+    sort_order: node.sort_order,
+    visible: node.visible,
+    enabled: node.enabled,
+    description: node.description,
+  }
+  showMenuDrawer.value = true
+}
+
+function applyMenuPreset(preset: 'swagger' | 'prometheus' | 'external') {
+  menuForm.value.node_type = 'menu'
+  if (preset === 'swagger') {
+    menuForm.value.code = 'menu_api_docs'
+    menuForm.value.name = 'API 接口文档'
+    menuForm.value.route_type = 'iframe'
+    menuForm.value.external_url = '/docs'
+    menuForm.value.perm_code = 'docs:read'
+    menuForm.value.icon = 'file-text'
+    menuForm.value.description = '内嵌 FastAPI Swagger 在线接口文档，无需发版动态接入'
+  } else if (preset === 'prometheus') {
+    menuForm.value.code = 'menu_prom_metrics'
+    menuForm.value.name = 'Prometheus 指标'
+    menuForm.value.route_type = 'iframe'
+    menuForm.value.external_url = '/metrics'
+    menuForm.value.perm_code = 'metrics:read'
+    menuForm.value.icon = 'bar-chart'
+    menuForm.value.description = '内嵌实时 Prometheus 文本监控指标页'
+  } else {
+    menuForm.value.code = 'menu_ext_portal'
+    menuForm.value.name = '外部监控中心'
+    menuForm.value.route_type = 'external'
+    menuForm.value.external_url = 'https://grafana.example.com'
+    menuForm.value.perm_code = 'portal:open'
+    menuForm.value.icon = 'external-link'
+    menuForm.value.description = '新窗口跳转至外部运维或 BI 门户'
+  }
+}
+
+async function saveMenuNode() {
+  if (!menuForm.value.name.trim()) {
+    showToast('请填写资源名称', 'warn')
+    return
+  }
+  if (editingMenuId.value === null && !menuForm.value.code.trim()) {
+    showToast('请填写唯一的资源标识 (code)', 'warn')
+    return
+  }
+  try {
+    if (editingMenuId.value === null) {
+      await api.createMenu({
+        parent_id: menuForm.value.node_type === 'directory' ? null : menuForm.value.parent_id,
+        code: menuForm.value.code.trim(),
+        name: menuForm.value.name.trim(),
+        node_type: menuForm.value.node_type,
+        route_type: menuForm.value.route_type,
+        component_key: menuForm.value.component_key.trim(),
+        external_url: menuForm.value.external_url.trim(),
+        perm_code: menuForm.value.perm_code.trim(),
+        icon: menuForm.value.icon.trim(),
+        sort_order: Number(menuForm.value.sort_order) || 100,
+        visible: menuForm.value.visible,
+        enabled: menuForm.value.enabled,
+        description: menuForm.value.description.trim(),
+      })
+      showToast(`已新增${menuForm.value.node_type === 'directory' ? '目录' : menuForm.value.node_type === 'button' ? '按钮权限' : '菜单'}：${menuForm.value.name}（免发版即时生效）`)
+    } else {
+      await api.updateMenu(editingMenuId.value, {
+        parent_id: menuForm.value.node_type === 'directory' ? null : menuForm.value.parent_id,
+        clear_parent: menuForm.value.node_type === 'menu' && menuForm.value.parent_id === null,
+        name: menuForm.value.name.trim(),
+        route_type: menuForm.value.route_type,
+        component_key: menuForm.value.component_key.trim(),
+        external_url: menuForm.value.external_url.trim(),
+        perm_code: menuForm.value.perm_code.trim(),
+        icon: menuForm.value.icon.trim(),
+        sort_order: Number(menuForm.value.sort_order) || 100,
+        visible: menuForm.value.visible,
+        enabled: menuForm.value.enabled,
+        description: menuForm.value.description.trim(),
+      })
+      showToast(`已更新资源「${menuForm.value.name}」（左侧导航已实时同步）`)
+    }
+    showMenuDrawer.value = false
+    await Promise.all([loadRbacData(), refreshAuthPrincipal()])
+  } catch (e: unknown) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function toggleMenuField(node: MenuTreeNode, field: 'visible' | 'enabled') {
+  try {
+    await api.updateMenu(node.id, { [field]: !node[field] })
+    await Promise.all([loadRbacData(), refreshAuthPrincipal()])
+    showToast(`已更新「${node.name}」状态`)
+  } catch (e: unknown) {
+    showToast(`操作失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function removeMenuNode(node: MenuTreeNode) {
+  if (!window.confirm(`确定删除资源「${node.name}」吗？`)) return
+  try {
+    await api.deleteMenu(node.id)
+    await Promise.all([loadRbacData(), refreshAuthPrincipal()])
+    showToast(`已删除资源：${node.name}`, 'warn')
+  } catch (e: unknown) {
+    showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+function collectNodePermCodes(node: MenuTreeNode): string[] {
+  const out: string[] = []
+  if (node.perm_code) out.push(node.perm_code)
+  for (const ch of node.children || []) {
+    out.push(...collectNodePermCodes(ch))
+  }
+  return Array.from(new Set(out))
+}
+
+function toggleRolePermDir(dirNode: MenuTreeNode) {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  const codes = collectNodePermCodes(dirNode)
+  if (!codes.length) return
+  const allOn = codes.every((c) => roleDraft.value.permissions.includes(c))
+  if (allOn) {
+    roleDraft.value.permissions = roleDraft.value.permissions.filter((c) => !codes.includes(c))
+  } else {
+    for (const c of codes) {
+      if (!roleDraft.value.permissions.includes(c)) roleDraft.value.permissions.push(c)
+    }
+  }
+}
+
+function toggleRoleMenuPerm(menuNode: MenuTreeNode) {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  if (!menuNode.perm_code) return
+  const childCodes = (menuNode.children || []).map((c) => c.perm_code).filter(Boolean)
+  const hasMenu = roleDraft.value.permissions.includes(menuNode.perm_code)
+  if (hasMenu) {
+    const removeSet = new Set([menuNode.perm_code, ...childCodes])
+    roleDraft.value.permissions = roleDraft.value.permissions.filter((c) => !removeSet.has(c))
+  } else {
+    roleDraft.value.permissions.push(menuNode.perm_code)
+  }
+}
+
+function toggleRoleButtonPerm(btnNode: MenuTreeNode, parentMenu: MenuTreeNode) {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  if (!btnNode.perm_code) return
+  const idx = roleDraft.value.permissions.indexOf(btnNode.perm_code)
+  if (idx >= 0) {
+    roleDraft.value.permissions.splice(idx, 1)
+  } else {
+    roleDraft.value.permissions.push(btnNode.perm_code)
+    if (parentMenu.perm_code && !roleDraft.value.permissions.includes(parentMenu.perm_code)) {
+      roleDraft.value.permissions.push(parentMenu.perm_code)
+    }
+  }
+}
 
 // User Drawer (Create / Edit Member + Assign Apps)
 const showUserDrawer = ref(false)
@@ -290,7 +637,7 @@ async function saveRoleMatrix() {
         data_scope: roleDraft.value.data_scope,
         permissions: roleDraft.value.permissions,
       })
-      await loadRbacData()
+      await Promise.all([loadRbacData(), refreshAuthPrincipal()])
       selectRoleForEdit(updated)
       showToast(`已保存角色「${updated.name}」权限矩阵（即时生效）`)
     }
@@ -418,7 +765,12 @@ async function loadRbacData() {
           else if (rs.length) selectRoleForEdit(rs[0])
         }
       }),
-      api.getUsers().then((us) => (adminUsers.value = us))
+      api.getUsers().then((us) => (adminUsers.value = us)),
+      api.getMenus().then((res) => {
+        rbacMenuItems.value = res.items
+        rbacMenuTree.value = res.tree
+      }),
+      api.getPermissionTree().then((tree) => (permissionTree.value = tree))
     )
   }
   if (can('admin_audit:read')) {
@@ -1483,19 +1835,29 @@ interface CommandPaletteItem {
 }
 
 const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
-  const items: CommandPaletteItem[] = [
-    { id: 'tab-providers', group: '页面导航', label: '供应商管理', hint: `${providers.value.length} 个供应商`, run: () => { activeTab.value = 'providers' } },
-    { id: 'tab-models', group: '页面导航', label: '模型管理', hint: `${managedModels.value.length} 个模型`, run: () => { activeTab.value = 'models'; modelPageMode.value = 'list' } },
-    { id: 'tab-plugins', group: '页面导航', label: '策略中心', hint: `${enabledPluginCount.value}/${plugins.value.length} 已启用`, run: () => { activeTab.value = 'plugins' } },
-    { id: 'tab-prompts', group: '页面导航', label: 'Prompt 模板', hint: `${promptTemplates.value.length} 个模板`, run: () => { activeTab.value = 'prompts' } },
-    { id: 'tab-tester', group: '页面导航', label: '在线调试', hint: 'Apifox 风格 SSE 工作台', run: () => { activeTab.value = 'tester' } },
-    { id: 'tab-overview', group: '页面导航', label: '监控大盘', hint: '趋势图表与预算消耗', run: () => { activeTab.value = 'overview' } },
-    { id: 'tab-keys', group: '页面导航', label: '应用管理', hint: `${keys.value.length} 个应用`, run: () => { activeTab.value = 'keys' } },
-    { id: 'tab-logs', group: '页面导航', label: '审计日志', hint: '全链路策略轨迹', run: () => { activeTab.value = 'logs' } },
+  const items: CommandPaletteItem[] = []
+  for (const m of flatSidebarMenus.value) {
+    const badge = menuBadge(m)
+    items.push({
+      id: `menu-${m.code}`,
+      group: '页面导航',
+      label: m.name,
+      hint: badge?.text || m.description || m.code,
+      run: () => { openSidebarMenu(m) },
+    })
+  }
+  items.push(
     { id: 'act-theme', group: '快捷操作', label: theme.value === 'light' ? '切换为暗色主题' : '切换为亮色主题', hint: '外观', run: () => { toggleTheme() } },
-    { id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } },
-    { id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } },
-  ]
+  )
+  if (can('models:write')) {
+    items.push({ id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } })
+  }
+  if (can('apps:write')) {
+    items.push({ id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } })
+  }
+  if (can('rbac:manage')) {
+    items.push({ id: 'act-new-menu', group: '快捷操作', label: '新增动态菜单 / 内嵌页', hint: '权限中心', run: () => { activeTab.value = 'rbac'; rbacSubTab.value = 'menus'; loadRbacData(); openCreateMenuDrawer('menu') } })
+  }
   for (const p of providers.value) {
     items.push({
       id: `pv-${p.id}`,
@@ -1542,6 +1904,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showKeyModal.value) { showKeyModal.value = false; return }
     if (showAlertModal.value) { showAlertModal.value = false; return }
     if (showPromptModal.value) { showPromptModal.value = false; return }
+    if (showMenuDrawer.value) { showMenuDrawer.value = false; return }
     if (showUserDrawer.value) { showUserDrawer.value = false; return }
     if (showChangePwdModal.value) { showChangePwdModal.value = false; return }
     if (showPluginIdeModal.value) { showPluginIdeModal.value = false; return }
@@ -2834,117 +3197,43 @@ onUnmounted(() => {
       </div>
 
       <nav class="p-2.5 flex lg:flex-col gap-1 overflow-x-auto whitespace-nowrap text-xs flex-1 lg:overflow-y-auto">
-        <div v-if="can('providers:read') || can('models:read')" class="hidden lg:block px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">模型接入</div>
-        <button
-          v-if="can('providers:read')"
-          @click="activeTab = 'providers'"
-          :class="activeTab === 'providers' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
-            <span>供应商管理</span>
-          </span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ providers.length }}</span>
-        </button>
-        <button
-          v-if="can('models:read')"
-          @click="activeTab = 'models'; modelPageMode = 'list'"
-          :class="activeTab === 'models' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 18 9 5 9-5"/></svg>
-            <span>模型管理</span>
-          </span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ managedModels.length }}</span>
-        </button>
-
-        <div v-if="can('plugins:read') || can('prompts:read') || can('apps:read') || can('tester:use')" class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">网关治理</div>
-        <button
-          v-if="can('plugins:read')"
-          @click="activeTab = 'plugins'"
-          :class="activeTab === 'plugins' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V7l-8-4Z"/></svg>
-            <span>策略中心</span>
-          </span>
-          <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ enabledPluginCount }}/{{ plugins.length }}</span>
-        </button>
-        <button
-          v-if="can('prompts:read')"
-          @click="activeTab = 'prompts'"
-          :class="activeTab === 'prompts' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-            <span>Prompt 模板</span>
-          </span>
-          <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ promptTemplates.length }}</span>
-        </button>
-        <button
-          v-if="can('apps:read')"
-          @click="activeTab = 'keys'"
-          :class="activeTab === 'keys' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2m-3 0h3v3m-5 2 2 2"/></svg>
-            <span>应用管理</span>
-          </span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ keys.length }}</span>
-        </button>
-        <button
-          v-if="can('tester:use')"
-          @click="activeTab = 'tester'"
-          :class="activeTab === 'tester' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m8 9 3 3-3 3"/><path d="M13 15h4"/><rect x="3" y="4" width="18" height="16" rx="2"/></svg>
-            <span>在线调试</span>
-          </span>
-          <span class="og-badge-success px-1.5 py-0.5 rounded">实时</span>
-        </button>
-
-        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">观测与权限</div>
-        <button
-          v-if="can('overview:read')"
-          @click="activeTab = 'overview'"
-          :class="activeTab === 'overview' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>
-            <span>监控大盘</span>
-          </span>
-        </button>
-        <button
-          v-if="can('logs:read')"
-          @click="activeTab = 'logs'"
-          :class="activeTab === 'logs' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
-            <span>审计日志</span>
-          </span>
-        </button>
-        <button
-          v-if="can('rbac:manage') || can('admin_audit:read')"
-          @click="activeTab = 'rbac'; loadRbacData()"
-          :class="activeTab === 'rbac' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-            <span>权限中心</span>
-          </span>
-          <span v-if="rolesList.length" class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ rolesList.length }}</span>
-        </button>
+        <template v-for="(grp, gIdx) in dynamicMenuTree" :key="grp.code">
+          <div
+            :class="gIdx === 0 ? 'pt-1' : 'pt-3'"
+            class="hidden lg:block px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted"
+          >
+            {{ grp.name }}
+          </div>
+          <button
+            v-for="m in grp.children"
+            :key="m.code"
+            @click="openSidebarMenu(m)"
+            :class="isMenuActive(m) ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
+            class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
+          >
+            <span class="flex items-center gap-2 min-w-0">
+              <svg v-if="m.icon === 'server'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+              <svg v-else-if="m.icon === 'cpu'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 18 9 5 9-5"/></svg>
+              <svg v-else-if="m.icon === 'sliders'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V7l-8-4Z"/></svg>
+              <svg v-else-if="m.icon === 'file-text'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+              <svg v-else-if="m.icon === 'key'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2m-3 0h3v3m-5 2 2 2"/></svg>
+              <svg v-else-if="m.icon === 'play'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m8 9 3 3-3 3"/><path d="M13 15h4"/><rect x="3" y="4" width="18" height="16" rx="2"/></svg>
+              <svg v-else-if="m.icon === 'bar-chart'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>
+              <svg v-else-if="m.icon === 'list'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+              <svg v-else-if="m.icon === 'users'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              <svg v-else-if="m.route_type === 'external' || m.icon === 'external-link'" class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              <svg v-else class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              <span class="truncate">{{ m.name }}</span>
+            </span>
+            <span
+              v-if="menuBadge(m)"
+              :class="menuBadge(m)!.cls"
+              class="px-1.5 py-0.5 rounded font-mono og-tabular shrink-0"
+            >
+              {{ menuBadge(m)!.text }}
+            </span>
+          </button>
+        </template>
       </nav>
 
       <div class="hidden lg:block mt-auto p-3 border-t og-border space-y-2 text-xs">
@@ -5679,7 +5968,15 @@ onUnmounted(() => {
                 :class="rbacSubTab === 'roles' ? 'bg-indigo-600 text-white' : 'og-muted'"
                 class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
               >
-                角色与权限矩阵 ({{ rolesList.length }})
+                角色与权限树 ({{ rolesList.length }})
+              </button>
+              <button
+                v-if="can('rbac:manage')"
+                @click="rbacSubTab = 'menus'"
+                :class="rbacSubTab === 'menus' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                菜单与按钮 ({{ rbacMenuItems.length }})
               </button>
               <button
                 v-if="can('admin_audit:read')"
@@ -5706,6 +6003,20 @@ onUnmounted(() => {
           >
             + 新建自定义角色
           </button>
+          <div v-else-if="rbacSubTab === 'menus' && can('rbac:manage')" class="flex items-center gap-2">
+            <button
+              @click="openCreateMenuDrawer('directory')"
+              class="og-btn-ghost px-3 py-2 rounded-lg border font-medium cursor-pointer"
+            >
+              + 新增目录
+            </button>
+            <button
+              @click="openCreateMenuDrawer('menu')"
+              class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            >
+              + 新增菜单 / 内嵌页
+            </button>
+          </div>
         </div>
 
         <!-- SUB-TAB 1: MEMBERS -->
@@ -5857,56 +6168,223 @@ onUnmounted(() => {
               <input v-model="roleDraft.description" placeholder="说明该角色适用的业务岗位..." class="og-input w-full border rounded-lg px-3 py-2" />
             </div>
 
-            <!-- Grouped Permission Checkboxes Matrix -->
+            <!-- Dynamic Menu & Button Permission Tree Matrix -->
             <div class="space-y-3">
-              <div class="flex items-center justify-between">
-                <span class="font-semibold text-sm">功能权限矩阵（已选 {{ roleDraft.permissions.length }} 项）</span>
+              <div class="flex items-center justify-between flex-wrap gap-2">
+                <span class="font-semibold text-sm">菜单与按钮权限树（已选 {{ roleDraft.permissions.length }} 项）</span>
                 <span v-if="selectedRoleObj?.code === 'super_admin'" class="og-badge-warn px-2 py-0.5 rounded">
                   超级管理员默认锁定全量权限
                 </span>
+                <span v-else class="og-muted">动态同步「菜单与按钮」资源树：勾选按钮自动勾选所属菜单</span>
               </div>
 
-              <div v-for="grp in permissionCatalog" :key="grp.group" class="og-surface border rounded-xl p-3.5 space-y-2.5">
+              <div v-for="dir in permissionTree" :key="dir.id" class="og-surface border rounded-xl p-3.5 space-y-2.5">
                 <div class="flex items-center justify-between pb-1.5 border-b og-border">
-                  <span class="font-semibold">{{ grp.group }}</span>
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold">{{ dir.name }}</span>
+                    <span class="og-card border px-1.5 py-0.5 rounded text-[10px] og-muted">
+                      {{ dir.node_type === 'directory' ? '目录' : '顶级菜单' }}
+                    </span>
+                    <span v-if="!dir.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
+                  </div>
                   <button
-                    v-if="selectedRoleObj?.code !== 'super_admin'"
-                    @click="toggleRolePermGroup(grp)"
+                    v-if="selectedRoleObj?.code !== 'super_admin' && collectNodePermCodes(dir).length"
+                    @click="toggleRolePermDir(dir)"
                     class="hover:underline cursor-pointer"
                     style="color: var(--og-accent-text)"
                   >
-                    {{ grp.items.every((i) => roleDraft.permissions.includes(i.code)) ? '取消全选' : '全选本组' }}
+                    {{ collectNodePermCodes(dir).every((c) => roleDraft.permissions.includes(c)) ? '取消全选' : '全选本目录' }}
                   </button>
                 </div>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  <label
-                    v-for="item in grp.items"
-                    :key="item.code"
-                    :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
-                    class="og-card border rounded-lg p-2.5 flex items-start gap-2.5"
+
+                <!-- Menus inside Directory (or standalone root menu) -->
+                <div class="space-y-2">
+                  <div
+                    v-for="m in dir.node_type === 'directory' ? dir.children : [dir]"
+                    :key="m.id"
+                    class="og-card border rounded-lg p-3 space-y-2"
                   >
-                    <input
-                      type="checkbox"
-                      :checked="roleDraft.permissions.includes(item.code)"
-                      :disabled="selectedRoleObj?.code === 'super_admin'"
-                      @change="toggleRolePerm(item.code)"
-                      class="mt-0.5 shrink-0"
-                    />
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-1.5 flex-wrap">
-                        <span class="font-medium">{{ item.label }}</span>
-                        <span class="font-mono text-[10px] og-muted">{{ item.code }}</span>
+                    <label
+                      :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
+                      class="flex items-start gap-2.5"
+                    >
+                      <input
+                        v-if="m.perm_code"
+                        type="checkbox"
+                        :checked="roleDraft.permissions.includes(m.perm_code)"
+                        :disabled="selectedRoleObj?.code === 'super_admin'"
+                        @change="toggleRoleMenuPerm(m)"
+                        class="mt-0.5 shrink-0"
+                      />
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                          <span class="font-semibold">{{ m.name }}</span>
+                          <span
+                            :class="m.route_type === 'iframe' ? 'og-badge-accent' : m.route_type === 'external' ? 'og-badge-warn' : 'og-surface og-muted border'"
+                            class="px-1.5 py-0.5 rounded text-[10px]"
+                          >
+                            {{ m.route_type === 'iframe' ? '内嵌页' : m.route_type === 'external' ? '外链' : '内置菜单' }}
+                          </span>
+                          <span v-if="m.perm_code" class="font-mono text-[10px] og-muted">{{ m.perm_code }}</span>
+                          <span v-if="!m.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
+                        </div>
+                        <div v-if="m.description" class="og-muted text-[11px] mt-0.5">{{ m.description }}</div>
                       </div>
-                      <div class="og-muted text-[11px] mt-0.5 leading-relaxed">{{ item.description }}</div>
+                    </label>
+
+                    <!-- Child Button Permissions under this Menu -->
+                    <div
+                      v-if="m.children && m.children.length"
+                      class="pl-5 pt-2 border-t og-border grid grid-cols-1 md:grid-cols-2 gap-2"
+                    >
+                      <label
+                        v-for="btn in m.children"
+                        :key="btn.id"
+                        :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
+                        class="og-surface border rounded-lg px-2.5 py-2 flex items-start gap-2"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="roleDraft.permissions.includes(btn.perm_code)"
+                          :disabled="selectedRoleObj?.code === 'super_admin'"
+                          @change="toggleRoleButtonPerm(btn, m)"
+                          class="mt-0.5 shrink-0"
+                        />
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5 flex-wrap">
+                            <span class="og-badge-success px-1 py-0.5 rounded text-[10px]">按钮</span>
+                            <span class="font-medium">{{ btn.name }}</span>
+                            <span class="font-mono text-[10px] og-muted">{{ btn.perm_code }}</span>
+                          </div>
+                          <div v-if="btn.description" class="og-muted text-[11px] mt-0.5 leading-relaxed">{{ btn.description }}</div>
+                        </div>
+                      </label>
                     </div>
-                  </label>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- SUB-TAB 3: ADMIN OPERATION AUDIT LOGS -->
+        <!-- SUB-TAB 3: DYNAMIC MENU & BUTTON RESOURCE TREE -->
+        <div v-else-if="rbacSubTab === 'menus' && can('rbac:manage')" class="space-y-3">
+          <div class="og-card border rounded-xl overflow-hidden shadow-xs">
+            <div class="px-4 py-2.5 og-surface border-b og-border flex flex-wrap items-center justify-between gap-2 og-muted">
+              <span>支持动态管理左侧导航的「目录 → 菜单 → 按钮」资源树：新增内嵌页 (iframe) / 外链菜单、改名、排序与按钮权限均免发版实时生效。</span>
+              <span class="font-mono">共 {{ rbacMenuItems.length }} 个节点</span>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left">
+                <thead class="og-surface og-muted border-b og-border">
+                  <tr>
+                    <th class="px-4 py-2.5 font-medium">资源名称 / 层级</th>
+                    <th class="px-4 py-2.5 font-medium">类型</th>
+                    <th class="px-4 py-2.5 font-medium">权限标识 (perm_code)</th>
+                    <th class="px-4 py-2.5 font-medium">目标组件 / URL</th>
+                    <th class="px-4 py-2.5 font-medium">排序</th>
+                    <th class="px-4 py-2.5 font-medium">显示 / 启用</th>
+                    <th class="px-4 py-2.5 font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y og-border">
+                  <tr v-for="row in flattenedMenuRows" :key="row.node.id" class="og-row-hover">
+                    <td class="px-4 py-2.5 whitespace-nowrap">
+                      <div class="flex items-center gap-2" :style="{ paddingLeft: `${row.depth * 22}px` }">
+                        <span v-if="row.depth > 0" class="og-muted font-mono">└─</span>
+                        <div>
+                          <div class="font-medium flex items-center gap-1.5">
+                            <span>{{ row.node.name }}</span>
+                            <span v-if="row.node.is_system" class="og-surface border px-1 py-0.5 rounded text-[10px] og-muted">内置</span>
+                          </div>
+                          <div class="font-mono text-[11px] og-muted">{{ row.node.code }}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td class="px-4 py-2.5 whitespace-nowrap">
+                      <span
+                        v-if="row.node.node_type === 'directory'"
+                        class="og-surface border px-2 py-0.5 rounded font-medium"
+                      >
+                        目录
+                      </span>
+                      <span
+                        v-else-if="row.node.node_type === 'button'"
+                        class="og-badge-success px-2 py-0.5 rounded font-medium"
+                      >
+                        按钮权限
+                      </span>
+                      <span
+                        v-else
+                        :class="row.node.route_type === 'iframe' ? 'og-badge-accent' : row.node.route_type === 'external' ? 'og-badge-warn' : 'og-badge-accent'"
+                        class="px-2 py-0.5 rounded font-medium"
+                      >
+                        {{ row.node.route_type === 'iframe' ? '内嵌页' : row.node.route_type === 'external' ? '外链菜单' : '内置菜单' }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-2.5 font-mono whitespace-nowrap">
+                      <span v-if="row.node.perm_code" class="og-surface border px-1.5 py-0.5 rounded">{{ row.node.perm_code }}</span>
+                      <span v-else class="og-muted">-</span>
+                    </td>
+                    <td class="px-4 py-2.5 font-mono max-w-[220px] truncate og-muted">
+                      <template v-if="row.node.node_type === 'menu'">
+                        {{ row.node.route_type === 'builtin' ? `view:${row.node.component_key || '-'}` : row.node.external_url || '-' }}
+                      </template>
+                      <template v-else>-</template>
+                    </td>
+                    <td class="px-4 py-2.5 font-mono og-tabular">{{ row.node.sort_order }}</td>
+                    <td class="px-4 py-2.5 whitespace-nowrap space-x-1">
+                      <button
+                        v-if="row.node.node_type !== 'button'"
+                        @click="toggleMenuField(row.node, 'visible')"
+                        :class="row.node.visible ? 'og-badge-accent' : 'og-surface og-muted border'"
+                        class="px-2 py-0.5 rounded cursor-pointer"
+                        title="控制是否在左侧导航栏显示"
+                      >
+                        {{ row.node.visible ? '显示' : '隐藏' }}
+                      </button>
+                      <button
+                        @click="toggleMenuField(row.node, 'enabled')"
+                        :class="row.node.enabled ? 'og-badge-success' : 'og-badge-danger'"
+                        class="px-2 py-0.5 rounded cursor-pointer"
+                      >
+                        {{ row.node.enabled ? '启用' : '停用' }}
+                      </button>
+                    </td>
+                    <td class="px-4 py-2.5 whitespace-nowrap space-x-1.5">
+                      <button
+                        v-if="row.node.node_type === 'directory'"
+                        @click="openCreateMenuDrawer('menu', row.node.id)"
+                        class="og-badge-accent px-2 py-1 rounded font-medium cursor-pointer"
+                      >
+                        + 菜单
+                      </button>
+                      <button
+                        v-if="row.node.node_type === 'menu'"
+                        @click="openCreateMenuDrawer('button', row.node.id)"
+                        class="og-badge-success px-2 py-1 rounded font-medium cursor-pointer"
+                      >
+                        + 按钮
+                      </button>
+                      <button @click="openEditMenuDrawer(row.node)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">
+                        编辑
+                      </button>
+                      <button
+                        v-if="!row.node.is_system"
+                        @click="removeMenuNode(row.node)"
+                        class="og-badge-danger px-2 py-1 rounded cursor-pointer"
+                      >
+                        删除
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 4: ADMIN OPERATION AUDIT LOGS -->
         <div v-else-if="rbacSubTab === 'audit' && can('admin_audit:read')" class="space-y-3">
           <div class="flex flex-wrap items-center gap-1.5">
             <button
@@ -5914,6 +6392,7 @@ onUnmounted(() => {
                 { id: 'all', label: '全部操作' },
                 { id: 'user', label: '成员管理' },
                 { id: 'role', label: '角色权限' },
+                { id: 'menu', label: '菜单与按钮' },
                 { id: 'provider', label: '供应商' },
                 { id: 'model', label: '模型配置' },
                 { id: 'plugin', label: '策略插件' },
@@ -5964,6 +6443,202 @@ onUnmounted(() => {
           </div>
         </div>
       </section>
+
+      <!-- ==================== DYNAMIC CUSTOM IFRAME WORKSPACE ==================== -->
+      <section v-if="activeCustomMenu" class="space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <h1 class="text-lg font-semibold truncate">{{ activeCustomMenu.name }}</h1>
+            <span class="og-badge-accent px-2 py-0.5 rounded font-mono shrink-0">内嵌页面</span>
+            <span class="og-surface border px-2 py-0.5 rounded font-mono og-muted truncate max-w-md">{{ activeCustomMenu.external_url }}</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button @click="iframeReloadTick++" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
+              刷新页面
+            </button>
+            <a
+              :href="activeCustomMenu.external_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium"
+            >
+              新窗口打开 ↗
+            </a>
+          </div>
+        </div>
+        <div class="og-card border rounded-xl overflow-hidden shadow-xs">
+          <iframe
+            :key="`${activeCustomMenu.code}-${iframeReloadTick}`"
+            :src="activeCustomMenu.external_url"
+            class="w-full h-[calc(100vh-10rem)] border-0 bg-white"
+            referrerpolicy="no-referrer"
+          />
+        </div>
+      </section>
+
+      <!-- ==================== SLIDE-OVER DRAWER: CREATE / EDIT MENU OR BUTTON ==================== -->
+      <div
+        v-if="showMenuDrawer"
+        @click.self="showMenuDrawer = false"
+        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+      >
+        <div class="og-drawer-panel og-card w-full max-w-lg h-full border-l shadow-2xl flex flex-col">
+          <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
+            <h3 class="font-semibold text-sm">
+              {{
+                editingMenuId
+                  ? `编辑资源 · ${menuForm.name}`
+                  : menuForm.node_type === 'directory'
+                    ? '新增导航目录'
+                    : menuForm.node_type === 'button'
+                      ? '新增按钮权限'
+                      : '新增动态菜单'
+              }}
+            </h3>
+            <button @click="showMenuDrawer = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+          </div>
+          <div class="p-5 overflow-y-auto flex-1 space-y-4">
+            <!-- Quick Presets for New Menu -->
+            <div v-if="editingMenuId === null && menuForm.node_type === 'menu'" class="og-surface border rounded-xl p-3 space-y-2">
+              <div class="font-medium">免发版快捷模板（一键填充）</div>
+              <div class="flex flex-wrap gap-1.5">
+                <button @click="applyMenuPreset('swagger')" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">
+                  API 接口文档 (/docs 内嵌)
+                </button>
+                <button @click="applyMenuPreset('prometheus')" class="og-badge-success px-2.5 py-1 rounded-lg cursor-pointer">
+                  Prometheus 指标 (/metrics 内嵌)
+                </button>
+                <button @click="applyMenuPreset('external')" class="og-badge-warn px-2.5 py-1 rounded-lg cursor-pointer">
+                  外部运维门户 (外链)
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block og-muted mb-1">节点类型</label>
+                <select
+                  v-model="menuForm.node_type"
+                  :disabled="editingMenuId !== null"
+                  class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer disabled:opacity-60"
+                >
+                  <option value="directory">目录分组 (directory)</option>
+                  <option value="menu">导航菜单 (menu)</option>
+                  <option value="button">页面按钮权限 (button)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block og-muted mb-1">排序权重（越小越靠前）</label>
+                <input v-model.number="menuForm.sort_order" type="number" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+              </div>
+            </div>
+
+            <div v-if="menuForm.node_type !== 'directory'">
+              <label class="block og-muted mb-1">
+                {{ menuForm.node_type === 'button' ? '所属菜单（必选）' : '所属目录分组' }}
+              </label>
+              <select v-model="menuForm.parent_id" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option v-if="menuForm.node_type === 'menu'" :value="null">无（作为顶级扩展菜单）</option>
+                <option
+                  v-for="opt in menuForm.node_type === 'button' ? menuParentOptions : directoryOptions"
+                  :key="opt.id"
+                  :value="opt.id"
+                >
+                  {{ opt.name }} ({{ opt.code }})
+                </option>
+              </select>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block og-muted mb-1">显示名称</label>
+                <input v-model="menuForm.name" placeholder="如：API 接口文档 / 导出报表" class="og-input w-full border rounded-lg px-3 py-2" />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">唯一标识 (code)</label>
+                <input
+                  v-model="menuForm.code"
+                  :disabled="editingMenuId !== null"
+                  placeholder="menu_api_docs"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            <!-- Menu Route Configuration -->
+            <template v-if="menuForm.node_type === 'menu'">
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block og-muted mb-1">打开方式</label>
+                  <select v-model="menuForm.route_type" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                    <option value="iframe">内嵌页面 (iframe · 免发版)</option>
+                    <option value="external">新窗口外链 (external)</option>
+                    <option value="builtin">内置视图组件 (builtin)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block og-muted mb-1">侧栏图标</label>
+                  <select v-model="menuForm.icon" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                    <option value="globe">地球 / 通用页面 (globe)</option>
+                    <option value="file-text">文档 (file-text)</option>
+                    <option value="bar-chart">图表监控 (bar-chart)</option>
+                    <option value="server">服务器 (server)</option>
+                    <option value="cpu">模型计算 (cpu)</option>
+                    <option value="sliders">策略治理 (sliders)</option>
+                    <option value="key">应用密钥 (key)</option>
+                    <option value="play">调试台 (play)</option>
+                    <option value="list">日志列表 (list)</option>
+                    <option value="users">权限成员 (users)</option>
+                    <option value="external-link">外链图标 (external-link)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="menuForm.route_type === 'builtin'">
+                <label class="block og-muted mb-1">绑定内置视图</label>
+                <select v-model="menuForm.component_key" class="og-input w-full border rounded-lg px-3 py-2 font-mono cursor-pointer">
+                  <option v-for="c in BUILTIN_COMPONENT_OPTIONS" :key="c.key" :value="c.key">{{ c.label }}</option>
+                </select>
+              </div>
+              <div v-else>
+                <label class="block og-muted mb-1">目标 URL（支持站内路径如 /docs 或完整 https:// 地址）</label>
+                <input v-model="menuForm.external_url" placeholder="/docs 或 https://grafana.example.com" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+              </div>
+            </template>
+
+            <div v-if="menuForm.node_type !== 'directory'">
+              <label class="block og-muted mb-1">权限标识 (perm_code，留空将自动生成)</label>
+              <input
+                v-model="menuForm.perm_code"
+                placeholder="如：docs:read / apps:export（配置后将自动出现在角色权限树中）"
+                class="og-input w-full border rounded-lg px-3 py-2 font-mono"
+              />
+            </div>
+
+            <div>
+              <label class="block og-muted mb-1">资源说明</label>
+              <input v-model="menuForm.description" placeholder="用于权限矩阵展示该菜单或按钮的用途说明" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+
+            <div class="flex items-center gap-5 pt-1">
+              <label v-if="menuForm.node_type !== 'button'" class="flex items-center gap-2 cursor-pointer">
+                <input v-model="menuForm.visible" type="checkbox" />
+                <span>在左侧菜单栏显示</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input v-model="menuForm.enabled" type="checkbox" />
+                <span>启用该资源</span>
+              </label>
+            </div>
+          </div>
+          <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
+            <button @click="showMenuDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
+            <button @click="saveMenuNode" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+              保存并实时生效
+            </button>
+          </div>
+        </div>
+      </div>
 
       <!-- ==================== SLIDE-OVER DRAWER: CREATE / EDIT RBAC MEMBER ==================== -->
       <div

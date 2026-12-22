@@ -295,6 +295,25 @@ export interface AlertWebhookItem {
   created_at: string | null
 }
 
+export interface MenuTreeNode {
+  id: number
+  parent_id: number | null
+  code: string
+  name: string
+  node_type: 'directory' | 'menu' | 'button'
+  route_type: 'builtin' | 'iframe' | 'external'
+  component_key: string
+  external_url: string
+  perm_code: string
+  icon: string
+  sort_order: number
+  visible: boolean
+  enabled: boolean
+  is_system: boolean
+  description: string
+  children: MenuTreeNode[]
+}
+
 export interface StatsData {
   total_requests: number
   success_rate: number
@@ -368,6 +387,7 @@ export const api = {
       role_name?: string
       data_scope?: 'all' | 'own'
       permissions?: string[]
+      menus?: MenuTreeNode[]
       is_super_admin?: boolean
       is_env_root?: boolean
     }>('/api/auth/status'),
@@ -382,6 +402,7 @@ export const api = {
       role_name?: string
       data_scope?: 'all' | 'own'
       permissions?: string[]
+      menus?: MenuTreeNode[]
       is_super_admin?: boolean
       is_env_root?: boolean
     }>('/api/auth/login', {
@@ -492,6 +513,42 @@ export const api = {
     body: Partial<{ name: string; description: string; data_scope: 'all' | 'own'; permissions: string[] }>
   ) => req<RoleItem>(`/api/rbac/roles/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteRole: (id: number) => req(`/api/rbac/roles/${id}`, { method: 'DELETE' }),
+
+  getPermissionTree: () => req<MenuTreeNode[]>('/api/rbac/permission-tree'),
+  getMenus: () => req<{ items: MenuTreeNode[]; tree: MenuTreeNode[] }>('/api/rbac/menus'),
+  createMenu: (body: {
+    parent_id?: number | null
+    code: string
+    name: string
+    node_type: 'directory' | 'menu' | 'button'
+    route_type?: 'builtin' | 'iframe' | 'external'
+    component_key?: string
+    external_url?: string
+    perm_code?: string
+    icon?: string
+    sort_order?: number
+    visible?: boolean
+    enabled?: boolean
+    description?: string
+  }) => req<MenuTreeNode>('/api/rbac/menus', { method: 'POST', body: JSON.stringify(body) }),
+  updateMenu: (
+    id: number,
+    body: Partial<{
+      parent_id: number | null
+      clear_parent: boolean
+      name: string
+      route_type: 'builtin' | 'iframe' | 'external'
+      component_key: string
+      external_url: string
+      perm_code: string
+      icon: string
+      sort_order: number
+      visible: boolean
+      enabled: boolean
+      description: string
+    }>
+  ) => req<MenuTreeNode>(`/api/rbac/menus/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteMenu: (id: number) => req(`/api/rbac/menus/${id}`, { method: 'DELETE' }),
 
   getUsers: () => req<AdminUserItem[]>('/api/users'),
   createUser: (body: { username: string; display_name?: string; password: string; role: string; allowed_app_ids?: number[] }) =>
