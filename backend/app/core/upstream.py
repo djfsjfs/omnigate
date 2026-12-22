@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.core.circuit_breaker import circuit_breakers
+from app.core.http_client import get_http_client
 from app.core.plugin_engine import PluginContext, RouteCandidate, plugin_manager
 from app.core.providers import breaker_key_for_api_key, provider_registry
 
@@ -209,8 +210,8 @@ async def _call_single_candidate_non_stream(cand: RouteCandidate, ctx: PluginCon
     headers = adapter.build_headers(prov, cand.api_key_secret)
     payload = _build_upstream_payload(cand, ctx, stream=False)
 
-    async with httpx.AsyncClient(timeout=prov.timeout_sec) as client:
-        resp = await client.post(url, headers=headers, json=payload)
+    client = get_http_client()
+    resp = await client.post(url, headers=headers, json=payload, timeout=httpx.Timeout(prov.timeout_sec))
 
     if resp.status_code >= 400:
         raise UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
@@ -285,61 +286,87 @@ async def _stream_single_candidate(cand: RouteCandidate, ctx: PluginContext) -> 
     ctx.prompt_tokens = sum(estimate_tokens(m.get("content")) for m in ctx.messages) + 8
     collected_len = 0
 
-    async with httpx.AsyncClient(timeout=prov.timeout_sec) as client:
-        async with client.stream("POST", url, headers=headers, json=payload) as resp:
-            if resp.status_code >= 400:
-                body = await resp.aread()
-                raise UpstreamError(resp.status_code, body.decode("utf-8", errors="ignore")[:300], cand.display_target)
+    client = get_http_client()
+    async with client.stream("POST", url, headers=headers, json=payload, timeout=httpx.Timeout(prov.timeout_sec)) as resp:
+        if resp.status_code >= 400:
+            body = await resp.aread()
+            raise UpstreamError(resp.status_code, body.decode("utf-8", errors="ignore")[:300], cand.display_target)
 
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if raw == "[DONE]":
-                    break
-                try:
-                    chunk_obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                usage = chunk_obj.get("usage")
-                if isinstance(usage, dict):
-                    if usage.get("prompt_tokens"):
-                        ctx.prompt_tokens = int(usage["prompt_tokens"])
-                    if usage.get("completion_tokens"):
-                        ctx.completion_tokens = int(usage["completion_tokens"])
-                    details = usage.get("prompt_tokens_details") or {}
-                    cached = details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens")
-                    if cached:
-                        ctx.cached_tokens = int(cached)
-                choices = chunk_obj.get("choices") or []
-                if choices:
-                    choice0 = choices[0]
-                    delta = choice0.get("delta") or {}
-                    fin = choice0.get("finish_reason")
-                    if fin:
-                        ctx.finish_reason = str(fin)
-                    text = delta.get("content") or ""
-                    reasoning = delta.get("reasoning_content") or ""
-                    tool_calls = delta.get("tool_calls")
-                    if text or reasoning or tool_calls:
-                        collected_len += len(text) + len(reasoning)
-                        if isinstance(tool_calls, list):
-                            ctx.response_tool_calls.extend(tool_calls)
-                        yield StreamDelta(
-                            content=text,
-                            reasoning_content=reasoning,
-                            tool_calls=tool_calls if isinstance(tool_calls, list) else None,
-                            finish_reason=fin,
-                        )
+        async for line in resp.aiter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == "[DONE]":
+                break
+            try:
+                chunk_obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            usage = chunk_obj.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("prompt_tokens"):
+                    ctx.prompt_tokens = int(usage["prompt_tokens"])
+                if usage.get("completion_tokens"):
+                    ctx.completion_tokens = int(usage["completion_tokens"])
+                details = usage.get("prompt_tokens_details") or {}
+                cached = details.get("cached_tokens") or usage.get("prompt_cache_hit_tokens")
+                if cached:
+                    ctx.cached_tokens = int(cached)
+            choices = chunk_obj.get("choices") or []
+            if choices:
+                choice0 = choices[0]
+                delta = choice0.get("delta") or {}
+                fin = choice0.get("finish_reason")
+                if fin:
+                    ctx.finish_reason = str(fin)
+                text = delta.get("content") or ""
+                reasoning = delta.get("reasoning_content") or ""
+                tool_calls = delta.get("tool_calls")
+                if text or reasoning or tool_calls:
+                    collected_len += len(text) + len(reasoning)
+                    if isinstance(tool_calls, list):
+                        ctx.response_tool_calls.extend(tool_calls)
+                    yield StreamDelta(
+                        content=text,
+                        reasoning_content=reasoning,
+                        tool_calls=tool_calls if isinstance(tool_calls, list) else None,
+                        finish_reason=fin,
+                    )
 
     if ctx.completion_tokens == 0:
         ctx.completion_tokens = max(1, collected_len // 2)
 
 
+_NON_RETRYABLE_UPSTREAM_CODES = {400, 404, 413, 415, 422}
+
+
+def _restore_tool_calls_pii(ctx: PluginContext, tool_calls: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    if not tool_calls or not ctx.pii_map:
+        return tool_calls
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        tc_copy = dict(tc)
+        fn = tc_copy.get("function")
+        if isinstance(fn, dict):
+            fn_copy = dict(fn)
+            args = fn_copy.get("arguments")
+            if isinstance(args, str) and args:
+                restored = args
+                for ph, orig in ctx.pii_map.items():
+                    restored = restored.replace(ph, orig)
+                fn_copy["arguments"] = restored
+            tc_copy["function"] = fn_copy
+        out.append(tc_copy)
+    return out
+
+
 async def execute_non_stream_with_fallback(ctx: PluginContext) -> str:
     if ctx.short_circuit_text is not None:
         ctx.ttft_ms = max(1, int((time.monotonic() - ctx.started_at) * 1000))
-        ctx.response_text = plugin_manager.run_on_stream_chunk(ctx, ctx.short_circuit_text)
+        ctx.raw_response_text = ctx.short_circuit_text
+        restored = plugin_manager.run_on_stream_chunk(ctx, ctx.short_circuit_text, channel="content")
+        restored += plugin_manager.flush_stream_chunks(ctx, channel="content")
+        ctx.response_text = restored
         return ctx.response_text
 
     candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
@@ -357,16 +384,30 @@ async def execute_non_stream_with_fallback(ctx: PluginContext) -> str:
             ctx.ttft_ms = max(1, int((time.monotonic() - t_start) * 1000))
             ctx.prompt_tokens = p_tok
             ctx.completion_tokens = c_tok
-            restored = plugin_manager.run_on_stream_chunk(ctx, raw_text) if raw_text else ""
+            ctx.raw_response_text = raw_text
+
+            restored = ""
+            if raw_text:
+                restored = plugin_manager.run_on_stream_chunk(ctx, raw_text, channel="content")
+                restored += plugin_manager.flush_stream_chunks(ctx, channel="content")
             if ctx.response_reasoning:
-                ctx.response_reasoning = plugin_manager.run_on_stream_chunk(ctx, ctx.response_reasoning)
+                r_txt = plugin_manager.run_on_stream_chunk(ctx, ctx.response_reasoning, channel="reasoning")
+                r_txt += plugin_manager.flush_stream_chunks(ctx, channel="reasoning")
+                ctx.response_reasoning = r_txt
+            if ctx.response_tool_calls:
+                ctx.response_tool_calls = _restore_tool_calls_pii(ctx, ctx.response_tool_calls) or []
+
             ctx.response_text = restored
             circuit_breakers.record_success(bk)
             return restored
         except Exception as exc:
             last_error = exc
+            # Client 4xx errors (e.g. 400 invalid params) must NOT trip circuit breaker or retry backup keys
+            if isinstance(exc, UpstreamError) and exc.status_code in _NON_RETRYABLE_UPSTREAM_CODES:
+                await plugin_manager.run_on_error(ctx, exc)
+                raise
+
             state = circuit_breakers.record_failure(bk)
-            await plugin_manager.run_on_error(ctx, exc)
             if idx + 1 < len(candidates):
                 nxt = candidates[idx + 1]
                 ctx.fallback_triggered = True
@@ -381,7 +422,9 @@ async def execute_non_stream_with_fallback(ctx: PluginContext) -> str:
                     (time.monotonic() - t_start) * 1000,
                 )
                 continue
-            raise UpstreamError(502, f"所有候选 Key/供应商均失败，最后错误: {last_error}", cand.display_target) from exc
+            await plugin_manager.run_on_error(ctx, exc)
+            err_status = exc.status_code if isinstance(exc, UpstreamError) else 502
+            raise UpstreamError(err_status, f"所有候选 Key/供应商均失败，最后错误: {last_error}", cand.display_target) from exc
 
     raise UpstreamError(503, "无可用供应商或 API Key", "none")
 
@@ -389,7 +432,9 @@ async def execute_non_stream_with_fallback(ctx: PluginContext) -> str:
 async def execute_stream_with_fallback(ctx: PluginContext) -> AsyncGenerator[StreamDelta, None]:
     if ctx.short_circuit_text is not None:
         ctx.ttft_ms = max(1, int((time.monotonic() - ctx.started_at) * 1000))
-        restored = plugin_manager.run_on_stream_chunk(ctx, ctx.short_circuit_text)
+        ctx.raw_response_text = ctx.short_circuit_text
+        restored = plugin_manager.run_on_stream_chunk(ctx, ctx.short_circuit_text, channel="content")
+        restored += plugin_manager.flush_stream_chunks(ctx, channel="content")
         ctx.response_text = restored
         yield StreamDelta(content=restored)
         return
@@ -402,6 +447,7 @@ async def execute_stream_with_fallback(ctx: PluginContext) -> AsyncGenerator[Str
         bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
         t_start = time.monotonic()
         emitted_any = False
+        raw_text_buf: list[str] = []
         text_buf: list[str] = []
         reason_buf: list[str] = []
         try:
@@ -412,31 +458,56 @@ async def execute_stream_with_fallback(ctx: PluginContext) -> AsyncGenerator[Str
                 if not emitted_any:
                     ctx.ttft_ms = max(1, int((time.monotonic() - t_start) * 1000))
                     emitted_any = True
-                content = plugin_manager.run_on_stream_chunk(ctx, raw_delta.content) if raw_delta.content else ""
+                if raw_delta.content:
+                    raw_text_buf.append(raw_delta.content)
+                content = (
+                    plugin_manager.run_on_stream_chunk(ctx, raw_delta.content, channel="content")
+                    if raw_delta.content
+                    else ""
+                )
                 reasoning = (
-                    plugin_manager.run_on_stream_chunk(ctx, raw_delta.reasoning_content)
+                    plugin_manager.run_on_stream_chunk(ctx, raw_delta.reasoning_content, channel="reasoning")
                     if raw_delta.reasoning_content
                     else ""
                 )
+                restored_tools = _restore_tool_calls_pii(ctx, raw_delta.tool_calls)
                 if content:
                     text_buf.append(content)
                 if reasoning:
                     reason_buf.append(reasoning)
-                yield StreamDelta(
-                    content=content,
-                    reasoning_content=reasoning,
-                    tool_calls=raw_delta.tool_calls,
-                    finish_reason=raw_delta.finish_reason,
-                )
+                if content or reasoning or restored_tools or raw_delta.finish_reason:
+                    yield StreamDelta(
+                        content=content,
+                        reasoning_content=reasoning,
+                        tool_calls=restored_tools,
+                        finish_reason=raw_delta.finish_reason,
+                    )
 
+            # Flush any trailing buffered characters (e.g. incomplete '[' prefix) at stream end
+            tail_content = plugin_manager.flush_stream_chunks(ctx, channel="content")
+            tail_reasoning = plugin_manager.flush_stream_chunks(ctx, channel="reasoning")
+            if tail_content:
+                text_buf.append(tail_content)
+            if tail_reasoning:
+                reason_buf.append(tail_reasoning)
+            if tail_content or tail_reasoning:
+                yield StreamDelta(content=tail_content, reasoning_content=tail_reasoning)
+
+            ctx.raw_response_text = "".join(raw_text_buf)
             ctx.response_text = "".join(text_buf)
             ctx.response_reasoning = "".join(reason_buf)
+            if ctx.response_tool_calls:
+                ctx.response_tool_calls = _restore_tool_calls_pii(ctx, ctx.response_tool_calls) or []
             circuit_breakers.record_success(bk)
             return
         except Exception as exc:
             last_error = exc
+            ctx.pii_stream_buffers.clear()
+            if isinstance(exc, UpstreamError) and exc.status_code in _NON_RETRYABLE_UPSTREAM_CODES:
+                await plugin_manager.run_on_error(ctx, exc)
+                raise
+
             state = circuit_breakers.record_failure(bk)
-            await plugin_manager.run_on_error(ctx, exc)
             if not emitted_any and idx + 1 < len(candidates):
                 nxt = candidates[idx + 1]
                 ctx.fallback_triggered = True
@@ -451,4 +522,6 @@ async def execute_stream_with_fallback(ctx: PluginContext) -> AsyncGenerator[Str
                     (time.monotonic() - t_start) * 1000,
                 )
                 continue
-            raise UpstreamError(502, f"流式转发失败: {last_error}", cand.display_target) from exc
+            await plugin_manager.run_on_error(ctx, exc)
+            err_status = exc.status_code if isinstance(exc, UpstreamError) else 502
+            raise UpstreamError(err_status, f"流式转发失败: {last_error}", cand.display_target) from exc

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import secrets
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +24,9 @@ from app.core.security import (
     decrypt_secret,
     encrypt_secret,
     is_encrypted_secret,
+    login_rate_limiter,
     require_admin_auth,
+    validate_upstream_base_url,
     verify_admin_credentials,
     verify_admin_token,
 )
@@ -76,9 +79,20 @@ async def auth_status(authorization: str | None = Header(default=None)) -> dict[
 
 
 @auth_router.post("/login")
-async def admin_login(body: AdminLoginRequest) -> dict[str, Any]:
+async def admin_login(body: AdminLoginRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}:{body.username.strip().lower()}"
+    allowed, retry_after = login_rate_limiter.check_allowed(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"登录失败次数过多，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not verify_admin_credentials(body.username, body.password):
+        login_rate_limiter.record_failure(rate_key)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    login_rate_limiter.clear(rate_key)
     token, expires_in = create_admin_token(body.username.strip())
     return {
         "access_token": token,
@@ -307,7 +321,7 @@ async def list_providers(db: AsyncSession = Depends(get_db)) -> list[dict[str, A
 @router.post("/providers")
 async def create_provider(body: ProviderCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     adapter = provider_registry.get(body.adapter_type)
-    base_url = body.base_url.strip() or adapter.preset.default_base_url
+    base_url = validate_upstream_base_url(body.base_url.strip() or adapter.preset.default_base_url, body.adapter_type)
 
     p = Provider(
         name=body.name.strip(),
@@ -355,6 +369,9 @@ async def update_provider(
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, provider_id)
     data = body.model_dump(exclude_none=True)
+    if "base_url" in data:
+        target_adapter = str(data.get("adapter_type") or p.adapter_type)
+        data["base_url"] = validate_upstream_base_url(str(data["base_url"]), target_adapter)
     if "extra_headers" in data:
         p.extra_headers_json = json.dumps(data.pop("extra_headers"), ensure_ascii=False)
     for field, val in data.items():
@@ -904,9 +921,10 @@ async def rotate_key(key_id: int, db: AsyncSession = Depends(get_db)) -> dict[st
 async def list_logs(
     tag: str = Query(default="all"),
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(limit)
+    stmt = select(AuditLog).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
     if tag and tag != "all":
         stmt = stmt.where(AuditLog.tags.contains(tag))
     result = await db.execute(stmt)
@@ -934,15 +952,23 @@ async def list_logs(
 
 
 @router.get("/stats")
-async def get_stats(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    total_reqs = (await db.scalar(select(func.count(AuditLog.id)))) or 0
-    ok_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.status_code == 200))) or 0
-    cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("cache")))) or 0
-    fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("fallback")))) or 0
-    pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("pii")))) or 0
-    blocked_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("blocked")))) or 0
-    total_cost = (await db.scalar(select(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)))) or 0.0
-    avg_ttft = (await db.scalar(select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(AuditLog.status_code == 200))) or 0.0
+async def get_stats(
+    days: int | None = Query(default=None, ge=1, le=365),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    since = (datetime.now(timezone.utc) - timedelta(days=days)) if days else None
+    base_filters = [AuditLog.created_at >= since] if since is not None else []
+
+    total_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters))) or 0
+    ok_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.status_code == 200))) or 0
+    cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("cache")))) or 0
+    fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("fallback")))) or 0
+    pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("pii")))) or 0
+    blocked_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("blocked")))) or 0
+    total_cost = (await db.scalar(select(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)).where(*base_filters))) or 0.0
+    avg_ttft = (
+        await db.scalar(select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(*base_filters, AuditLog.status_code == 200))
+    ) or 0.0
 
     pv_rows = await db.execute(
         select(

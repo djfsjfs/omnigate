@@ -36,7 +36,15 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
-const activeTab = ref<TabId>('providers')
+const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'tester', 'overview', 'keys', 'logs']
+
+function readTabFromHash(): TabId {
+  if (typeof window === 'undefined') return 'providers'
+  const raw = window.location.hash.replace(/^#\/?/, '').trim() as TabId
+  return VALID_TABS.includes(raw) ? raw : 'providers'
+}
+
+const activeTab = ref<TabId>(readTabFromHash())
 const loading = ref(false)
 const initialLoaded = ref(false)
 const toast = ref<{ message: string; tone: 'success' | 'error' | 'warn' | 'info' } | null>(null)
@@ -76,9 +84,19 @@ watch(
   activeTab,
   (tab) => {
     document.title = `${TAB_TITLE_MAP[tab] || '控制台'} · OmniGate`
+    if (typeof window !== 'undefined' && window.location.hash !== `#${tab}`) {
+      window.history.replaceState(null, '', `#${tab}`)
+    }
   },
   { immediate: true }
 )
+
+function handleHashChange() {
+  const next = readTabFromHash()
+  if (next !== activeTab.value) {
+    activeTab.value = next
+  }
+}
 
 // Admin JWT Authentication state
 const authChecking = ref(true)
@@ -1800,6 +1818,7 @@ function logoutAdmin() {
 onMounted(async () => {
   applyTheme(theme.value)
   window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('hashchange', handleHashChange)
   onUnauthorized(() => {
     isAuthenticated.value = false
     adminUser.value = ''
@@ -1821,6 +1840,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
+  window.removeEventListener('hashchange', handleHashChange)
 })
 </script>
 

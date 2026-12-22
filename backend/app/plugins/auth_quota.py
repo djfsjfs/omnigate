@@ -18,13 +18,14 @@ class AuthQuotaPlugin(BasePlugin):
     phase = "pre"
     default_fail_mode = "closed"
     default_enabled = True
-    hooks = ["before_request"]
+    hooks = ["before_request", "after_response", "on_error"]
     default_error_code = "invalid_api_key"
     default_error_message = "应用鉴权失败或预算不足，请检查 App Key 状态与剩余额度"
     default_config = {
         "check_budget": True,
         "reject_disabled_key": True,
         "enforce_model_whitelist": True,
+        "min_reserve_cny": 0.0005,
     }
     config_schema = [
         {
@@ -45,7 +46,37 @@ class AuthQuotaPlugin(BasePlugin):
             "type": "boolean",
             "description": "开启后，仅允许调用该应用授权范围内的模型（* 代表全部）。",
         },
+        {
+            "key": "min_reserve_cny",
+            "label": "并发预冻结保底金额",
+            "type": "number",
+            "unit": "元",
+            "min": 0,
+            "max": 10,
+            "step": 0.0005,
+            "description": "高并发请求进入时为每笔在途请求原子预冻结的保底金额，响应结束后按实际费用结算并释放，防止并发超支。",
+        },
     ]
+
+    def __init__(self) -> None:
+        # app_id -> {request_id: reserved_cny}
+        self._inflight: dict[int, dict[str, float]] = {}
+
+    def reset_reservations(self) -> None:
+        self._inflight.clear()
+
+    def get_inflight_reserved(self, app_id: int) -> float:
+        return sum(self._inflight.get(app_id, {}).values())
+
+    def _release_reservation(self, ctx: PluginContext) -> None:
+        if ctx.key_record is None or ctx.reserved_budget_cny <= 0:
+            return
+        bucket = self._inflight.get(ctx.key_record.id)
+        if bucket:
+            bucket.pop(ctx.request_id, None)
+            if not bucket:
+                self._inflight.pop(ctx.key_record.id, None)
+        ctx.reserved_budget_cny = 0.0
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         if not ctx.api_key:
@@ -90,14 +121,21 @@ class AuthQuotaPlugin(BasePlugin):
                         self.name,
                     )
 
-        remaining = key_rec.budget_cny - key_rec.used_cny
-        if config.get("check_budget", True) and remaining <= 0:
-            raise PluginBlockError(
-                402,
-                "budget_exceeded",
-                f"应用「{key_rec.name}」预算已耗尽（已用 ¥{key_rec.used_cny:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
-                self.name,
-            )
+        inflight = self.get_inflight_reserved(key_rec.id)
+        remaining = key_rec.budget_cny - key_rec.used_cny - inflight
+        if config.get("check_budget", True):
+            if remaining <= 0:
+                raise PluginBlockError(
+                    402,
+                    "budget_exceeded",
+                    f"应用「{key_rec.name}」预算已耗尽或已被并发在途请求占满（已用 ¥{key_rec.used_cny:.4f} + 在途 ¥{inflight:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
+                    self.name,
+                )
+            min_reserve = max(0.0, float(config.get("min_reserve_cny", 0.0005) or 0.0))
+            if min_reserve > 0:
+                reserve_amt = min(remaining, min_reserve)
+                self._inflight.setdefault(key_rec.id, {})[ctx.request_id] = reserve_amt
+                ctx.reserved_budget_cny = reserve_amt
 
         ctx.key_record = key_rec
         ctx.model_grant = matched_grant if (matched_grant and matched_grant.enabled) else None
@@ -105,4 +143,12 @@ class AuthQuotaPlugin(BasePlugin):
             ctx.model_grant
             and (ctx.model_grant.rpm_limit_override is not None or ctx.model_grant.tpm_limit_override is not None)
         ) else ""
-        return f"鉴权通过：{key_rec.name}（剩余预算 ¥{remaining:.2f}{grant_note}）"
+        return f"鉴权通过：{key_rec.name}（可用预算 ¥{max(0.0, remaining):.2f}{grant_note}）"
+
+    async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
+        self._release_reservation(ctx)
+        return None
+
+    async def on_error(self, ctx: PluginContext, error: Exception, config: dict[str, Any]) -> str | None:
+        self._release_reservation(ctx)
+        return None

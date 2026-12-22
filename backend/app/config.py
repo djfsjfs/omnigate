@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     omnigate_admin_password: str = "omnigate123"
     omnigate_secret_key: str = "omnigate-dev-secret-change-me-in-prod-2026"
     omnigate_jwt_expire_hours: int = 24
+    omnigate_allow_private_upstream_urls: bool = False
 
     # Pluggable Redis Backend (leave empty for local zero-dependency in-memory mode)
     omnigate_redis_url: str = ""

@@ -109,10 +109,59 @@ class PiiGuardPlugin(BasePlugin):
             return f"隐私脱敏命中：已打码 {len(ctx.pii_map)} 处敏感信息（{', '.join(ctx.pii_map.keys())}）"
         return "隐私检查通过：未检测到敏感信息，原文放行"
 
-    def on_stream_chunk(self, ctx: PluginContext, chunk_text: str, config: dict[str, Any]) -> str:
-        if not ctx.pii_map or not config.get("restore_on_output", True):
-            return chunk_text
-        restored = chunk_text
+    @staticmethod
+    def _replace_all(ctx: PluginContext, text: str) -> str:
+        restored = text
         for placeholder, original in ctx.pii_map.items():
             restored = restored.replace(placeholder, original)
         return restored
+
+    @staticmethod
+    def _trailing_placeholder_prefix_len(text: str, placeholders: list[str]) -> int:
+        """
+        检测流式 chunk 尾部是否正好截断在某个占位符（如 '[PHO' 之于 '[PHONE_1]'）的半截上，
+        返回需要暂存到下一 chunk 的尾部长度，避免跨片边界导致还原失败。
+        """
+        if not text or "[" not in text:
+            return 0
+        max_len = max((len(p) for p in placeholders), default=0)
+        window = min(len(text), max_len - 1)
+        for length in range(window, 0, -1):
+            suffix = text[-length:]
+            for ph in placeholders:
+                if len(ph) > length and ph.startswith(suffix):
+                    return length
+        return 0
+
+    def on_stream_chunk(self, ctx: PluginContext, chunk_text: str, config: dict[str, Any]) -> str:
+        return self.on_stream_chunk_channel(ctx, chunk_text, config, channel="content")
+
+    def on_stream_chunk_channel(
+        self,
+        ctx: PluginContext,
+        chunk_text: str,
+        config: dict[str, Any],
+        *,
+        channel: str = "content",
+    ) -> str:
+        if not ctx.pii_map or not config.get("restore_on_output", True):
+            return chunk_text
+
+        buf = ctx.pii_stream_buffers.get(channel, "") + chunk_text
+        buf = self._replace_all(ctx, buf)
+
+        hold_len = self._trailing_placeholder_prefix_len(buf, list(ctx.pii_map.keys()))
+        if hold_len > 0:
+            ctx.pii_stream_buffers[channel] = buf[-hold_len:]
+            return buf[:-hold_len]
+
+        ctx.pii_stream_buffers.pop(channel, None)
+        return buf
+
+    def on_stream_flush(self, ctx: PluginContext, config: dict[str, Any], channel: str = "content") -> str:
+        remaining = ctx.pii_stream_buffers.pop(channel, "")
+        if not remaining:
+            return ""
+        if not ctx.pii_map or not config.get("restore_on_output", True):
+            return remaining
+        return self._replace_all(ctx, remaining)

@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from app.core.http_client import get_http_client
 from app.core.security import decrypt_secret
 from app.db.models import Provider, ProviderApiKey
 
@@ -97,8 +98,8 @@ class BaseProviderAdapter:
 
         headers = self.build_headers(provider, api_key_str)
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(self.models_endpoint(provider), headers=headers)
+            client = get_http_client()
+            resp = await client.get(self.models_endpoint(provider), headers=headers, timeout=httpx.Timeout(10.0))
             if resp.status_code >= 400:
                 return (
                     False,

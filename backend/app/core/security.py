@@ -3,10 +3,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import time
+from collections import deque
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import Header, HTTPException
 
@@ -169,3 +172,118 @@ async def require_admin_auth(authorization: str | None = Header(default=None)) -
         raise HTTPException(status_code=401, detail="需要管理员登录后才能访问控制台接口")
     token = authorization[7:].strip()
     return verify_admin_token(token)
+
+
+# ==================== App Key Masking & Hashing ====================
+
+
+def mask_app_key(raw: str | None) -> str:
+    s = (raw or "").strip()
+    if not s or s == "anonymous":
+        return s or "anonymous"
+    if "••••" in s:
+        return s
+    if len(s) <= 10:
+        return "sk-••••"
+    prefix = s[:8] if s.startswith("sk-omni-") else s[:4]
+    return f"{prefix}••••{s[-4:]}"
+
+
+def hash_app_key(raw: str) -> str:
+    return hashlib.sha256(raw.strip().encode("utf-8")).hexdigest()
+
+
+# ==================== Login Brute-Force Rate Limiter ====================
+
+
+class LoginRateLimiter:
+    """登录接口防暴力破解滑动窗口限流器"""
+
+    def __init__(self, max_attempts: int = 5, window_seconds: int = 300) -> None:
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self._failures: dict[str, deque[float]] = {}
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        dq = self._failures.setdefault(key, deque())
+        while dq and now - dq[0] > self.window_seconds:
+            dq.popleft()
+        return dq
+
+    def check_allowed(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        dq = self._prune(key, now)
+        if len(dq) >= self.max_attempts:
+            retry_after = max(1, int(self.window_seconds - (now - dq[0])))
+            return False, retry_after
+        return True, 0
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        dq = self._prune(key, now)
+        dq.append(now)
+
+    def clear(self, key: str) -> None:
+        self._failures.pop(key, None)
+
+    def reset_all(self) -> None:
+        self._failures.clear()
+
+
+login_rate_limiter = LoginRateLimiter()
+
+
+# ==================== Upstream SSRF Guard ====================
+
+_BLOCKED_METADATA_HOSTS = {
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.aliyuncs.com",
+    "100.100.100.200",
+}
+
+
+def validate_upstream_base_url(url: str, adapter_type: str = "custom_openai") -> str:
+    """
+    校验上游供应商 Base URL，防止 SSRF 探测云厂商元数据地址或非法协议。
+    本地 Ollama 允许 loopback 地址；常规供应商禁止 link-local/metadata/0.0.0.0。
+    """
+    cleaned = (url or "").strip()
+    if adapter_type == "mock":
+        return cleaned
+    if not cleaned:
+        return cleaned
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="供应商 Base URL 仅支持 http 或 https 协议")
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise HTTPException(status_code=400, detail="供应商 Base URL 缺少有效主机名")
+
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise HTTPException(status_code=400, detail=f"安全策略拦截：禁止将云元数据地址 ({host}) 配置为上游供应商")
+
+    if settings.omnigate_allow_private_upstream_urls:
+        return cleaned
+
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise HTTPException(status_code=400, detail=f"安全策略拦截：禁止将链路本地或保留地址 ({host}) 配置为上游供应商")
+        if ip.is_loopback and adapter_type != "ollama":
+            raise HTTPException(
+                status_code=400,
+                detail="安全策略拦截：仅本地 Ollama 适配器默认允许 loopback 地址（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+            )
+    except ValueError:
+        # Hostname (not literal IP)
+        if host == "localhost" and adapter_type != "ollama":
+            raise HTTPException(
+                status_code=400,
+                detail="安全策略拦截：仅本地 Ollama 适配器默认允许 localhost（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+            )
+
+    return cleaned

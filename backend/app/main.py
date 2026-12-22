@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +14,7 @@ from app.api.admin import auth_router, router as admin_router
 from app.api.proxy import router as proxy_router
 from app.config import settings
 from app.core.errors import build_openai_error_response
+from app.core.http_client import close_http_client
 from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins
 from app.core.storage import get_storage_mode
@@ -20,16 +22,28 @@ from app.db.database import AsyncSessionLocal, init_db
 from app.db.seed import seed_initial_data
 from app.plugins import register_builtin_plugins
 
+logger = logging.getLogger("omnigate")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if (
+        settings.omnigate_admin_auth_enabled
+        and settings.omnigate_secret_key == "omnigate-dev-secret-change-me-in-prod-2026"
+    ):
+        logger.warning(
+            "[OmniGate Security] OMNIGATE_SECRET_KEY is using the default dev secret; set a strong random secret in production."
+        )
     register_builtin_plugins()
     load_external_plugins()
     await init_db()
     async with AsyncSessionLocal() as db:
         await seed_initial_data(db)
         await plugin_manager.sync_from_db(db)
-    yield
+    try:
+        yield
+    finally:
+        await close_http_client()
 
 
 app = FastAPI(

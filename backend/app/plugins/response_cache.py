@@ -61,7 +61,9 @@ class ResponseCachePlugin(BasePlugin):
 
     @staticmethod
     def _build_key(ctx: PluginContext) -> str:
+        tenant_scope = hashlib.sha256((ctx.api_key or "anonymous").encode("utf-8")).hexdigest()[:16]
         payload = {
+            "tenant": tenant_scope,
             "model": ctx.logical_model,
             "messages": ctx.messages,
             "tools": ctx.extra_params.get("tools"),
@@ -91,5 +93,7 @@ class ResponseCachePlugin(BasePlugin):
         ttl = int(config.get("ttl_seconds", 3600))
         max_entries = int(config.get("max_entries", 500))
         cache_key = self._build_key(ctx)
-        count = await self._backend.set(cache_key, ctx.response_text, ttl, max_entries)
+        # Always cache pre-restored text (raw_response_text) so plaintext PII is NEVER stored in cache!
+        cache_value = ctx.raw_response_text or ctx.response_text
+        count = await self._backend.set(cache_key, cache_value, ttl, max_entries)
         return f"已写入响应缓存（{self._backend.backend_name} · TTL {ttl}s，当前条数 {count}）"

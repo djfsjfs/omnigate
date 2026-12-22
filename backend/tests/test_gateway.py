@@ -15,10 +15,11 @@ from httpx import ASGITransport, AsyncClient
 from app.core.circuit_breaker import circuit_breakers
 from app.core.plugin_engine import plugin_manager
 from app.core.providers import breaker_key_for_api_key
+from app.core.security import login_rate_limiter
 from app.db.database import AsyncSessionLocal, init_db
 from app.db.seed import seed_initial_data
 from app.main import app
-from app.plugins import rate_limit_plugin, register_builtin_plugins, response_cache_plugin
+from app.plugins import auth_quota_plugin, rate_limit_plugin, register_builtin_plugins, response_cache_plugin
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +31,8 @@ async def setup_db():
         await plugin_manager.sync_from_db(db)
     response_cache_plugin.clear()
     rate_limit_plugin.reset()
+    auth_quota_plugin.reset_reservations()
+    login_rate_limiter.reset_all()
     yield
 
 
@@ -985,3 +988,200 @@ async def test_pluggable_storage_backends_memory_and_redis_adapter():
     assert await redis_cache.get("k1") == "v1"
     await redis_cache.clear()
     assert await redis_cache.get("k1") is None
+
+
+@pytest.mark.asyncio
+async def test_pii_cache_isolation_and_no_cross_tenant_or_phone_leak():
+    """Defect #1: Cache must isolate tenants and never store/leak plaintext PII across users."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        app_a = (await client.post("/api/keys", json={"name": "Tenant A", "budget_cny": 10})).json()["plain_key"]
+        app_b = (await client.post("/api/keys", json={"name": "Tenant B", "budget_cny": 10})).json()["plain_key"]
+
+        # 1. User 1 on Tenant A sends phone 13800001111
+        r1 = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_a}"},
+            json={"model": "chat-smart", "messages": [{"role": "user", "content": "请通知客户 13800001111"}]},
+        )
+        assert r1.status_code == 200
+        assert "13800001111" in r1.json()["choices"][0]["message"]["content"]
+
+        # 2. User 2 on Tenant A sends same template with DIFFERENT phone 13999998888:
+        # Must NOT leak 13800001111; must restore 13999998888!
+        r2 = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_a}"},
+            json={"model": "chat-smart", "messages": [{"role": "user", "content": "请通知客户 13999998888"}]},
+        )
+        assert r2.status_code == 200
+        body2 = r2.json()["choices"][0]["message"]["content"]
+        assert "13999998888" in body2
+        assert "13800001111" not in body2
+
+        # 3. Tenant B sends exact same prompt -> must NOT hit Tenant A's cache!
+        r3 = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_b}"},
+            json={"model": "chat-smart", "messages": [{"role": "user", "content": "请通知客户 13800001111"}]},
+        )
+        assert r3.status_code == 200
+        assert r3.headers.get("X-OmniGate-Cache") == "MISS"
+
+
+@pytest.mark.asyncio
+async def test_pii_streaming_cross_chunk_boundary_restore():
+    """Defect #2: Placeholders split across SSE chunk boundaries must still restore cleanly."""
+    from app.core.plugin_engine import PluginContext
+    from app.plugins.pii_guard import PiiGuardPlugin
+
+    guard = PiiGuardPlugin()
+    ctx = PluginContext(
+        api_key="sk-test",
+        logical_model="chat-smart",
+        messages=[{"role": "user", "content": "联系手机 13812345678，邮箱 a@b.com"}],
+    )
+    await guard.before_request(ctx, guard.default_config)
+    assert "[PHONE_1]" in ctx.pii_map and "[EMAIL_1]" in ctx.pii_map
+
+    # Simulate fragmented upstream chunks slicing right through [PHONE_1] and [EMAIL_1]
+    fragments = ["您好，已联系 ", "[PHO", "NE_1]", " 并抄送 [EM", "AIL_1", "]，详情见[备注"]
+    out = ""
+    for frag in fragments:
+        out += guard.on_stream_chunk_channel(ctx, frag, guard.default_config, channel="content")
+    out += guard.on_stream_flush(ctx, guard.default_config, channel="content")
+
+    assert "13812345678" in out
+    assert "a@b.com" in out
+    assert "[PHONE_1]" not in out
+    assert "[EMAIL_1]" not in out
+    assert out.endswith("详情见[备注")
+
+
+@pytest.mark.asyncio
+async def test_failover_success_preserves_tpm_reconciliation():
+    """Defect #3: When primary key fails with 429 and backup succeeds, TPM must NOT be wiped."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        app_key = (await client.post("/api/keys", json={"name": "Failover TPM App", "budget_cny": 10})).json()["plain_key"]
+        r = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}", "X-Simulate-429": "true"},
+            json={"model": "chat-smart", "messages": [{"role": "user", "content": "解释熔断器"}]},
+        )
+        assert r.status_code == 200
+        assert r.headers.get("X-OmniGate-Fallback") == "true"
+        rpm_used, tpm_used = rate_limit_plugin.get_usage(app_key, 60)
+        assert rpm_used == 1
+        assert tpm_used > 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_budget_reservation_prevents_overrun():
+    """Defect #4: In-flight budget reservation blocks concurrent bursts when budget is tiny."""
+    from app.core.plugin_engine import PluginContext
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = (await client.post("/api/keys", json={"name": "Tiny Budget App", "budget_cny": 0.001})).json()
+        app_key = created["plain_key"]
+
+    cfg = {"check_budget": True, "reject_disabled_key": True, "enforce_model_whitelist": True, "min_reserve_cny": 0.0006}
+    async with AsyncSessionLocal() as db:
+        ctx1 = PluginContext(api_key=app_key, logical_model="chat-fast", messages=[{"role": "user", "content": "hi"}], db=db)
+        ctx2 = PluginContext(api_key=app_key, logical_model="chat-fast", messages=[{"role": "user", "content": "hi"}], db=db)
+        ctx3 = PluginContext(api_key=app_key, logical_model="chat-fast", messages=[{"role": "user", "content": "hi"}], db=db)
+
+        await auth_quota_plugin.before_request(ctx1, cfg)
+        await auth_quota_plugin.before_request(ctx2, cfg)
+        # Remaining budget is now 0.001 - 0.0006 - 0.0004 = 0 -> 3rd concurrent request MUST be blocked with 402!
+        from app.core.plugin_engine import PluginBlockError
+
+        with pytest.raises(PluginBlockError) as exc_info:
+            await auth_quota_plugin.before_request(ctx3, cfg)
+        assert exc_info.value.status_code == 402
+
+        # Releasing ctx1 frees reservation so ctx3 can pass
+        await auth_quota_plugin.after_response(ctx1, cfg)
+        await auth_quota_plugin.before_request(ctx3, cfg)
+        await auth_quota_plugin.after_response(ctx2, cfg)
+        await auth_quota_plugin.after_response(ctx3, cfg)
+
+
+@pytest.mark.asyncio
+async def test_upstream_400_does_not_trip_circuit_or_overwrite_status(monkeypatch):
+    """Defect #5: Upstream 400 client error must NOT trip circuit breaker or turn into 502."""
+    from app.core import upstream as upstream_mod
+    from app.core.plugin_engine import PluginContext, RouteCandidate
+    from app.db.models import Provider, ProviderApiKey, ProviderModel
+
+    p = Provider(id=999, name="Test4xxProvider", adapter_type="custom_openai", base_url="https://api.example.com/v1")
+    k1 = ProviderApiKey(id=1, provider_id=999, label="Primary4xx", api_key="sk-1", priority=1, enabled=True)
+    k2 = ProviderApiKey(id=2, provider_id=999, label="Backup4xx", api_key="sk-2", priority=2, enabled=True)
+    pm = ProviderModel(id=1, provider_id=999, model_name="m4xx", upstream_model="m4xx")
+    bk1 = breaker_key_for_api_key(p.name, k1.label)
+    circuit_breakers.force_close(bk1)
+
+    called: list[str] = []
+
+    async def fake_call(cand: RouteCandidate, ctx: PluginContext):
+        called.append(cand.key_label)
+        raise upstream_mod.UpstreamError(400, "context_length_exceeded", cand.display_target)
+
+    monkeypatch.setattr(upstream_mod, "_call_single_candidate_non_stream", fake_call)
+    ctx = PluginContext(api_key="sk-test", logical_model="m4xx", messages=[{"role": "user", "content": "x"}])
+    ctx.route_candidates = [RouteCandidate(p, pm, k1, "bound"), RouteCandidate(p, pm, k2, "fallback_backup")]
+
+    with pytest.raises(upstream_mod.UpstreamError) as exc_info:
+        await upstream_mod.execute_non_stream_with_fallback(ctx)
+
+    assert exc_info.value.status_code == 400
+    assert called == ["Primary4xx"]  # Did NOT wastefully retry backup key!
+    assert circuit_breakers.get_status(bk1) == "CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_security_hardening_ssrf_login_bruteforce_and_audit_key_masking():
+    """Defect #6, #7 & #9: SSRF guard, login brute-force 429, masked audit_logs.key_value, pooled client & SQLite WAL."""
+    from sqlalchemy import select, text
+    from app.core.http_client import get_http_client
+    from app.db.models import AuditLog
+
+    # 1. Shared pooled httpx.AsyncClient returns identical instance
+    assert get_http_client() is get_http_client()
+
+    # 2. SQLite WAL mode active
+    async with AsyncSessionLocal() as db:
+        mode = (await db.execute(text("PRAGMA journal_mode"))).scalar()
+        assert str(mode).lower() == "wal"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 3. SSRF metadata IP blocked on provider creation
+        r_ssrf = await client.post(
+            "/api/providers",
+            json={
+                "name": "SSRF Probe",
+                "adapter_type": "custom_openai",
+                "base_url": "http://169.254.169.254/latest/meta-data",
+                "api_keys": [],
+            },
+        )
+        assert r_ssrf.status_code == 400
+
+        # 4. Login brute-force protection returns 429 after 5 failed attempts
+        for _ in range(5):
+            r_fail = await client.post("/api/auth/login", json={"username": "admin", "password": "bad"})
+            assert r_fail.status_code == 401
+        r_locked = await client.post("/api/auth/login", json={"username": "admin", "password": "bad"})
+        assert r_locked.status_code == 429
+
+        # 5. AuditLog persists MASKED app key, never raw plaintext
+        app_key = (await client.post("/api/keys", json={"name": "Masked Log App", "budget_cny": 10})).json()["plain_key"]
+        r_chat = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "audit mask check"}]},
+        )
+        assert r_chat.status_code == 200
+        req_id = r_chat.headers["X-OmniGate-Request-Id"]
+        async with AsyncSessionLocal() as db:
+            log_row = (await db.execute(select(AuditLog).where(AuditLog.request_id == req_id))).scalar_one()
+            assert log_row.key_value != app_key
+            assert "••••" in log_row.key_value

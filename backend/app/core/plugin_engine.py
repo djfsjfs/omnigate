@@ -89,8 +89,10 @@ class PluginContext:
     key_record: VirtualKey | None = None
     model_grant: Any = None
     rate_limit_tpm_bucket: str = ""
+    reserved_budget_cny: float = 0.0
     pii_map: dict[str, str] = field(default_factory=dict)
     pii_hit: bool = False
+    pii_stream_buffers: dict[str, str] = field(default_factory=dict)
 
     route_candidates: list[RouteCandidate] = field(default_factory=list)
     selected_candidate: RouteCandidate | None = None
@@ -101,6 +103,7 @@ class PluginContext:
     short_circuit_text: str | None = None
 
     status_code: int = 200
+    raw_response_text: str = ""
     response_text: str = ""
     response_reasoning: str = ""
     response_tool_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -167,6 +170,9 @@ class BasePlugin(ABC):
 
     def on_stream_chunk(self, ctx: PluginContext, chunk_text: str, config: dict[str, Any]) -> str:
         return chunk_text
+
+    def on_stream_flush(self, ctx: PluginContext, config: dict[str, Any], channel: str = "content") -> str:
+        return ""
 
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         return None
@@ -326,14 +332,29 @@ class PluginManager:
                     elapsed,
                 )
 
-    def run_on_stream_chunk(self, ctx: PluginContext, chunk_text: str) -> str:
+    def run_on_stream_chunk(self, ctx: PluginContext, chunk_text: str, *, channel: str = "content") -> str:
         text = chunk_text
         for item in self.resolve_active(ctx.api_key):
             try:
-                text = item.plugin.on_stream_chunk(ctx, text, item.config)
+                fn = getattr(item.plugin, "on_stream_chunk_channel", None)
+                if callable(fn):
+                    text = fn(ctx, text, item.config, channel=channel)
+                else:
+                    text = item.plugin.on_stream_chunk(ctx, text, item.config)
             except Exception:
                 continue
         return text
+
+    def flush_stream_chunks(self, ctx: PluginContext, *, channel: str = "content") -> str:
+        flushed = ""
+        for item in self.resolve_active(ctx.api_key):
+            try:
+                tail = item.plugin.on_stream_flush(ctx, item.config, channel=channel)
+                if tail:
+                    flushed += tail
+            except Exception:
+                continue
+        return flushed
 
     async def run_after_response(self, ctx: PluginContext) -> None:
         for item in self.resolve_active(ctx.api_key):

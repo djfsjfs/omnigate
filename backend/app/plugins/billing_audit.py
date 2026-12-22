@@ -8,6 +8,7 @@ from sqlalchemy import update
 
 from app.core.plugin_engine import BasePlugin, PluginContext
 from app.core.pricing import calculate_model_cost
+from app.core.security import mask_app_key
 from app.db.models import AuditLog, ProviderModel, VirtualKey
 
 
@@ -120,7 +121,7 @@ class BillingAuditPlugin(BasePlugin):
 
         log = AuditLog(
             request_id=ctx.request_id,
-            key_value=ctx.api_key or "anonymous",
+            key_value=mask_app_key(ctx.api_key),
             logical_model=ctx.logical_model,
             provider_name=provider_label,
             provider_key_label=key_label,
