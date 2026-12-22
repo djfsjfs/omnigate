@@ -45,16 +45,30 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
-const VALID_TABS: BuiltinTabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs', 'rbac']
+const VALID_TABS: BuiltinTabId[] = ['overview', 'logs', 'providers', 'models', 'plugins', 'prompts', 'keys', 'tester', 'rbac']
+const VALID_RBAC_SUBS = ['users', 'roles', 'menus', 'audit'] as const
+type RbacSubTab = (typeof VALID_RBAC_SUBS)[number]
 
-function readTabFromHash(): TabId {
-  if (typeof window === 'undefined') return 'providers'
+function parseHashRoute(): { tab: TabId; sub: string } {
+  if (typeof window === 'undefined') return { tab: 'overview', sub: '' }
   const raw = window.location.hash.replace(/^#\/?/, '').trim()
-  if (raw.startsWith('custom:') && raw.length > 7) return raw as TabId
-  return VALID_TABS.includes(raw as BuiltinTabId) ? (raw as BuiltinTabId) : 'providers'
+  if (!raw) return { tab: 'overview', sub: '' }
+  if (raw.startsWith('custom:') && raw.length > 7) return { tab: raw as TabId, sub: '' }
+  const [head, sub = ''] = raw.split('/')
+  const tab: TabId = VALID_TABS.includes(head as BuiltinTabId) ? (head as BuiltinTabId) : 'overview'
+  return { tab, sub }
 }
 
-const activeTab = ref<TabId>(readTabFromHash())
+const initialRoute = parseHashRoute()
+const activeTab = ref<TabId>(initialRoute.tab)
+const rbacSubTab = ref<RbacSubTab>(
+  initialRoute.tab === 'rbac' && (VALID_RBAC_SUBS as readonly string[]).includes(initialRoute.sub)
+    ? (initialRoute.sub as RbacSubTab)
+    : 'users'
+)
+const testerMode = ref<'single' | 'arena'>(
+  initialRoute.tab === 'tester' && initialRoute.sub === 'arena' ? 'arena' : 'single'
+)
 const loading = ref(false)
 const initialLoaded = ref(false)
 const toast = ref<{ message: string; tone: 'success' | 'error' | 'warn' | 'info' } | null>(null)
@@ -153,8 +167,202 @@ function menuBadge(m: MenuTreeNode): { text: string; cls: string } | null {
   return null
 }
 
+// Unified Confirm Dialog (replaces browser-native window.confirm)
+const confirmModalState = ref<{
+  title: string
+  message: string
+  detail?: string
+  confirmText: string
+  tone: 'danger' | 'warn' | 'accent'
+  resolve: (ok: boolean) => void
+} | null>(null)
+
+function askConfirm(opts: {
+  title: string
+  message: string
+  detail?: string
+  confirmText?: string
+  tone?: 'danger' | 'warn' | 'accent'
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    confirmModalState.value = {
+      title: opts.title,
+      message: opts.message,
+      detail: opts.detail,
+      confirmText: opts.confirmText || '确认执行',
+      tone: opts.tone || 'danger',
+      resolve,
+    }
+  })
+}
+
+function resolveConfirmModal(ok: boolean) {
+  const cur = confirmModalState.value
+  confirmModalState.value = null
+  if (cur) cur.resolve(ok)
+}
+
+// Overview Time Range + Real-Time Auto Refresh (10s)
+type StatsTimeRange = 'all' | '1h' | '24h' | '7d' | '30d'
+const statsTimeRange = ref<StatsTimeRange>('all')
+const overviewAutoRefresh = ref(false)
+let overviewRefreshTimer: ReturnType<typeof setInterval> | null = null
+
+function buildStatsParams(): { hours?: number; days?: number } | undefined {
+  if (statsTimeRange.value === '1h') return { hours: 1 }
+  if (statsTimeRange.value === '24h') return { hours: 24 }
+  if (statsTimeRange.value === '7d') return { days: 7 }
+  if (statsTimeRange.value === '30d') return { days: 30 }
+  return undefined
+}
+
+async function fetchOverviewStats() {
+  if (!can('overview:read')) return
+  stats.value = await api.getStats(buildStatsParams())
+}
+
+async function changeStatsTimeRange(range: StatsTimeRange) {
+  statsTimeRange.value = range
+  await fetchOverviewStats()
+}
+
+function stopOverviewAutoRefresh() {
+  overviewAutoRefresh.value = false
+  if (overviewRefreshTimer) {
+    clearInterval(overviewRefreshTimer)
+    overviewRefreshTimer = null
+  }
+}
+
+function toggleOverviewAutoRefresh() {
+  if (overviewAutoRefresh.value) {
+    stopOverviewAutoRefresh()
+    showToast('已关闭自动刷新', 'info')
+    return
+  }
+  overviewAutoRefresh.value = true
+  showToast('已开启监控大盘 10 秒自动刷新', 'info')
+  overviewRefreshTimer = setInterval(() => {
+    if (activeTab.value === 'overview' && isAuthenticated.value) {
+      fetchOverviewStats().catch(() => {})
+      if (can('apps:read')) api.getKeys().then((k) => (keys.value = k)).catch(() => {})
+    }
+  }, 10000)
+}
+
+// Actionable Dashboard Health Signals
+const openCircuitKeys = computed(() => {
+  const out: { providerId: number; providerName: string; keyLabel: string }[] = []
+  for (const p of providers.value) {
+    for (const k of p.api_keys || []) {
+      if (k.circuit_state === 'OPEN') {
+        out.push({ providerId: p.id, providerName: p.name, keyLabel: k.label })
+      }
+    }
+  }
+  return out
+})
+
+const nearBudgetApps = computed(() =>
+  keys.value.filter((k) => k.active && k.budget_cny > 0 && k.used_cny / k.budget_cny >= 0.8)
+)
+
+const hasRealReadyProvider = computed(() =>
+  providers.value.some((p) => p.enabled && p.ready && p.adapter_type !== 'mock')
+)
+
+// App SDK Quickstart Guide Modal (OpenAI Python / Anthropic Claude Code / cURL)
+const sdkGuideApp = ref<{ name: string; keyHint: string } | null>(null)
+const sdkGuideTab = ref<'python' | 'anthropic' | 'curl'>('python')
+const sdkGuideModel = ref('')
+
+function openSdkGuide(app: { name: string; key_masked?: string; plain_key?: string }) {
+  sdkGuideApp.value = {
+    name: app.name,
+    keyHint: app.plain_key || app.key_masked || 'sk-omni-your-app-key',
+  }
+  sdkGuideModel.value = modelsSummary.value[0]?.model || 'chat-fast'
+  sdkGuideTab.value = 'python'
+}
+
+const sdkGuideCode = computed(() => {
+  const origin = gatewayOrigin || 'http://127.0.0.1:8080'
+  const key = sdkGuideApp.value?.keyHint || 'sk-omni-your-app-key'
+  const model = sdkGuideModel.value || 'chat-fast'
+  if (sdkGuideTab.value === 'python') {
+    return `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${origin}/v1",
+    api_key="${key}",  # 请替换为创建/重置时保存的完整 App Key
+)
+
+resp = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
+    stream=True,
+)
+for chunk in resp:
+    delta = chunk.choices[0].delta.content or ""
+    print(delta, end="", flush=True)`
+  }
+  if (sdkGuideTab.value === 'anthropic') {
+    return `# 方式一：Claude Code / Anthropic CLI 环境变量直接接入
+export ANTHROPIC_BASE_URL="${origin}"
+export ANTHROPIC_API_KEY="${key}"
+
+# 方式二：Python anthropic SDK
+import anthropic
+
+client = anthropic.Anthropic(
+    base_url="${origin}",
+    api_key="${key}",
+)
+msg = client.messages.create(
+    model="${model}",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "你好，帮我审查这段代码"}],
+)
+print(msg.content[0].text)`
+  }
+  return `curl -X POST "${origin}/v1/chat/completions" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}" \\
+  -d '{
+    "model": "${model}",
+    "stream": false,
+    "messages": [{"role": "user", "content": "你好，测试连通性"}]
+  }'`
+})
+
+// Cross-page Troubleshooting Links
+function jumpToLogsByQuery(query: string, tag = 'all') {
+  logSearchQuery.value = query
+  activeTab.value = 'logs'
+  changeLogFilter(tag)
+  showToast(query ? `已筛选「${query}」的调用审计日志` : '已跳转至审计日志', 'info')
+}
+
+function jumpToProviderById(providerId: number) {
+  selectedProviderId.value = providerId
+  activeTab.value = 'providers'
+}
+
+function syncBrowserHash() {
+  if (typeof window === 'undefined') return
+  let nextHash = `#${activeTab.value}`
+  if (activeTab.value === 'rbac' && rbacSubTab.value) {
+    nextHash = `#rbac/${rbacSubTab.value}`
+  } else if (activeTab.value === 'tester' && testerMode.value === 'arena') {
+    nextHash = '#tester/arena'
+  }
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(null, '', nextHash)
+  }
+}
+
 watch(
-  [activeTab, flatSidebarMenus],
+  [activeTab, rbacSubTab, testerMode, flatSidebarMenus],
   ([tab]) => {
     let title = '控制台'
     if (tab.startsWith('custom:')) {
@@ -164,17 +372,19 @@ watch(
       title = dyn?.name || TAB_TITLE_MAP[tab as BuiltinTabId] || '控制台'
     }
     document.title = `${title} · OmniGate`
-    if (typeof window !== 'undefined' && window.location.hash !== `#${tab}`) {
-      window.history.replaceState(null, '', `#${tab}`)
-    }
+    syncBrowserHash()
   },
   { immediate: true }
 )
 
 function handleHashChange() {
-  const next = readTabFromHash()
-  if (next !== activeTab.value) {
-    activeTab.value = next
+  const { tab, sub } = parseHashRoute()
+  if (tab !== activeTab.value) activeTab.value = tab
+  if (tab === 'rbac' && (VALID_RBAC_SUBS as readonly string[]).includes(sub)) {
+    rbacSubTab.value = sub as RbacSubTab
+  }
+  if (tab === 'tester') {
+    testerMode.value = sub === 'arena' ? 'arena' : 'single'
   }
 }
 
@@ -288,7 +498,6 @@ async function submitChangePassword() {
 }
 
 // ==================== PERMISSION CENTER (RBAC: USERS + ROLES + MENUS + ADMIN AUDIT) ====================
-const rbacSubTab = ref<'users' | 'roles' | 'menus' | 'audit'>('users')
 const permissionCatalog = ref<PermissionGroup[]>([])
 const permissionTree = ref<MenuTreeNode[]>([])
 const rbacMenuItems = ref<MenuTreeNode[]>([])
@@ -522,7 +731,14 @@ async function toggleMenuField(node: MenuTreeNode, field: 'visible' | 'enabled')
 }
 
 async function removeMenuNode(node: MenuTreeNode) {
-  if (!window.confirm(`确定删除资源「${node.name}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除菜单 / 按钮资源',
+    message: `确定删除「${node.name}」(${node.code}) 吗？`,
+    detail: '删除后该资源将从侧栏和角色权限树中移除，且不可撤销。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteMenu(node.id)
     await Promise.all([loadRbacData(), refreshAuthPrincipal()])
@@ -684,7 +900,14 @@ async function saveRoleMatrix() {
 }
 
 async function removeCustomRole(r: RoleItem) {
-  if (!window.confirm(`确定删除自定义角色「${r.name}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除自定义角色',
+    message: `确定删除角色「${r.name}」(${r.code}) 吗？`,
+    detail: '仅当该角色下无绑定成员时允许删除。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteRole(r.id)
     await loadRbacData()
@@ -771,7 +994,14 @@ async function toggleRbacUserActive(u: AdminUserItem) {
 }
 
 async function removeRbacUser(u: AdminUserItem) {
-  if (!window.confirm(`确定删除成员「${u.username}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除控制台成员',
+    message: `确定删除成员「${u.display_name}」(${u.username}) 吗？`,
+    detail: '删除后该账号将立即无法登录控制台，历史操作审计记录仍会保留。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteUser(u.id)
     await loadRbacData()
@@ -917,7 +1147,14 @@ async function saveAndReloadExtPlugin() {
 
 async function deleteActiveExtPlugin() {
   if (!activeExtFilename.value) return
-  if (!window.confirm(`确定删除外部插件源码「${activeExtFilename.value}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除外部插件源码',
+    message: `确定删除文件「${activeExtFilename.value}」并热卸载对应插件吗？`,
+    detail: '该操作将直接删除磁盘上的 plugins_ext 文件，且无法撤销。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteExternalPluginFile(activeExtFilename.value)
     await openPluginIdeModal()
@@ -1061,7 +1298,14 @@ async function togglePromptEnabled(pt: PromptTemplateItem) {
 }
 
 async function removePromptTemplate(pt: PromptTemplateItem) {
-  if (!window.confirm(`确定删除 Prompt 模板「${pt.name}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除 Prompt 模板',
+    message: `确定删除模板「${pt.name}」(v${pt.version}) 吗？`,
+    detail: '删除后不再对对应范围的请求自动注入该 System Prompt。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   await api.deletePrompt(pt.id)
   promptTemplates.value = await api.getPrompts()
   showToast(`已删除 Prompt 模板：${pt.name}`, 'warn')
@@ -1145,7 +1389,14 @@ async function toggleAlertEnabled(a: AlertWebhookItem) {
 }
 
 async function removeAlertWebhook(a: AlertWebhookItem) {
-  if (!window.confirm(`确定删除告警通道「${a.name}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除告警通道',
+    message: `确定删除告警通道「${a.name}」吗？`,
+    detail: '删除后将停止向该 Webhook 推送预算、熔断与安全拦截告警。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   await api.deleteAlert(a.id)
   alerts.value = await api.getAlerts()
   showToast(`已删除告警通道：${a.name}`, 'warn')
@@ -1234,7 +1485,6 @@ interface ArenaCardState {
   providerTarget: string
   cacheHit: boolean
 }
-const testerMode = ref<'single' | 'arena'>('single')
 const arenaModels = ref<string[]>([])
 const arenaPrompt = ref('请对比微服务架构中「熔断器模式」与「限流器模式」的核心差异，并给出 3 条落地实践建议。')
 const arenaEnableThinking = ref(false)
@@ -1403,7 +1653,7 @@ async function runModelArena() {
   arenaRunning.value = false
   arenaAbortControllers = []
   await Promise.all([
-    api.getStats().then((s) => (stats.value = s)),
+    api.getStats(buildStatsParams()).then((s) => (stats.value = s)),
     api.getLogs(logFilter.value).then((l) => (logs.value = l)),
     api.getKeys().then((k) => (keys.value = k)),
   ])
@@ -1933,6 +2183,8 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     return
   }
   if (e.key === 'Escape') {
+    if (confirmModalState.value) { resolveConfirmModal(false); return }
+    if (sdkGuideApp.value) { sdkGuideApp.value = null; return }
     if (showCommandPalette.value) { showCommandPalette.value = false; return }
     if (selectedAuditLog.value) { selectedAuditLog.value = null; return }
     if (showAppGrantsDrawer.value) { showAppGrantsDrawer.value = false; return }
@@ -2216,7 +2468,7 @@ async function loadAll() {
     }
     if (can('overview:read')) {
       tasks.push(
-        api.getStats().then((st) => (stats.value = st)).catch(() => {}),
+        api.getStats(buildStatsParams()).then((st) => (stats.value = st)).catch(() => {}),
         api.getAlerts().then((al) => (alerts.value = al)).catch(() => {})
       )
     }
@@ -2351,7 +2603,14 @@ async function toggleProviderEnabled(p: ProviderItem) {
 }
 
 async function removeProvider(p: ProviderItem) {
-  if (!window.confirm(`确定删除供应商「${p.name}」吗？其下所有 API Key 与关联模型也会一并删除。`)) return
+  const ok = await askConfirm({
+    title: '删除上游供应商',
+    message: `确定删除供应商「${p.name}」吗？`,
+    detail: `该操作将同时删除其下 ${p.api_keys.length} 个 API Key 与 ${p.model_count} 个已关联模型配置，且不可恢复。`,
+    confirmText: '确认删除供应商',
+    tone: 'danger',
+  })
+  if (!ok) return
   await api.deleteProvider(p.id)
   if (selectedProviderId.value === p.id) selectedProviderId.value = null
   await loadProvidersAndModels()
@@ -2440,7 +2699,14 @@ async function toggleProvKeyCircuit(k: ProviderApiKeyItem) {
 
 async function removeProvKey(k: ProviderApiKeyItem) {
   if (!selectedProvider.value) return
-  if (!window.confirm(`确定删除 API Key「${k.label}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除上游 API Key',
+    message: `确定删除 API Key「${k.label}」吗？`,
+    detail: '删除后绑定了该 Key 的模型将自动退化为使用备 Key 或不可路由状态。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   await api.deleteProviderKey(selectedProvider.value.id, k.id)
   await loadProvidersAndModels()
   showToast(`已删除 Key：${k.label}`)
@@ -2613,7 +2879,14 @@ async function toggleModelEnabled(m: ManagedModelItem) {
 }
 
 async function removeManagedModel(m: ManagedModelItem) {
-  if (!window.confirm(`确定删除模型「${m.model_name}」吗？`)) return
+  const ok = await askConfirm({
+    title: '删除模型配置',
+    message: `确定删除模型「${m.model_name}」(${m.provider_name}) 吗？`,
+    detail: '删除后调用该模型的业务应用将无法再路由至此供应商节点。',
+    confirmText: '确认删除',
+    tone: 'danger',
+  })
+  if (!ok) return
   await api.deleteModel(m.id)
   await loadProvidersAndModels()
   showToast(`已删除模型：${m.model_name}`)
@@ -2885,7 +3158,7 @@ async function sendPlayground() {
     }
 
     await Promise.all([
-      api.getStats().then((s) => (stats.value = s)),
+      api.getStats(buildStatsParams()).then((s) => (stats.value = s)),
       api.getLogs(logFilter.value).then((l) => (logs.value = l)),
       api.getKeys().then((k) => (keys.value = k)),
       loadProvidersAndModels(),
@@ -2950,7 +3223,14 @@ async function saveApplicationKey() {
 }
 
 async function rotateAppKey(k: VirtualKeyItem) {
-  if (!window.confirm(`确定重置应用「${k.name}」的 App Key 吗？旧 Key 将立即失效。`)) return
+  const ok = await askConfirm({
+    title: '重置应用 App Key',
+    message: `确定重置应用「${k.name}」的 App Key 吗？`,
+    detail: '旧 App Key 将立即失效，请同步更新业务服务环境变量中的新密钥。',
+    confirmText: '立即重置',
+    tone: 'warn',
+  })
+  if (!ok) return
   try {
     const res = await api.rotateKey(k.id)
     keys.value = await api.getKeys()
@@ -3114,6 +3394,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopOverviewAutoRefresh()
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('hashchange', handleHashChange)
 })
@@ -3676,10 +3957,14 @@ onUnmounted(() => {
                   <span class="w-1.5 h-1.5 rounded-full" :class="m.routable ? 'bg-emerald-500' : 'bg-amber-500'" />
                   {{ m.run_status }}
                 </span>
-                <span class="og-surface border px-2 py-0.5 rounded-md whitespace-nowrap">
+                <button
+                  @click="jumpToProviderById(m.provider_id)"
+                  title="点击前往该供应商的 API Key 管理"
+                  class="og-surface border px-2 py-0.5 rounded-md whitespace-nowrap hover:opacity-85 cursor-pointer transition"
+                >
                   <span class="font-medium">{{ m.provider_name }}</span>
                   <span class="og-muted font-mono ml-1.5">{{ m.adapter_type }}</span>
-                </span>
+                </button>
               </div>
 
               <div class="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
@@ -5313,12 +5598,42 @@ onUnmounted(() => {
 
       <!-- ==================== TAB 5: OVERVIEW ==================== -->
       <section v-if="activeTab === 'overview'" class="og-section space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h1 class="text-lg font-semibold tracking-tight">代理网关监控大盘</h1>
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <h1 class="text-lg font-semibold tracking-tight">代理网关监控大盘</h1>
+            <div class="flex p-0.5 rounded-lg og-surface border text-xs">
+              <button
+                v-for="tr in [
+                  { id: '1h' as const, label: '近 1h' },
+                  { id: '24h' as const, label: '近 24h' },
+                  { id: '7d' as const, label: '近 7天' },
+                  { id: '30d' as const, label: '近 30天' },
+                  { id: 'all' as const, label: '全部' },
+                ]"
+                :key="tr.id"
+                @click="changeStatsTimeRange(tr.id)"
+                :class="statsTimeRange === tr.id ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-2.5 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                {{ tr.label }}
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button
+              @click="toggleOverviewAutoRefresh"
+              :class="overviewAutoRefresh ? 'og-badge-success' : 'og-btn-ghost border'"
+              class="px-3 py-1.5 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <span
+                class="w-1.5 h-1.5 rounded-full"
+                :class="overviewAutoRefresh ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'"
+              />
+              <span>{{ overviewAutoRefresh ? '自动刷新中 (10s)' : '自动刷新' }}</span>
+            </button>
+            <button
               v-if="can('billing:export')"
-              @click="downloadBillingCsv(30)"
+              @click="downloadBillingCsv(statsTimeRange === '7d' ? 7 : 30)"
               class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer"
             >
               导出对账单 CSV
@@ -5327,15 +5642,101 @@ onUnmounted(() => {
               @click="copyTextWithToast(`${gatewayOrigin}/metrics`, 'Prometheus /metrics 地址')"
               class="og-btn-ghost px-3 py-1.5 rounded-lg border font-mono cursor-pointer"
             >
-              复制 Prometheus /metrics
+              复制 /metrics
             </button>
             <a
               :href="`${gatewayOrigin}/metrics`"
               target="_blank"
               class="og-badge-accent px-3 py-1.5 rounded-lg font-medium"
             >
-              查看指标原文 ↗
+              指标原文 ↗
             </a>
+          </div>
+        </div>
+
+        <!-- Actionable Real-Time Health Alerts & 3-Step Quick Onboarding -->
+        <div
+          v-if="openCircuitKeys.length || nearBudgetApps.length || !hasRealReadyProvider"
+          class="space-y-2 text-xs"
+        >
+          <div
+            v-if="openCircuitKeys.length"
+            class="og-badge-danger rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span class="font-medium">
+                告警：检测到 {{ openCircuitKeys.length }} 个上游 API Key 处于熔断状态（{{ openCircuitKeys.map((x) => `${x.providerName}·${x.keyLabel}`).slice(0, 3).join('、') }}）
+              </span>
+            </div>
+            <button
+              v-if="can('providers:read')"
+              @click="jumpToProviderById(openCircuitKeys[0].providerId)"
+              class="font-semibold underline cursor-pointer shrink-0"
+            >
+              立即排查 →
+            </button>
+          </div>
+
+          <div
+            v-if="nearBudgetApps.length"
+            class="og-badge-warn rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+              <span class="font-medium">
+                预算预警：{{ nearBudgetApps.length }} 个应用消耗已达预算 80% 以上（{{ nearBudgetApps.map((a) => a.name).slice(0, 3).join('、') }}）
+              </span>
+            </div>
+            <button
+              v-if="can('apps:read')"
+              @click="activeTab = 'keys'"
+              class="font-semibold underline cursor-pointer shrink-0"
+            >
+              查看应用预算 →
+            </button>
+          </div>
+
+          <div
+            v-if="!hasRealReadyProvider"
+            class="og-card border rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="og-badge-accent px-2 py-0.5 rounded font-medium">快速接入</span>
+              <span class="og-muted">当前仅内置 Mock 演示模型就绪，3 步即可接入真实大模型：</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-if="can('providers:read')"
+                @click="activeTab = 'providers'"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+              >
+                ① 填供应商 Key
+              </button>
+              <span class="og-muted">→</span>
+              <button
+                v-if="can('apps:read')"
+                @click="activeTab = 'keys'"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+              >
+                ② 创建应用拿 Key
+              </button>
+              <span class="og-muted">→</span>
+              <button
+                v-if="keys.length"
+                @click="openSdkGuide(keys[0])"
+                class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+              >
+                ③ 复制 SDK 代码
+              </button>
+              <button
+                v-else-if="can('tester:use')"
+                @click="activeTab = 'tester'"
+                class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+              >
+                ③ 在线调试验证
+              </button>
+            </div>
           </div>
         </div>
         <div v-if="stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
@@ -5377,7 +5778,17 @@ onUnmounted(() => {
               </span>
             </div>
             <div class="text-2xl font-bold font-mono tracking-tight og-tabular">¥{{ stats.total_cost_cny.toFixed(6) }}</div>
-            <div style="color: var(--og-warn-text)">脱敏 {{ stats.pii_count }} · 拦截 {{ stats.blocked_count }}</div>
+            <div class="flex items-center gap-2" style="color: var(--og-warn-text)">
+              <button v-if="can('logs:read')" @click="jumpToLogsByQuery('', 'pii')" class="hover:underline cursor-pointer">
+                脱敏 {{ stats.pii_count }}
+              </button>
+              <span v-else>脱敏 {{ stats.pii_count }}</span>
+              <span>·</span>
+              <button v-if="can('logs:read')" @click="jumpToLogsByQuery('', 'blocked')" class="hover:underline cursor-pointer">
+                拦截 {{ stats.blocked_count }}
+              </button>
+              <span v-else>拦截 {{ stats.blocked_count }}</span>
+            </div>
           </div>
         </div>
         <!-- Visual Analytics Charts -->
@@ -5478,15 +5889,24 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Right: Top Models Distribution -->
+          <!-- Right: Top Models Distribution (Click to inspect logs) -->
           <div class="lg:col-span-5 og-card border rounded-xl p-4 space-y-3 shadow-xs">
-            <div class="font-semibold">热门模型调用与消耗分布</div>
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">热门模型调用与消耗分布</span>
+              <span v-if="can('logs:read')" class="og-muted text-[11px]">点击模型查日志</span>
+            </div>
             <div v-if="!stats.by_model?.length" class="og-muted py-12 text-center">暂无模型调用数据</div>
             <div v-else class="space-y-3">
-              <div v-for="m in stats.by_model" :key="m.model" class="space-y-1">
+              <div
+                v-for="m in stats.by_model"
+                :key="m.model"
+                @click="can('logs:read') && jumpToLogsByQuery(m.model)"
+                :class="can('logs:read') ? 'cursor-pointer hover:opacity-85 transition' : ''"
+                class="space-y-1"
+              >
                 <div class="flex items-center justify-between gap-2 font-mono">
                   <span class="font-medium truncate" style="color: var(--og-accent-text)">{{ m.model }}</span>
-                  <span class="og-muted shrink-0">{{ m.requests }} req · {{ formatTokens(m.tokens) }} tok · ¥{{ m.cost_cny.toFixed(5) }}</span>
+                  <span class="og-muted shrink-0 og-tabular">{{ m.requests }} req · {{ formatTokens(m.tokens) }} tok · ¥{{ m.cost_cny.toFixed(5) }}</span>
                 </div>
                 <div class="og-surface w-full h-2 rounded-full overflow-hidden">
                   <div
@@ -5503,16 +5923,25 @@ onUnmounted(() => {
           <div class="og-card border rounded-xl p-4 space-y-2.5 shadow-xs">
             <div class="font-semibold">各供应商（含具体 Key）调用统计</div>
             <div v-if="!stats?.by_provider.length" class="og-muted">暂无请求记录</div>
-            <div v-for="c in stats?.by_provider" :key="c.provider" class="og-surface flex justify-between p-2.5 rounded font-mono">
+            <div v-for="c in stats?.by_provider" :key="c.provider" class="og-surface flex justify-between p-2.5 rounded font-mono og-tabular">
               <span>{{ c.provider }}</span>
               <span class="og-muted">{{ c.requests }} req · ¥{{ c.cost_cny.toFixed(6) }}</span>
             </div>
           </div>
           <div class="og-card border rounded-xl p-4 space-y-3 shadow-xs">
-            <div class="font-semibold">应用预算消耗</div>
-            <div v-for="k in keys" :key="k.id" class="space-y-1">
-              <div class="flex justify-between font-mono">
-                <span>{{ k.name }}</span>
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">应用预算消耗</span>
+              <span v-if="can('logs:read')" class="og-muted text-[11px]">点击应用查日志</span>
+            </div>
+            <div
+              v-for="k in keys"
+              :key="k.id"
+              @click="can('logs:read') && jumpToLogsByQuery(k.key_masked)"
+              :class="can('logs:read') ? 'cursor-pointer hover:opacity-85 transition' : ''"
+              class="space-y-1"
+            >
+              <div class="flex justify-between font-mono og-tabular">
+                <span class="font-medium">{{ k.name }}</span>
                 <span class="og-muted">¥{{ k.used_cny.toFixed(5) }} / ¥{{ k.budget_cny }}</span>
               </div>
               <div class="og-surface w-full h-2 rounded-full overflow-hidden">
@@ -5676,10 +6105,12 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap text-right">
                     <div class="inline-flex items-center justify-end gap-1">
-                      <button @click="openAppGrantsDrawer(k)" class="og-action-link" style="color: var(--og-accent-text)">模型授权</button>
-                      <button @click="jumpToTestApp(k.id)" class="og-action-link" style="color: var(--og-success-text)">调试</button>
-                      <button @click="openEditKeyModal(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
-                      <button @click="rotateAppKey(k)" class="og-action-link" style="color: var(--og-warn-text)">重置 Key</button>
+                      <button @click="openSdkGuide(k)" class="og-action-link" style="color: var(--og-accent-text)">接入代码</button>
+                      <button v-if="can('apps:grant')" @click="openAppGrantsDrawer(k)" class="og-action-link" style="color: var(--og-accent-text)">模型授权</button>
+                      <button v-if="can('tester:use')" @click="jumpToTestApp(k.id)" class="og-action-link" style="color: var(--og-success-text)">调试</button>
+                      <button v-if="can('logs:read')" @click="jumpToLogsByQuery(k.key_masked)" class="og-action-link og-muted hover:text-[var(--og-text)]">日志</button>
+                      <button v-if="can('apps:write')" @click="openEditKeyModal(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
+                      <button v-if="can('apps:write')" @click="rotateAppKey(k)" class="og-action-link" style="color: var(--og-warn-text)">重置 Key</button>
                     </div>
                   </td>
                 </tr>
@@ -6183,9 +6614,36 @@ onUnmounted(() => {
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
+                <!-- Pinned Read-Only Environment Root Admin Row -->
+                <tr v-if="authEnabled" class="og-dir-row">
+                  <td class="px-4 py-3">
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-semibold">{{ adminIsEnvRoot ? (adminDisplayName || adminUser) : 'admin' }}</span>
+                      <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">环境变量根账号</span>
+                    </div>
+                    <div class="font-mono text-[11px] og-muted">{{ adminIsEnvRoot ? adminUser : 'admin' }}</div>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    <span class="og-badge-accent px-2 py-0.5 rounded font-medium">超级管理员</span>
+                    <span class="font-mono text-[11px] og-muted ml-1.5">super_admin</span>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    <span class="inline-flex items-center gap-1.5 font-medium" style="color: var(--og-success-text)">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      <span>全平台数据</span>
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 font-mono og-muted text-[11px]">当前内置</td>
+                  <td class="px-3 py-3 text-center whitespace-nowrap">
+                    <span class="og-badge-success px-2 py-0.5 rounded text-[10px]">常驻</span>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap text-right og-muted text-[11px]">
+                    环境变量托管（只读）
+                  </td>
+                </tr>
                 <tr v-if="!adminUsers.length">
-                  <td colspan="6" class="px-4 py-10 text-center og-muted">
-                    暂无独立成员账号（当前使用环境变量根超管登录，点击右上角「+ 新增成员」即可分配不同岗位角色）
+                  <td colspan="6" class="px-4 py-8 text-center og-muted">
+                    尚未创建其他团队成员，点击右上角「+ 新增成员」即可分配不同岗位角色与应用范围
                   </td>
                 </tr>
                 <tr
@@ -7360,15 +7818,141 @@ onUnmounted(() => {
             {{ oneTimeSecretModal.plainKey }}
           </div>
         </div>
-        <div class="flex justify-end gap-2">
-          <button @click="copyOneTimeKey" class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer">
-            复制 Key
+        <div class="flex items-center justify-between gap-2">
+          <button
+            @click="
+              const snap = oneTimeSecretModal;
+              oneTimeSecretModal = null;
+              if (snap) openSdkGuide({ name: snap.appName, plain_key: snap.plainKey });
+            "
+            class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer"
+          >
+            查看接入代码 →
+          </button>
+          <div class="flex items-center gap-2">
+            <button @click="copyOneTimeKey" class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer">
+              复制 Key
+            </button>
+            <button
+              @click="oneTimeSecretModal = null"
+              class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              我已保存
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: APP SDK QUICKSTART GUIDE ==================== -->
+    <div
+      v-if="sdkGuideApp"
+      @click.self="sdkGuideApp = null"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+    >
+      <div class="og-card og-modal-panel border rounded-2xl max-w-2xl w-full overflow-hidden">
+        <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="font-semibold text-sm truncate">快速接入代码 · {{ sdkGuideApp.name }}</h3>
+            <div class="og-muted mt-0.5">网关原生兼容 OpenAI 与 Anthropic 双协议，修改 `base_url` 与 `api_key` 即可零改造接入。</div>
+          </div>
+          <button @click="sdkGuideApp = null" class="og-icon-btn">✕</button>
+        </div>
+
+        <div class="p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                v-for="tab in [
+                  { id: 'python' as const, label: 'Python (OpenAI SDK)' },
+                  { id: 'anthropic' as const, label: 'Anthropic / Claude Code' },
+                  { id: 'curl' as const, label: 'cURL 命令' },
+                ]"
+                :key="tab.id"
+                @click="sdkGuideTab = tab.id"
+                :class="sdkGuideTab === tab.id ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                {{ tab.label }}
+              </button>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="og-muted">示例模型</span>
+              <select v-model="sdkGuideModel" class="og-input border rounded-lg px-2.5 py-1 font-mono cursor-pointer">
+                <option v-for="m in modelsSummary" :key="m.model" :value="m.model">{{ m.model }}</option>
+              </select>
+            </div>
+          </div>
+
+          <pre class="og-code border rounded-xl p-4 font-mono text-xs overflow-x-auto leading-relaxed select-all">{{ sdkGuideCode }}</pre>
+        </div>
+
+        <div class="px-5 py-3.5 border-t og-border flex items-center justify-between gap-2">
+          <span class="og-muted font-mono">Base URL: {{ gatewayOrigin }}/v1</span>
+          <div class="flex items-center gap-2">
+            <button @click="sdkGuideApp = null" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">关闭</button>
+            <button
+              @click="copyTextWithToast(sdkGuideCode, '接入代码')"
+              class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              一键复制代码
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: UNIFIED CONFIRMATION DIALOG ==================== -->
+    <div
+      v-if="confirmModalState"
+      @click.self="resolveConfirmModal(false)"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 backdrop-blur-[3px] p-4 text-xs"
+    >
+      <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-5 space-y-4">
+        <div class="flex items-start gap-3">
+          <div
+            :class="
+              confirmModalState.tone === 'danger'
+                ? 'og-badge-danger'
+                : confirmModalState.tone === 'warn'
+                  ? 'og-badge-warn'
+                  : 'og-badge-accent'
+            "
+            class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+          >
+            <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+          </div>
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <h3 class="font-semibold text-sm">{{ confirmModalState.title }}</h3>
+            <p class="leading-relaxed">{{ confirmModalState.message }}</p>
+            <p v-if="confirmModalState.detail" class="og-surface border rounded-lg px-3 py-2 og-muted leading-relaxed">
+              {{ confirmModalState.detail }}
+            </p>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button
+            @click="resolveConfirmModal(false)"
+            class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer"
+          >
+            取消 (Esc)
           </button>
           <button
-            @click="oneTimeSecretModal = null"
-            class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
+            @click="resolveConfirmModal(true)"
+            :class="
+              confirmModalState.tone === 'danger'
+                ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                : confirmModalState.tone === 'warn'
+                  ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                  : 'og-btn-primary'
+            "
+            class="px-4 py-1.5 rounded-lg font-medium cursor-pointer transition"
           >
-            我已保存
+            {{ confirmModalState.confirmText }}
           </button>
         </div>
       </div>

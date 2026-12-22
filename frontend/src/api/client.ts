@@ -487,7 +487,13 @@ export const api = {
   rotateKey: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/rotate`, { method: 'POST' }),
 
   getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
-  getStats: () => req<StatsData>('/api/stats'),
+  getStats: (params?: { hours?: number; days?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.hours) qs.set('hours', String(params.hours))
+    else if (params?.days) qs.set('days', String(params.days))
+    const q = qs.toString()
+    return req<StatsData>(q ? `/api/stats?${q}` : '/api/stats')
+  },
 
   getAlerts: () => req<AlertWebhookItem[]>('/api/alerts'),
   createAlert: (body: Record<string, unknown>) =>

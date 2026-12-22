@@ -58,6 +58,13 @@ async def init_db() -> None:
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS ix_audit_logs_model_created ON audit_logs (logical_model, created_at)")
             )
+            # Promote untouched default 'dir_observability' to top of sidebar (sort_order=5)
+            await conn.execute(
+                text(
+                    "UPDATE menus SET sort_order = 5, name = '观测与总览' "
+                    "WHERE code = 'dir_observability' AND sort_order = 40 AND is_system = 1"
+                )
+            )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

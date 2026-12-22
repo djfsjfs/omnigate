@@ -324,17 +324,17 @@ DEFAULT_SYSTEM_MENUS: list[dict[str, Any]] = [
         "sort_order": 20,
         "description": "在在线调试台及多模型 Arena 对比中发起测试调用",
     },
-    # 4. 观测与审计
+    # 4. 观测与总览（默认置顶作为日常运维第一入口）
     {
         "code": "dir_observability",
         "parent_code": None,
-        "name": "观测与审计",
+        "name": "观测与总览",
         "node_type": "directory",
         "route_type": "builtin",
         "component_key": "",
         "perm_code": "",
         "icon": "activity",
-        "sort_order": 40,
+        "sort_order": 5,
         "description": "调用趋势大盘、成本对账单、实时告警与调用审计日志",
     },
     {

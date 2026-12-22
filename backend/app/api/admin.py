@@ -1182,9 +1182,15 @@ async def list_logs(
 @router.get("/stats", dependencies=[Depends(require_perm("overview:read"))])
 async def get_stats(
     days: int | None = Query(default=None, ge=1, le=365),
+    hours: int | None = Query(default=None, ge=1, le=720),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    since = (datetime.now(timezone.utc) - timedelta(days=days)) if days else None
+    if hours:
+        since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    elif days:
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+    else:
+        since = None
     base_filters = [AuditLog.created_at >= since] if since is not None else []
 
     total_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters))) or 0
@@ -1204,7 +1210,9 @@ async def get_stats(
             AuditLog.provider_key_label,
             func.count(AuditLog.id),
             func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
-        ).group_by(AuditLog.provider_name, AuditLog.provider_key_label)
+        )
+        .where(*base_filters)
+        .group_by(AuditLog.provider_name, AuditLog.provider_key_label)
     )
     by_provider = [
         {
@@ -1222,6 +1230,7 @@ async def get_stats(
             func.coalesce(func.sum(AuditLog.prompt_tokens + AuditLog.completion_tokens), 0),
             func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
         )
+        .where(*base_filters)
         .group_by(AuditLog.logical_model)
         .order_by(desc(func.count(AuditLog.id)))
         .limit(8)
@@ -1238,7 +1247,7 @@ async def get_stats(
 
     # Recent hourly timeseries (up to latest 12 active time buckets, ordered chronologically)
     recent_logs = (
-        await db.execute(select(AuditLog).order_by(desc(AuditLog.id)).limit(300))
+        await db.execute(select(AuditLog).where(*base_filters).order_by(desc(AuditLog.id)).limit(300))
     ).scalars().all()
     bucket_map: dict[str, dict[str, Any]] = {}
     for row in reversed(recent_logs):
