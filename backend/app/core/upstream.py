@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.http_client import get_http_client
 from app.core.plugin_engine import PluginContext, RouteCandidate, plugin_manager
@@ -408,6 +409,14 @@ async def execute_non_stream_with_fallback(ctx: PluginContext) -> str:
                 raise
 
             state = circuit_breakers.record_failure(bk)
+            if state == "OPEN":
+                alert_dispatcher.fire_and_forget(
+                    event="circuit_open",
+                    dedupe_key=bk,
+                    severity="critical",
+                    title=f"上游 API Key 触发熔断：{cand.display_target}",
+                    detail=f"最近错误：{exc}",
+                )
             if idx + 1 < len(candidates):
                 nxt = candidates[idx + 1]
                 ctx.fallback_triggered = True
@@ -508,6 +517,14 @@ async def execute_stream_with_fallback(ctx: PluginContext) -> AsyncGenerator[Str
                 raise
 
             state = circuit_breakers.record_failure(bk)
+            if state == "OPEN":
+                alert_dispatcher.fire_and_forget(
+                    event="circuit_open",
+                    dedupe_key=bk,
+                    severity="critical",
+                    title=f"上游 API Key 触发熔断：{cand.display_target}",
+                    detail=f"最近错误：{exc}",
+                )
             if not emitted_any and idx + 1 < len(candidates):
                 nxt = candidates[idx + 1]
                 ctx.fallback_triggered = True

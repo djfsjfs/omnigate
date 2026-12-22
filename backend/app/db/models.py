@@ -204,3 +204,22 @@ class AuditLog(Base):
     prompt_preview: Mapped[str] = mapped_column(String(240), default="")
     plugin_trace_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class AlertWebhook(Base):
+    """实时异常与预算告警 Webhook 通道（飞书 / 钉钉 / 企业微信 / 通用 Webhook）"""
+
+    __tablename__ = "alert_webhooks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    channel_type: Mapped[str] = mapped_column(String(24), default="feishu")  # feishu | dingtalk | wecom | generic
+    webhook_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    on_budget_warn: Mapped[bool] = mapped_column(Boolean, default=True)
+    on_budget_exhausted: Mapped[bool] = mapped_column(Boolean, default=True)
+    on_circuit_open: Mapped[bool] = mapped_column(Boolean, default=True)
+    on_security_block: Mapped[bool] = mapped_column(Boolean, default=False)
+    cooldown_seconds: Mapped[int] = mapped_column(Integer, default=300)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

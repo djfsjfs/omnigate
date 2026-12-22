@@ -6,6 +6,8 @@ from typing import Any
 
 from sqlalchemy import update
 
+from app.core.alerts import alert_dispatcher
+from app.core.metrics import metrics_collector
 from app.core.plugin_engine import BasePlugin, PluginContext
 from app.core.pricing import calculate_model_cost
 from app.core.security import mask_app_key
@@ -137,5 +139,48 @@ class BillingAuditPlugin(BasePlugin):
         )
         ctx.db.add(log)
         await ctx.db.commit()
+
+        # Feed Prometheus metrics
+        metrics_collector.record_request(
+            model=ctx.logical_model,
+            provider=provider_label,
+            status_code=ctx.status_code,
+            ttft_ms=ctx.ttft_ms,
+            prompt_tokens=ctx.prompt_tokens,
+            completion_tokens=ctx.completion_tokens,
+            cost_cny=ctx.cost_cny,
+            cache_hit=ctx.cache_hit,
+            fallback_triggered=ctx.fallback_triggered,
+            blocked="blocked" in ctx.tags,
+        )
+
+        # Fire non-blocking Webhook alerts for budget thresholds & security blocks
+        if ctx.key_record is not None and ctx.key_record.budget_cny > 0 and ctx.cost_cny > 0:
+            new_used = ctx.key_record.used_cny + ctx.cost_cny
+            ratio = new_used / ctx.key_record.budget_cny
+            if ratio >= 1.0:
+                alert_dispatcher.fire_and_forget(
+                    event="budget_exhausted",
+                    dedupe_key=f"app:{ctx.key_record.id}",
+                    severity="critical",
+                    title=f"应用「{ctx.key_record.name}」预算已耗尽",
+                    detail=f"累计消耗 ¥{new_used:.4f} / 上限 ¥{ctx.key_record.budget_cny:.2f}",
+                )
+            elif ratio >= 0.8:
+                alert_dispatcher.fire_and_forget(
+                    event="budget_warn",
+                    dedupe_key=f"app:{ctx.key_record.id}",
+                    severity="warning",
+                    title=f"应用「{ctx.key_record.name}」预算使用超 80%",
+                    detail=f"当前已用 ¥{new_used:.4f} / 上限 ¥{ctx.key_record.budget_cny:.2f}（{ratio * 100:.1f}%）",
+                )
+        if "blocked" in ctx.tags and ctx.status_code in {400, 403, 429}:
+            alert_dispatcher.fire_and_forget(
+                event="security_block",
+                dedupe_key=f"block:{ctx.blocked_code or ctx.status_code}",
+                severity="warning",
+                title=f"网关策略拦截（HTTP {ctx.status_code}）",
+                detail=f"模型 {ctx.logical_model} · 错误码 {ctx.blocked_code} · {ctx.blocked_message}",
+            )
 
         return f"计费落库：{ctx.prompt_tokens}+{ctx.completion_tokens} tok · {cost_summary} · {ctx.total_ms}ms"

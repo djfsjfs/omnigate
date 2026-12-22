@@ -7,14 +7,17 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.admin import auth_router, router as admin_router
+from app.api.protocols import router as protocols_router
 from app.api.proxy import router as proxy_router
 from app.config import settings
+from app.core.alerts import alert_dispatcher
 from app.core.errors import build_openai_error_response
 from app.core.http_client import close_http_client
+from app.core.metrics import metrics_collector
 from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins
 from app.core.storage import get_storage_mode
@@ -40,6 +43,7 @@ async def lifespan(_app: FastAPI):
     async with AsyncSessionLocal() as db:
         await seed_initial_data(db)
         await plugin_manager.sync_from_db(db)
+        await alert_dispatcher.sync_enabled_count(db)
     try:
         yield
     finally:
@@ -110,7 +114,16 @@ async def health() -> dict[str, str]:
     }
 
 
+@app.get("/metrics")
+async def prometheus_metrics() -> PlainTextResponse:
+    return PlainTextResponse(
+        content=metrics_collector.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 app.include_router(proxy_router)
+app.include_router(protocols_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
 

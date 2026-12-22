@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
+from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins
@@ -32,6 +33,7 @@ from app.core.security import (
 )
 from app.db.database import get_db
 from app.db.models import (
+    AlertWebhook,
     AppModelGrant,
     AuditLog,
     KeyPluginOverride,
@@ -1055,3 +1057,126 @@ async def get_stats(
         "by_model": by_model,
         "timeseries": timeseries,
     }
+
+
+# ==================== ALERT WEBHOOKS ====================
+
+
+class AlertWebhookCreateRequest(BaseModel):
+    name: str
+    channel_type: str = "feishu"
+    webhook_url: str
+    enabled: bool = True
+    on_budget_warn: bool = True
+    on_budget_exhausted: bool = True
+    on_circuit_open: bool = True
+    on_security_block: bool = False
+    cooldown_seconds: int = 300
+
+
+class AlertWebhookUpdateRequest(BaseModel):
+    name: str | None = None
+    channel_type: str | None = None
+    webhook_url: str | None = None
+    enabled: bool | None = None
+    on_budget_warn: bool | None = None
+    on_budget_exhausted: bool | None = None
+    on_circuit_open: bool | None = None
+    on_security_block: bool | None = None
+    cooldown_seconds: int | None = None
+
+
+def _alert_to_dict(a: AlertWebhook) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "name": a.name,
+        "channel_type": a.channel_type,
+        "webhook_url": a.webhook_url,
+        "enabled": a.enabled,
+        "on_budget_warn": a.on_budget_warn,
+        "on_budget_exhausted": a.on_budget_exhausted,
+        "on_circuit_open": a.on_circuit_open,
+        "on_security_block": a.on_security_block,
+        "cooldown_seconds": a.cooldown_seconds,
+        "last_triggered_at": a.last_triggered_at.isoformat() if a.last_triggered_at else None,
+        "created_at": a.created_at.isoformat() if a.created_at else None,
+    }
+
+
+@router.get("/alerts")
+async def list_alerts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(AlertWebhook).order_by(desc(AlertWebhook.id)))).scalars().all()
+    return [_alert_to_dict(a) for a in rows]
+
+
+@router.post("/alerts")
+async def create_alert(body: AlertWebhookCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    if body.channel_type not in {"feishu", "dingtalk", "wecom", "generic"}:
+        raise HTTPException(status_code=400, detail="不支持的告警通道类型")
+    validated_url = validate_upstream_base_url(body.webhook_url, "custom_openai")
+    if not validated_url:
+        raise HTTPException(status_code=400, detail="Webhook URL 不能为空")
+    a = AlertWebhook(
+        name=body.name.strip() or "告警通道",
+        channel_type=body.channel_type,
+        webhook_url=validated_url,
+        enabled=body.enabled,
+        on_budget_warn=body.on_budget_warn,
+        on_budget_exhausted=body.on_budget_exhausted,
+        on_circuit_open=body.on_circuit_open,
+        on_security_block=body.on_security_block,
+        cooldown_seconds=max(10, min(86400, body.cooldown_seconds)),
+    )
+    db.add(a)
+    await db.commit()
+    await db.refresh(a)
+    await alert_dispatcher.sync_enabled_count(db)
+    return _alert_to_dict(a)
+
+
+@router.patch("/alerts/{alert_id}")
+async def update_alert(
+    alert_id: int,
+    body: AlertWebhookUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    a = await db.get(AlertWebhook, alert_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="告警通道不存在")
+    data = body.model_dump(exclude_none=True)
+    if "webhook_url" in data:
+        data["webhook_url"] = validate_upstream_base_url(str(data["webhook_url"]), "custom_openai")
+    if "cooldown_seconds" in data:
+        data["cooldown_seconds"] = max(10, min(86400, int(data["cooldown_seconds"])))
+    for field, val in data.items():
+        setattr(a, field, val.strip() if isinstance(val, str) else val)
+    await db.commit()
+    await db.refresh(a)
+    await alert_dispatcher.sync_enabled_count(db)
+    return _alert_to_dict(a)
+
+
+@router.delete("/alerts/{alert_id}")
+async def delete_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    a = await db.get(AlertWebhook, alert_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="告警通道不存在")
+    await db.delete(a)
+    await db.commit()
+    await alert_dispatcher.sync_enabled_count(db)
+    return {"ok": True, "deleted_id": alert_id}
+
+
+@router.post("/alerts/{alert_id}/test")
+async def test_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    a = await db.get(AlertWebhook, alert_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="告警通道不存在")
+    ok, detail = await alert_dispatcher.send_single(
+        a,
+        event="test_ping",
+        severity="info",
+        title="OmniGate 告警连通性测试",
+        detail=f"来自告警通道「{a.name}」的测试通知，收到即表示配置正常。",
+    )
+    return {"ok": ok, "detail": detail}

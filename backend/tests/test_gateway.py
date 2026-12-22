@@ -1185,3 +1185,143 @@ async def test_security_hardening_ssrf_login_bruteforce_and_audit_key_masking():
             log_row = (await db.execute(select(AuditLog).where(AuditLog.request_id == req_id))).scalar_one()
             assert log_row.key_value != app_key
             assert "••••" in log_row.key_value
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_protocol_non_stream_stream_and_tools():
+    """Stage 2: Anthropic /v1/messages bidirectional translation (x-api-key, thinking, tools, SSE)."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        app_key = (await client.post("/api/keys", json={"name": "Claude Code App", "budget_cny": 20})).json()["plain_key"]
+        headers = {"x-api-key": app_key, "anthropic-version": "2023-06-01"}
+
+        # 1. Non-stream with system, thinking & Anthropic tool schema
+        r1 = await client.post(
+            "/v1/messages",
+            headers=headers,
+            json={
+                "model": "chat-smart",
+                "max_tokens": 512,
+                "system": "你是代码助手",
+                "thinking": {"type": "enabled", "budget_tokens": 256},
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "读取代码文件",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }
+                ],
+                "messages": [{"role": "user", "content": "读取 main.py"}],
+            },
+        )
+        assert r1.status_code == 200
+        body = r1.json()
+        assert body["type"] == "message"
+        assert body["stop_reason"] == "tool_use"
+        types = [b["type"] for b in body["content"]]
+        assert "thinking" in types and "tool_use" in types
+        tool_blk = next(b for b in body["content"] if b["type"] == "tool_use")
+        assert tool_blk["name"] == "read_file"
+
+        # 2. Anthropic SSE streaming format
+        r_stream = await client.post(
+            "/v1/messages",
+            headers=headers,
+            json={
+                "model": "chat-fast",
+                "max_tokens": 256,
+                "stream": True,
+                "messages": [{"role": "user", "content": "介绍一下 Python GIL"}],
+            },
+        )
+        assert r_stream.status_code == 200
+        assert "event: message_start" in r_stream.text
+        assert "event: content_block_delta" in r_stream.text
+        assert "event: message_stop" in r_stream.text
+
+
+@pytest.mark.asyncio
+async def test_openai_embeddings_prometheus_metrics_and_alert_webhooks(monkeypatch):
+    """Stage 2 & 3: /v1/embeddings, Prometheus /metrics, and Alert Webhook CRUD + dispatch."""
+    from app.core.alerts import alert_dispatcher, format_webhook_payload
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        app_key = (await client.post("/api/keys", json={"name": "RAG & Metrics App", "budget_cny": 20})).json()["plain_key"]
+
+        # 1. /v1/embeddings works via mock provider with deterministic unit vector
+        r_emb = await client.post(
+            "/v1/embeddings",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "input": ["OmniGate AI Gateway", "RAG Vector"], "dimensions": 32},
+        )
+        assert r_emb.status_code == 200
+        emb_data = r_emb.json()
+        assert emb_data["object"] == "list"
+        assert len(emb_data["data"]) == 2
+        assert len(emb_data["data"][0]["embedding"]) == 32
+
+        # 2. Prometheus /metrics endpoint exports real counters & histogram
+        r_metrics = await client.get("/metrics")
+        assert r_metrics.status_code == 200
+        txt = r_metrics.text
+        assert "omnigate_requests_total" in txt
+        assert "omnigate_ttft_seconds_bucket" in txt
+        assert "omnigate_tokens_total" in txt
+
+        # 3. Alert Webhook CRUD + SSRF validation + mocked dispatch
+        r_bad = await client.post(
+            "/api/alerts",
+            json={"name": "Bad SSRF", "channel_type": "feishu", "webhook_url": "http://169.254.169.254/hook"},
+        )
+        assert r_bad.status_code == 400
+
+        r_hook = await client.post(
+            "/api/alerts",
+            json={
+                "name": "飞书测试群",
+                "channel_type": "feishu",
+                "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo-token",
+                "on_circuit_open": True,
+                "cooldown_seconds": 60,
+            },
+        )
+        assert r_hook.status_code == 200
+        hook_id = r_hook.json()["id"]
+
+        feishu_payload = format_webhook_payload(
+            "feishu", event="circuit_open", severity="critical", title="Key 熔断", detail="429"
+        )
+        assert feishu_payload["msg_type"] == "text"
+
+        delivered: list[str] = []
+
+        async def fake_send(hook, *, event, severity, title, detail):
+            delivered.append(f"{hook.name}:{event}")
+            return True, "ok"
+
+        monkeypatch.setattr(alert_dispatcher, "send_single", fake_send)
+        alert_dispatcher.reset_cooldowns()
+        sent = await alert_dispatcher.dispatch_event(
+            event="circuit_open",
+            dedupe_key="test-key",
+            severity="critical",
+            title="Test Circuit",
+            detail="detail",
+        )
+        assert sent == 1
+        assert delivered == ["飞书测试群:circuit_open"]
+
+        # Second call within cooldown is deduplicated (0 sent)
+        sent2 = await alert_dispatcher.dispatch_event(
+            event="circuit_open",
+            dedupe_key="test-key",
+            severity="critical",
+            title="Test Circuit",
+            detail="detail",
+        )
+        assert sent2 == 0
+
+        assert (await client.delete(f"/api/alerts/{hook_id}")).status_code == 200

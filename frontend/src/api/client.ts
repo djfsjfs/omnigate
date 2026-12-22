@@ -211,6 +211,21 @@ export interface AuditLogItem {
   created_at: string | null
 }
 
+export interface AlertWebhookItem {
+  id: number
+  name: string
+  channel_type: 'feishu' | 'dingtalk' | 'wecom' | 'generic'
+  webhook_url: string
+  enabled: boolean
+  on_budget_warn: boolean
+  on_budget_exhausted: boolean
+  on_circuit_open: boolean
+  on_security_block: boolean
+  cooldown_seconds: number
+  last_triggered_at: string | null
+  created_at: string | null
+}
+
 export interface StatsData {
   total_requests: number
   success_rate: number
@@ -355,4 +370,12 @@ export const api = {
 
   getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
   getStats: () => req<StatsData>('/api/stats'),
+
+  getAlerts: () => req<AlertWebhookItem[]>('/api/alerts'),
+  createAlert: (body: Record<string, unknown>) =>
+    req<AlertWebhookItem>('/api/alerts', { method: 'POST', body: JSON.stringify(body) }),
+  updateAlert: (id: number, body: Record<string, unknown>) =>
+    req<AlertWebhookItem>(`/api/alerts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteAlert: (id: number) => req(`/api/alerts/${id}`, { method: 'DELETE' }),
+  testAlert: (id: number) => req<{ ok: boolean; detail: string }>(`/api/alerts/${id}/test`, { method: 'POST' }),
 }

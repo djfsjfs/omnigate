@@ -6,6 +6,7 @@ import {
   getAuthHeaders,
   onUnauthorized,
   setAdminToken,
+  type AlertWebhookItem,
   type AuditLogItem,
   type ManagedModelItem,
   type ModelSummaryItem,
@@ -135,6 +136,105 @@ const logFilter = ref('all')
 const selectedAuditLog = ref<AuditLogItem | null>(null)
 const stats = ref<StatsData | null>(null)
 
+// Alert Webhooks (Feishu / DingTalk / WeCom / Generic)
+const alerts = ref<AlertWebhookItem[]>([])
+const showAlertModal = ref(false)
+const editingAlertId = ref<number | null>(null)
+const testingAlertId = ref<number | null>(null)
+const alertForm = ref({
+  name: '运维告警群',
+  channel_type: 'feishu' as 'feishu' | 'dingtalk' | 'wecom' | 'generic',
+  webhook_url: '',
+  enabled: true,
+  on_budget_warn: true,
+  on_budget_exhausted: true,
+  on_circuit_open: true,
+  on_security_block: false,
+  cooldown_seconds: 300,
+})
+const ALERT_CHANNEL_LABELS: Record<string, string> = {
+  feishu: '飞书机器人',
+  dingtalk: '钉钉机器人',
+  wecom: '企业微信',
+  generic: '通用 Webhook',
+}
+
+function openCreateAlertModal() {
+  editingAlertId.value = null
+  alertForm.value = {
+    name: '运维告警群',
+    channel_type: 'feishu',
+    webhook_url: '',
+    enabled: true,
+    on_budget_warn: true,
+    on_budget_exhausted: true,
+    on_circuit_open: true,
+    on_security_block: false,
+    cooldown_seconds: 300,
+  }
+  showAlertModal.value = true
+}
+
+function openEditAlertModal(a: AlertWebhookItem) {
+  editingAlertId.value = a.id
+  alertForm.value = {
+    name: a.name,
+    channel_type: a.channel_type,
+    webhook_url: a.webhook_url,
+    enabled: a.enabled,
+    on_budget_warn: a.on_budget_warn,
+    on_budget_exhausted: a.on_budget_exhausted,
+    on_circuit_open: a.on_circuit_open,
+    on_security_block: a.on_security_block,
+    cooldown_seconds: a.cooldown_seconds,
+  }
+  showAlertModal.value = true
+}
+
+async function saveAlertWebhook() {
+  if (!alertForm.value.name.trim() || !alertForm.value.webhook_url.trim()) {
+    showToast('请填写通道名称和 Webhook URL', 'warn')
+    return
+  }
+  try {
+    if (editingAlertId.value === null) {
+      await api.createAlert({ ...alertForm.value })
+      showToast(`已新增告警通道：${alertForm.value.name}`)
+    } else {
+      await api.updateAlert(editingAlertId.value, { ...alertForm.value })
+      showToast(`已更新告警通道：${alertForm.value.name}`)
+    }
+    alerts.value = await api.getAlerts()
+    showAlertModal.value = false
+  } catch (e: unknown) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function toggleAlertEnabled(a: AlertWebhookItem) {
+  await api.updateAlert(a.id, { enabled: !a.enabled })
+  alerts.value = await api.getAlerts()
+}
+
+async function removeAlertWebhook(a: AlertWebhookItem) {
+  if (!window.confirm(`确定删除告警通道「${a.name}」吗？`)) return
+  await api.deleteAlert(a.id)
+  alerts.value = await api.getAlerts()
+  showToast(`已删除告警通道：${a.name}`, 'warn')
+}
+
+async function sendTestAlert(a: AlertWebhookItem) {
+  testingAlertId.value = a.id
+  try {
+    const res = await api.testAlert(a.id)
+    showToast(`${a.name}：${res.detail}`, res.ok ? 'success' : 'error')
+  } catch (e: unknown) {
+    showToast(`测试推送失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    testingAlertId.value = null
+  }
+}
+
 const statsMaxReq = computed(() => {
   const arr = stats.value?.timeseries || []
   return Math.max(1, ...arr.map((x) => x.requests))
@@ -190,6 +290,201 @@ const testerStreamToolCalls = ref<Record<string, unknown>[]>([])
 const testerRawSseLines = ref<string[]>([])
 const testerResult = ref<PlaygroundResult | null>(null)
 let testerAbortController: AbortController | null = null
+
+// Model Arena (Multi-Model Side-by-Side Streaming Benchmark)
+interface ArenaCardState {
+  model: string
+  status: 'idle' | 'streaming' | 'done' | 'error'
+  text: string
+  reasoning: string
+  errorMsg: string
+  ttftMs: number
+  totalMs: number
+  promptTokens: number
+  completionTokens: number
+  costCny: number
+  providerTarget: string
+  cacheHit: boolean
+}
+const testerMode = ref<'single' | 'arena'>('single')
+const arenaModels = ref<string[]>([])
+const arenaPrompt = ref('请对比微服务架构中「熔断器模式」与「限流器模式」的核心差异，并给出 3 条落地实践建议。')
+const arenaEnableThinking = ref(false)
+const arenaRunning = ref(false)
+const arenaCards = ref<ArenaCardState[]>([])
+let arenaAbortControllers: AbortController[] = []
+
+const arenaFastestModel = computed(() => {
+  const done = arenaCards.value.filter((c) => c.status === 'done' && c.ttftMs > 0)
+  if (done.length < 2) return ''
+  return done.reduce((best, cur) => (cur.ttftMs < best.ttftMs ? cur : best), done[0]).model
+})
+const arenaCheapestModel = computed(() => {
+  const done = arenaCards.value.filter((c) => c.status === 'done')
+  if (done.length < 2) return ''
+  return done.reduce((best, cur) => (cur.costCny < best.costCny ? cur : best), done[0]).model
+})
+
+function toggleArenaModel(modelName: string) {
+  const idx = arenaModels.value.indexOf(modelName)
+  if (idx >= 0) {
+    if (arenaModels.value.length > 1) arenaModels.value.splice(idx, 1)
+  } else {
+    if (arenaModels.value.length >= 3) {
+      showToast('最多同时并排对比 3 个模型', 'warn')
+      return
+    }
+    arenaModels.value.push(modelName)
+  }
+}
+
+function stopArenaRun() {
+  for (const ac of arenaAbortControllers) {
+    ac.abort()
+  }
+  arenaAbortControllers = []
+  arenaRunning.value = false
+}
+
+async function runModelArena() {
+  const promptText = arenaPrompt.value.trim()
+  if (!promptText) {
+    showToast('请输入对比评测问题', 'warn')
+    return
+  }
+  if (!arenaModels.value.length) {
+    showToast('请至少选择 1 个模型参与对比', 'warn')
+    return
+  }
+  stopArenaRun()
+  arenaRunning.value = true
+  arenaCards.value = arenaModels.value.map((model) => ({
+    model,
+    status: 'streaming',
+    text: '',
+    reasoning: '',
+    errorMsg: '',
+    ttftMs: 0,
+    totalMs: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    costCny: 0,
+    providerTarget: '',
+    cacheHit: false,
+  }))
+
+  const controllers = arenaModels.value.map(() => new AbortController())
+  arenaAbortControllers = controllers
+
+  const runSingleCard = async (card: ArenaCardState, ctrl: AbortController) => {
+    const body: Record<string, unknown> = {
+      app_id: testerAppId.value,
+      model: card.model,
+      messages: [{ role: 'user', content: promptText }],
+      temperature: testerTemperature.value,
+      max_tokens: testerMaxTokens.value,
+      stream: true,
+      simulate_429: false,
+    }
+    if (arenaEnableThinking.value) body.enable_thinking = true
+
+    try {
+      const res = await fetch('/api/playground/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      })
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      const handleBlock = (block: string) => {
+        const lines = block.split('\n')
+        let evName = ''
+        const dataParts: string[] = []
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, '')
+          if (line.startsWith('event:')) evName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataParts.push(line.slice(5).trim())
+        }
+        const dataStr = dataParts.join('\n')
+        if (!dataStr) return
+        if (evName === 'omnigate_meta') {
+          try {
+            const meta = JSON.parse(dataStr) as PlaygroundResult
+            card.ttftMs = meta.ttft_ms
+            card.totalMs = meta.total_ms
+            card.promptTokens = meta.prompt_tokens
+            card.completionTokens = meta.completion_tokens
+            card.costCny = meta.cost_cny
+            card.cacheHit = Boolean(meta.cache_hit)
+            card.providerTarget = meta.provider_key_label
+              ? `${meta.provider_name} [${meta.provider_key_label}]`
+              : meta.provider_name
+            if (!meta.ok) {
+              card.status = 'error'
+              card.errorMsg = `${meta.error_code || 'error'}: ${meta.error_message || '请求失败'}`
+            } else {
+              if (!card.text && meta.content) card.text = meta.content
+              if (!card.reasoning && meta.reasoning_content) card.reasoning = meta.reasoning_content
+              card.status = 'done'
+            }
+          } catch {
+            // ignore
+          }
+          return
+        }
+        if (dataStr === '[DONE]') return
+        try {
+          const parsed = JSON.parse(dataStr)
+          const delta = parsed?.choices?.[0]?.delta
+          if (typeof delta?.content === 'string') card.text += delta.content
+          if (typeof delta?.reasoning_content === 'string') card.reasoning += delta.reasoning_content
+        } catch {
+          // ignore
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() || ''
+        for (const part of parts) {
+          if (part.trim()) handleBlock(part)
+        }
+      }
+      if (buffer.trim()) handleBlock(buffer)
+      if (card.status === 'streaming') card.status = 'done'
+    } catch (e: unknown) {
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        card.status = 'done'
+      } else {
+        card.status = 'error'
+        card.errorMsg = e instanceof Error ? e.message : String(e)
+      }
+    }
+  }
+
+  await Promise.all(arenaCards.value.map((card, i) => runSingleCard(card, controllers[i])))
+  arenaRunning.value = false
+  arenaAbortControllers = []
+  await Promise.all([
+    api.getStats().then((s) => (stats.value = s)),
+    api.getLogs(logFilter.value).then((l) => (logs.value = l)),
+    api.getKeys().then((k) => (keys.value = k)),
+  ])
+}
+
+function cardTokensPerSec(c: ArenaCardState): string {
+  if (!c.completionTokens || !c.totalMs) return '-'
+  return (c.completionTokens / (c.totalMs / 1000)).toFixed(1)
+}
 
 // Modal: Create / Edit Provider (NO models here!)
 const showProviderModal = ref(false)
@@ -699,6 +994,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showPluginDrawer.value) { showPluginDrawer.value = false; return }
     if (oneTimeSecretModal.value) { oneTimeSecretModal.value = null; return }
     if (showKeyModal.value) { showKeyModal.value = false; return }
+    if (showAlertModal.value) { showAlertModal.value = false; return }
     if (showProvKeyModal.value) { showProvKeyModal.value = false; return }
     if (showProviderModal.value) { showProviderModal.value = false; return }
   }
@@ -938,6 +1234,10 @@ async function loadProvidersAndModels() {
   if (ms.length && !ms.some((m) => m.model === testerModel.value)) {
     testerModel.value = ms[0].model
   }
+  if (!arenaModels.value.length && ms.length) {
+    const ready = ms.filter((m) => m.ready_providers > 0).map((m) => m.model)
+    arenaModels.value = (ready.length >= 2 ? ready : ms.map((m) => m.model)).slice(0, 2)
+  }
 }
 
 async function loadAll() {
@@ -953,6 +1253,7 @@ async function loadAll() {
       }),
       api.getStats().then((st) => (stats.value = st)),
       api.getLogs(logFilter.value).then((lg) => (logs.value = lg)),
+      api.getAlerts().then((al) => (alerts.value = al)),
       api.getHealth().then((h) => {
         gatewayHealth.value = { online: h.status === 'ok', storage: h.storage_backend || 'memory' }
       }).catch(() => {
@@ -3297,11 +3598,29 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- ==================== TAB 4: APIFOX-STYLE ONLINE DEBUGGER ==================== -->
+      <!-- ==================== TAB 4: APIFOX-STYLE ONLINE DEBUGGER & MODEL ARENA ==================== -->
       <section v-if="activeTab === 'tester'" class="space-y-4 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h1 class="text-lg font-semibold">在线调试</h1>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div class="flex items-center gap-3">
+            <h1 class="text-lg font-semibold">在线调试</h1>
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                @click="testerMode = 'single'"
+                :class="testerMode === 'single' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                单接口调试
+              </button>
+              <button
+                @click="testerMode = 'arena'"
+                :class="testerMode === 'arena' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                多模型对比 Arena
+              </button>
+            </div>
+          </div>
+          <div v-if="testerMode === 'single'" class="flex flex-wrap items-center gap-1.5">
             <span class="og-muted">场景预设：</span>
             <button @click="applyPreset('pii')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">隐私脱敏</button>
             <button @click="applyPreset('cache')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">缓存命中</button>
@@ -3310,8 +3629,150 @@ onUnmounted(() => {
             <button @click="applyPreset('tools')" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">Tool Calling</button>
             <button @click="applyPreset('thinking')" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">深度思考</button>
           </div>
+          <div v-else class="flex flex-wrap items-center gap-1.5">
+            <span class="og-muted">评测题库：</span>
+            <button
+              @click="arenaPrompt = '请对比微服务架构中「熔断器模式」与「限流器模式」的核心差异，并给出 3 条落地实践建议。'"
+              class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+            >
+              架构设计
+            </button>
+            <button
+              @click="arenaPrompt = '用 Python 写一个线程安全的滑动窗口限流器，要求时间复杂度尽量低并附带简要注释。'"
+              class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+            >
+              代码生成
+            </button>
+            <button
+              @click="arenaPrompt = '给出一份面向 SaaS 企业客户的 AI 网关落地 ROI 评估要点（控制在 200 字以内）。'"
+              class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+            >
+              商务总结
+            </button>
+          </div>
         </div>
 
+        <!-- ==================== ARENA MODE ==================== -->
+        <template v-if="testerMode === 'arena'">
+          <div class="og-card border rounded-xl p-4 space-y-3.5 shadow-xs">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="og-muted font-medium">选择对比模型 (1~3个)：</span>
+                <button
+                  v-for="m in modelsSummary"
+                  :key="m.model"
+                  @click="toggleArenaModel(m.model)"
+                  :class="arenaModels.includes(m.model) ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
+                  class="px-2.5 py-1 rounded-lg border font-mono cursor-pointer transition"
+                >
+                  {{ arenaModels.includes(m.model) ? '✓ ' : '' }}{{ m.model }}
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-2.5">
+                <select v-model.number="testerAppId" class="og-input border rounded-lg px-2.5 py-1.5 font-mono cursor-pointer">
+                  <option v-for="k in keys" :key="k.id" :value="k.id">{{ k.name }} ({{ k.key_masked }})</option>
+                </select>
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <input v-model="arenaEnableThinking" type="checkbox" />
+                  <span>深度思考</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="flex flex-col sm:flex-row gap-2.5">
+              <textarea
+                v-model="arenaPrompt"
+                rows="3"
+                placeholder="输入同一条 Prompt，同时并发调用已选模型对比首字延迟、速度、回答质量与成本..."
+                class="og-input flex-1 border rounded-xl p-3 leading-relaxed"
+              />
+              <div class="flex sm:flex-col justify-end gap-2 shrink-0">
+                <button
+                  v-if="arenaRunning"
+                  @click="stopArenaRun"
+                  class="og-badge-danger px-5 py-2.5 rounded-xl font-medium cursor-pointer"
+                >
+                  ■ 停止全部
+                </button>
+                <button
+                  v-else
+                  @click="runModelArena"
+                  class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                >
+                  ⚡ 并发对比 ({{ arenaModels.length }})
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Side-by-side Live Streaming Arena Cards -->
+          <div
+            v-if="arenaCards.length"
+            :class="arenaCards.length === 1 ? 'grid-cols-1' : arenaCards.length === 2 ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1 lg:grid-cols-3'"
+            class="grid gap-4"
+          >
+            <div
+              v-for="card in arenaCards"
+              :key="card.model"
+              class="og-card border rounded-xl flex flex-col overflow-hidden shadow-xs"
+            >
+              <!-- Card Header -->
+              <div class="p-3.5 border-b og-border flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="w-2 h-2 rounded-full shrink-0"
+                    :class="
+                      card.status === 'streaming'
+                        ? 'bg-indigo-500 animate-pulse'
+                        : card.status === 'error'
+                          ? 'bg-rose-500'
+                          : 'bg-emerald-500'
+                    "
+                  />
+                  <span class="font-mono font-semibold text-sm truncate" style="color: var(--og-accent-text)">{{ card.model }}</span>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <span v-if="card.model === arenaFastestModel" class="og-badge-success px-2 py-0.5 rounded-full font-medium">⚡ 最快首字</span>
+                  <span v-if="card.model === arenaCheapestModel" class="og-badge-accent px-2 py-0.5 rounded-full font-medium">💰 最低成本</span>
+                  <span v-if="card.cacheHit" class="og-badge-warn px-2 py-0.5 rounded-full">缓存命中</span>
+                </div>
+              </div>
+
+              <!-- Card Streaming Body -->
+              <div class="p-4 flex-1 min-h-[260px] max-h-[440px] overflow-y-auto space-y-3 leading-relaxed">
+                <details v-if="card.reasoning" class="og-code border rounded-lg p-2.5">
+                  <summary class="cursor-pointer font-medium og-muted select-none">深度思考过程</summary>
+                  <div class="mt-2 whitespace-pre-wrap og-muted font-mono text-[11px]">{{ card.reasoning }}</div>
+                </details>
+                <div v-if="card.status === 'error'" class="og-badge-danger p-3 rounded-lg font-mono">
+                  {{ card.errorMsg }}
+                </div>
+                <div v-else class="whitespace-pre-wrap">
+                  {{ card.text }}<span v-if="card.status === 'streaming'" class="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-indigo-500 animate-pulse" />
+                </div>
+              </div>
+
+              <!-- Card Metrics Footer -->
+              <div class="p-3 border-t og-border og-surface space-y-1.5 font-mono og-tabular">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span>TTFT <strong>{{ card.ttftMs }}ms</strong></span>
+                  <span>速度 <strong>{{ cardTokensPerSec(card) }}</strong> tok/s</span>
+                  <span>总 <strong>{{ card.totalMs }}ms</strong></span>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 og-muted text-[11px]">
+                  <span class="truncate">{{ card.providerTarget || '等待路由...' }}</span>
+                  <span>{{ card.promptTokens + card.completionTokens }} tok · <strong style="color: var(--og-text)">¥{{ card.costCny.toFixed(6) }}</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-else class="og-card border rounded-xl py-16 text-center og-muted">
+            选择 2~3 个模型后点击「并发对比」，实时并排观测各模型首字延迟、生成速率、回答质量与人民币成本。
+          </div>
+        </template>
+
+        <!-- ==================== SINGLE APIFOX DEBUGGER MODE ==================== -->
+        <template v-else>
         <!-- Apifox Top Endpoint & Action Bar -->
         <div class="og-card border rounded-xl p-2.5 flex flex-wrap items-center gap-2 shadow-xs">
           <div class="flex items-center flex-1 min-w-[260px] og-surface border rounded-lg overflow-hidden">
@@ -3760,11 +4221,29 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+        </template>
       </section>
 
       <!-- ==================== TAB 5: OVERVIEW ==================== -->
       <section v-if="activeTab === 'overview'" class="space-y-4">
-        <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              @click="copyTextWithToast(`${gatewayOrigin}/metrics`, 'Prometheus /metrics 地址')"
+              class="og-btn-ghost px-3 py-1.5 rounded-lg border font-mono cursor-pointer"
+            >
+              复制 Prometheus /metrics
+            </button>
+            <a
+              :href="`${gatewayOrigin}/metrics`"
+              target="_blank"
+              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium"
+            >
+              查看指标原文 ↗
+            </a>
+          </div>
+        </div>
         <div v-if="stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
             <div class="flex items-center justify-between">
@@ -3940,6 +4419,60 @@ onUnmounted(() => {
                   class="h-full transition-all"
                   :style="{ width: Math.min(100, (k.used_cny / k.budget_cny) * 100) + '%' }"
                 />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Real-Time Alert Webhook Center -->
+        <div class="og-card border rounded-xl overflow-hidden text-xs shadow-xs">
+          <div class="px-4 py-3 border-b og-border flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="font-semibold text-sm">实时告警通知通道（Webhook）</span>
+              <span class="og-surface border px-2 py-0.5 rounded-full font-mono og-muted">{{ alerts.length }} 个通道</span>
+            </div>
+            <button
+              @click="openCreateAlertModal"
+              class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            >
+              + 新增告警通道
+            </button>
+          </div>
+          <div v-if="!alerts.length" class="px-4 py-8 text-center og-muted">
+            尚未配置飞书 / 钉钉 / 企业微信 Webhook；添加后可在预算超 80%、Key 熔断或安全拦截时自动推送告警。
+          </div>
+          <div v-else class="divide-y og-border">
+            <div v-for="a in alerts" :key="a.id" class="px-4 py-3 flex flex-wrap items-center justify-between gap-3 og-row-hover">
+              <div class="space-y-1 min-w-0 flex-1">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-semibold">{{ a.name }}</span>
+                  <span class="og-badge-accent px-1.5 py-0.5 rounded">{{ ALERT_CHANNEL_LABELS[a.channel_type] || a.channel_type }}</span>
+                  <span :class="a.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded">
+                    {{ a.enabled ? '已启用' : '已停用' }}
+                  </span>
+                  <span class="og-muted font-mono">冷却 {{ a.cooldown_seconds }}s</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span v-if="a.on_budget_warn" class="og-surface border px-1.5 py-0.5 rounded">预算≥80%</span>
+                  <span v-if="a.on_budget_exhausted" class="og-surface border px-1.5 py-0.5 rounded">预算耗尽</span>
+                  <span v-if="a.on_circuit_open" class="og-surface border px-1.5 py-0.5 rounded">Key 熔断</span>
+                  <span v-if="a.on_security_block" class="og-surface border px-1.5 py-0.5 rounded">安全拦截</span>
+                  <span class="font-mono og-muted truncate max-w-xs">{{ a.webhook_url }}</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  @click="sendTestAlert(a)"
+                  :disabled="testingAlertId === a.id"
+                  class="og-badge-accent px-2.5 py-1 rounded cursor-pointer disabled:opacity-50"
+                >
+                  {{ testingAlertId === a.id ? '发送中...' : '测试推送' }}
+                </button>
+                <button @click="openEditAlertModal(a)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">编辑</button>
+                <button @click="toggleAlertEnabled(a)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
+                  {{ a.enabled ? '停用' : '启用' }}
+                </button>
+                <button @click="removeAlertWebhook(a)" class="og-badge-danger px-2.5 py-1 rounded cursor-pointer">删除</button>
               </div>
             </div>
           </div>
@@ -4606,6 +5139,60 @@ onUnmounted(() => {
           <button @click="saveApplicationKey" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
             {{ editingKeyId ? '保存修改' : '创建并生成 Key' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: ALERT WEBHOOK ==================== -->
+    <div v-if="showAlertModal" @click.self="showAlertModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+        <div class="flex items-center justify-between">
+          <h3 class="font-semibold text-sm">{{ editingAlertId ? '编辑告警通道' : '新增告警通道' }}</h3>
+          <button @click="showAlertModal = false" class="og-muted cursor-pointer">✕</button>
+        </div>
+        <div class="space-y-3">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">通道名称</label>
+              <input v-model="alertForm.name" placeholder="飞书运维群" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">平台类型</label>
+              <select v-model="alertForm.channel_type" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option value="feishu">飞书机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="wecom">企业微信</option>
+                <option value="generic">通用 Webhook (JSON)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="block og-muted mb-1">Webhook URL</label>
+            <input v-model="alertForm.webhook_url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">触发事件订阅</label>
+            <div class="grid grid-cols-2 gap-2 og-surface border rounded-lg p-3">
+              <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="alertForm.on_budget_warn" type="checkbox" /><span>应用预算 ≥80%</span></label>
+              <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="alertForm.on_budget_exhausted" type="checkbox" /><span>应用预算耗尽</span></label>
+              <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="alertForm.on_circuit_open" type="checkbox" /><span>上游 Key 熔断</span></label>
+              <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="alertForm.on_security_block" type="checkbox" /><span>安全策略拦截</span></label>
+            </div>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <div class="flex-1">
+              <label class="block og-muted mb-1">防抖冷却时长 (秒)</label>
+              <input v-model.number="alertForm.cooldown_seconds" type="number" min="10" max="86400" class="og-input w-full border rounded-lg px-3 py-1.5 font-mono" />
+            </div>
+            <label class="flex items-center gap-2 pt-5 cursor-pointer">
+              <input v-model="alertForm.enabled" type="checkbox" />
+              <span>启用</span>
+            </label>
+          </div>
+        </div>
+        <div class="flex justify-end gap-2">
+          <button @click="showAlertModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
+          <button @click="saveAlertWebhook" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">保存通道</button>
         </div>
       </div>
     </div>

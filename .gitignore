@@ -10,6 +10,8 @@ build/
 
 # Database & Env
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 .env
