@@ -19,7 +19,13 @@ from app.core.security import login_rate_limiter
 from app.db.database import AsyncSessionLocal, init_db
 from app.db.seed import seed_initial_data
 from app.main import app
-from app.plugins import auth_quota_plugin, rate_limit_plugin, register_builtin_plugins, response_cache_plugin
+from app.plugins import (
+    auth_quota_plugin,
+    rate_limit_plugin,
+    register_builtin_plugins,
+    response_cache_plugin,
+    semantic_cache_plugin,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +36,7 @@ async def setup_db():
         await seed_initial_data(db)
         await plugin_manager.sync_from_db(db)
     response_cache_plugin.clear()
+    semantic_cache_plugin.clear()
     rate_limit_plugin.reset()
     auth_quota_plugin.reset_reservations()
     login_rate_limiter.reset_all()
@@ -1325,3 +1332,88 @@ async def test_openai_embeddings_prometheus_metrics_and_alert_webhooks(monkeypat
         assert sent2 == 0
 
         assert (await client.delete(f"/api/alerts/{hook_id}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_smart_router_semantic_cache_and_prompt_hub():
+    """Verify smart_router (auto-route), semantic_cache cosine hits, and Prompt Hub injection."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        app_info = (await client.post("/api/keys", json={"name": "Smart Hub App", "budget_cny": 20})).json()
+        app_id = app_info["id"]
+        app_key = app_info["plain_key"]
+        headers = {"Authorization": f"Bearer {app_key}"}
+
+        # 1. /v1/models exposes 'auto-route' virtual model
+        models_ids = {m["id"] for m in (await client.get("/v1/models", headers=headers)).json()["data"]}
+        assert "auto-route" in models_ids
+
+        # 2. smart_router routes short simple question -> chat-fast, complex coding question -> chat-smart
+        r_simple = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": "auto-route", "messages": [{"role": "user", "content": "你好"}]},
+        )
+        assert r_simple.status_code == 200
+        assert r_simple.json()["model"] == "chat-fast"
+
+        r_complex = await client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": "auto-route", "messages": [{"role": "user", "content": "请帮我用 Python 设计一个高并发架构算法"}]},
+        )
+        assert r_complex.status_code == 200
+        assert r_complex.json()["model"] == "chat-smart"
+
+        # 3. Prompt Hub CRUD + auto version increment + runtime injection
+        r_pt = await client.post(
+            "/api/prompts",
+            json={
+                "name": "测试应用护栏",
+                "content": "你正在服务 {{app_name}}，目标模型 {{model}}",
+                "target_scope": f"app:{app_id}",
+                "inject_mode": "prepend",
+                "enabled": True,
+            },
+        )
+        assert r_pt.status_code == 200
+        pt_id = r_pt.json()["id"]
+        assert r_pt.json()["version"] == 1
+
+        r_pt_upd = await client.patch(
+            f"/api/prompts/{pt_id}",
+            json={"content": "升级版护栏：你正在服务 {{app_name}}，模型 {{model}}"},
+        )
+        assert r_pt_upd.status_code == 200
+        assert r_pt_upd.json()["version"] == 2
+
+        r_pg = await client.post(
+            "/api/playground/chat",
+            json={"app_id": app_id, "model": "chat-fast", "prompt": "测试模板注入", "simulate_429": False},
+        )
+        assert r_pg.status_code == 200
+        pg_data = r_pg.json()
+        assert "prompt_hub" in pg_data["tags"]
+        assert any(t["plugin"] == "prompt_inject" and "v2" in t["detail"] for t in pg_data["plugin_trace"])
+        await client.delete(f"/api/prompts/{pt_id}")
+
+        # 4. Semantic cache hits paraphrased query with zero upstream cost
+        await client.patch("/api/plugins/semantic_cache", json={"enabled": True})
+        try:
+            r_sem1 = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "chat-fast", "messages": [{"role": "user", "content": "Python 的 GIL 全局解释器锁是什么？"}]},
+            )
+            assert r_sem1.status_code == 200
+            assert r_sem1.headers.get("X-OmniGate-Cache") == "MISS"
+
+            # Slightly rephrased (exact cache MISS, semantic cache HIT!)
+            r_sem2 = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "chat-fast", "messages": [{"role": "user", "content": "请解释 Python 的 GIL 全局解释器锁是什么"}]},
+            )
+            assert r_sem2.status_code == 200
+            assert r_sem2.headers.get("X-OmniGate-Cache") == "HIT"
+        finally:
+            await client.patch("/api/plugins/semantic_cache", json={"enabled": False})

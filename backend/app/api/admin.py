@@ -38,12 +38,13 @@ from app.db.models import (
     AuditLog,
     KeyPluginOverride,
     PluginConfig,
+    PromptTemplate,
     Provider,
     ProviderApiKey,
     ProviderModel,
     VirtualKey,
 )
-from app.plugins import rate_limit_plugin, response_cache_plugin
+from app.plugins import rate_limit_plugin, response_cache_plugin, semantic_cache_plugin
 from app.schemas.api_schemas import (
     AppGrantsUpdateRequest,
     ModelCreateRequest,
@@ -220,6 +221,7 @@ async def set_plugin_override(
 @router.post("/plugins/cache/clear")
 async def clear_response_cache() -> dict[str, Any]:
     await response_cache_plugin.clear_async()
+    semantic_cache_plugin.clear()
     return {"ok": True}
 
 
@@ -745,6 +747,17 @@ async def list_models_summary(db: AsyncSession = Depends(get_db)) -> list[dict[s
             item["ready_providers"] += 1
             key_hint = info["bound_key_label"] or "首选Key"
             item["targets"].append(f"{pm.provider.name}[{key_hint}]")
+    sr_resolved = next((r for r in plugin_manager.resolve_active(None, phase="pre") if r.plugin.name == "smart_router"), None)
+    if sr_resolved is not None:
+        trig = str(sr_resolved.config.get("trigger_model") or "auto-route").strip()
+        s_mod = str(sr_resolved.config.get("simple_model") or "chat-fast").strip()
+        c_mod = str(sr_resolved.config.get("complex_model") or "chat-smart").strip()
+        if trig and trig not in summary:
+            summary[trig] = {
+                "model": trig,
+                "ready_providers": 1,
+                "targets": [f"智能分流({s_mod}/{c_mod})"],
+            }
     return sorted(summary.values(), key=lambda x: (-x["ready_providers"], x["model"]))
 
 
@@ -1180,3 +1193,104 @@ async def test_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[
         detail=f"来自告警通道「{a.name}」的测试通知，收到即表示配置正常。",
     )
     return {"ok": ok, "detail": detail}
+
+
+# ==================== PROMPT HUB TEMPLATES ====================
+
+
+class PromptTemplateCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    content: str
+    target_scope: str = "global"
+    inject_mode: str = "prepend"
+    enabled: bool = True
+
+
+class PromptTemplateUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    content: str | None = None
+    target_scope: str | None = None
+    inject_mode: str | None = None
+    enabled: bool | None = None
+
+
+def _prompt_to_dict(pt: PromptTemplate) -> dict[str, Any]:
+    return {
+        "id": pt.id,
+        "name": pt.name,
+        "description": pt.description,
+        "version": pt.version,
+        "content": pt.content,
+        "target_scope": pt.target_scope,
+        "inject_mode": pt.inject_mode,
+        "enabled": pt.enabled,
+        "updated_at": pt.updated_at.isoformat() if pt.updated_at else None,
+        "created_at": pt.created_at.isoformat() if pt.created_at else None,
+    }
+
+
+@router.get("/prompts")
+async def list_prompts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(PromptTemplate).order_by(desc(PromptTemplate.id)))).scalars().all()
+    return [_prompt_to_dict(r) for r in rows]
+
+
+@router.post("/prompts")
+async def create_prompt(body: PromptTemplateCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    if body.inject_mode not in {"prepend", "append", "replace"}:
+        raise HTTPException(status_code=400, detail="不支持的注入模式")
+    pt = PromptTemplate(
+        name=body.name.strip(),
+        description=body.description.strip(),
+        version=1,
+        content=body.content.strip(),
+        target_scope=body.target_scope.strip() or "global",
+        inject_mode=body.inject_mode,
+        enabled=body.enabled,
+    )
+    db.add(pt)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"Prompt 模板名称已存在: {body.name}") from exc
+    await db.refresh(pt)
+    return _prompt_to_dict(pt)
+
+
+@router.patch("/prompts/{prompt_id}")
+async def update_prompt(
+    prompt_id: int,
+    body: PromptTemplateUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    pt = await db.get(PromptTemplate, prompt_id)
+    if pt is None:
+        raise HTTPException(status_code=404, detail="Prompt 模板不存在")
+    data = body.model_dump(exclude_none=True)
+    if "inject_mode" in data and data["inject_mode"] not in {"prepend", "append", "replace"}:
+        raise HTTPException(status_code=400, detail="不支持的注入模式")
+    content_changed = "content" in data and str(data["content"]).strip() != pt.content
+    for field, val in data.items():
+        setattr(pt, field, val.strip() if isinstance(val, str) else val)
+    if content_changed:
+        pt.version = int(pt.version or 1) + 1
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Prompt 模板名称重复") from exc
+    await db.refresh(pt)
+    return _prompt_to_dict(pt)
+
+
+@router.delete("/prompts/{prompt_id}")
+async def delete_prompt(prompt_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    pt = await db.get(PromptTemplate, prompt_id)
+    if pt is None:
+        raise HTTPException(status_code=404, detail="Prompt 模板不存在")
+    await db.delete(pt)
+    await db.commit()
+    return {"ok": True, "deleted_id": prompt_id}

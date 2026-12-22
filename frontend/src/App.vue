@@ -13,6 +13,7 @@ import {
   type PlaygroundMessage,
   type PlaygroundResult,
   type PluginItem,
+  type PromptTemplateItem,
   type ProviderApiKeyItem,
   type ProviderItem,
   type ProviderPreset,
@@ -21,7 +22,7 @@ import {
   type VirtualKeyItem,
 } from './api/client'
 
-type TabId = 'providers' | 'models' | 'plugins' | 'tester' | 'overview' | 'keys' | 'logs'
+type TabId = 'providers' | 'models' | 'plugins' | 'prompts' | 'tester' | 'overview' | 'keys' | 'logs'
 
 const theme = ref<'light' | 'dark'>(
   (localStorage.getItem('omnigate_theme') as 'light' | 'dark') || 'light'
@@ -37,7 +38,7 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
-const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'tester', 'overview', 'keys', 'logs']
+const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs']
 
 function readTabFromHash(): TabId {
   if (typeof window === 'undefined') return 'providers'
@@ -76,6 +77,7 @@ const TAB_TITLE_MAP: Record<TabId, string> = {
   providers: '供应商管理',
   models: '模型管理',
   plugins: '策略中心',
+  prompts: 'Prompt 模板',
   tester: '在线调试',
   overview: '监控大盘',
   keys: '应用管理',
@@ -138,6 +140,92 @@ const stats = ref<StatsData | null>(null)
 
 // Alert Webhooks (Feishu / DingTalk / WeCom / Generic)
 const alerts = ref<AlertWebhookItem[]>([])
+
+// Prompt Hub Templates
+const promptTemplates = ref<PromptTemplateItem[]>([])
+const showPromptModal = ref(false)
+const editingPromptId = ref<number | null>(null)
+const promptForm = ref({
+  name: '企业客服合规护栏',
+  description: '',
+  content: '你是接入 {{app_name}} 的专业助手（当前日期 {{date}}），回答需简洁准确，严禁编造未经核实的内部数据。',
+  target_scope: 'global',
+  inject_mode: 'prepend' as 'prepend' | 'append' | 'replace',
+  enabled: true,
+})
+
+function openCreatePromptModal() {
+  editingPromptId.value = null
+  promptForm.value = {
+    name: '企业合规护栏模板',
+    description: '统一注入系统提示词，支持 {{app_name}} / {{model}} / {{date}} 变量',
+    content: '你是接入 {{app_name}} 的专业 AI 助手（当前日期 {{date}}），请使用清晰简洁的中文作答。',
+    target_scope: 'global',
+    inject_mode: 'prepend',
+    enabled: true,
+  }
+  showPromptModal.value = true
+}
+
+function openEditPromptModal(pt: PromptTemplateItem) {
+  editingPromptId.value = pt.id
+  promptForm.value = {
+    name: pt.name,
+    description: pt.description,
+    content: pt.content,
+    target_scope: pt.target_scope,
+    inject_mode: pt.inject_mode,
+    enabled: pt.enabled,
+  }
+  showPromptModal.value = true
+}
+
+function insertPromptVar(token: string) {
+  promptForm.value.content += token
+}
+
+function formatPromptScope(scope: string): string {
+  if (scope === 'global') return '全局生效'
+  if (scope.startsWith('model:')) return `模型 · ${scope.slice(6)}`
+  if (scope.startsWith('app:')) {
+    const aid = Number(scope.slice(4))
+    const app = keys.value.find((k) => k.id === aid)
+    return `应用 · ${app ? app.name : '#' + aid}`
+  }
+  return scope
+}
+
+async function savePromptTemplate() {
+  if (!promptForm.value.name.trim() || !promptForm.value.content.trim()) {
+    showToast('请填写模板名称和 System Prompt 内容', 'warn')
+    return
+  }
+  try {
+    if (editingPromptId.value === null) {
+      await api.createPrompt({ ...promptForm.value })
+      showToast(`已创建 Prompt 模板：${promptForm.value.name}`)
+    } else {
+      await api.updatePrompt(editingPromptId.value, { ...promptForm.value })
+      showToast(`已更新 Prompt 模板（版本号自动递增）`)
+    }
+    promptTemplates.value = await api.getPrompts()
+    showPromptModal.value = false
+  } catch (e: unknown) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function togglePromptEnabled(pt: PromptTemplateItem) {
+  await api.updatePrompt(pt.id, { enabled: !pt.enabled })
+  promptTemplates.value = await api.getPrompts()
+}
+
+async function removePromptTemplate(pt: PromptTemplateItem) {
+  if (!window.confirm(`确定删除 Prompt 模板「${pt.name}」吗？`)) return
+  await api.deletePrompt(pt.id)
+  promptTemplates.value = await api.getPrompts()
+  showToast(`已删除 Prompt 模板：${pt.name}`, 'warn')
+}
 const showAlertModal = ref(false)
 const editingAlertId = ref<number | null>(null)
 const testingAlertId = ref<number | null>(null)
@@ -550,10 +638,13 @@ const MODALITY_LABEL_MAP: Record<string, string> = {
 
 const PLUGIN_SHORT_LABEL_MAP: Record<string, string> = {
   auth_quota: '应用鉴权',
+  smart_router: '智能分流',
+  prompt_inject: 'Prompt 注入',
   rate_limit: '滑动限流',
   prompt_injection_guard: '防注入拦截',
   pii_guard: '隐私脱敏',
-  response_cache: '响应缓存',
+  response_cache: '精确缓存',
+  semantic_cache: '语义缓存',
   router_fallback: '路由与兜底',
   billing_audit: '计费与审计',
 }
@@ -571,6 +662,9 @@ const PLUGIN_CATEGORY_MAP: Record<string, { group: 'security' | 'performance' | 
   prompt_injection_guard: { group: 'security', icon: '🚫', tone: 'og-badge-danger' },
   rate_limit: { group: 'performance', icon: '⚡', tone: 'og-badge-accent' },
   response_cache: { group: 'performance', icon: '💾', tone: 'og-badge-success' },
+  semantic_cache: { group: 'performance', icon: '🧠', tone: 'og-badge-success' },
+  smart_router: { group: 'routing', icon: '🧭', tone: 'og-badge-accent' },
+  prompt_inject: { group: 'routing', icon: '📝', tone: 'og-badge-accent' },
   router_fallback: { group: 'routing', icon: '🔀', tone: 'og-badge-accent' },
   billing_audit: { group: 'routing', icon: '📊', tone: 'og-badge-success' },
 }
@@ -942,6 +1036,7 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
     { id: 'tab-providers', group: '页面导航', label: '供应商管理', hint: `${providers.value.length} 个供应商`, run: () => { activeTab.value = 'providers' } },
     { id: 'tab-models', group: '页面导航', label: '模型管理', hint: `${managedModels.value.length} 个模型`, run: () => { activeTab.value = 'models'; modelPageMode.value = 'list' } },
     { id: 'tab-plugins', group: '页面导航', label: '策略中心', hint: `${enabledPluginCount.value}/${plugins.value.length} 已启用`, run: () => { activeTab.value = 'plugins' } },
+    { id: 'tab-prompts', group: '页面导航', label: 'Prompt 模板', hint: `${promptTemplates.value.length} 个模板`, run: () => { activeTab.value = 'prompts' } },
     { id: 'tab-tester', group: '页面导航', label: '在线调试', hint: 'Apifox 风格 SSE 工作台', run: () => { activeTab.value = 'tester' } },
     { id: 'tab-overview', group: '页面导航', label: '监控大盘', hint: '趋势图表与预算消耗', run: () => { activeTab.value = 'overview' } },
     { id: 'tab-keys', group: '页面导航', label: '应用管理', hint: `${keys.value.length} 个应用`, run: () => { activeTab.value = 'keys' } },
@@ -995,6 +1090,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (oneTimeSecretModal.value) { oneTimeSecretModal.value = null; return }
     if (showKeyModal.value) { showKeyModal.value = false; return }
     if (showAlertModal.value) { showAlertModal.value = false; return }
+    if (showPromptModal.value) { showPromptModal.value = false; return }
     if (showProvKeyModal.value) { showProvKeyModal.value = false; return }
     if (showProviderModal.value) { showProviderModal.value = false; return }
   }
@@ -1254,6 +1350,7 @@ async function loadAll() {
       api.getStats().then((st) => (stats.value = st)),
       api.getLogs(logFilter.value).then((lg) => (logs.value = lg)),
       api.getAlerts().then((al) => (alerts.value = al)),
+      api.getPrompts().then((pt) => (promptTemplates.value = pt)),
       api.getHealth().then((h) => {
         gatewayHealth.value = { online: h.status === 'ok', storage: h.storage_backend || 'memory' }
       }).catch(() => {
@@ -2295,6 +2392,17 @@ onUnmounted(() => {
             <span>策略中心</span>
           </span>
           <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ enabledPluginCount }}/{{ plugins.length }}</span>
+        </button>
+        <button
+          @click="activeTab = 'prompts'"
+          :class="activeTab === 'prompts' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
+        >
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+            <span>Prompt 模板</span>
+          </span>
+          <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ promptTemplates.length }}</span>
         </button>
         <button
           @click="activeTab = 'keys'"
@@ -3597,6 +3705,72 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+
+      <!-- ==================== TAB 3B: PROMPT HUB ==================== -->
+      <section v-if="activeTab === 'prompts'" class="space-y-4 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <h1 class="text-lg font-semibold">Prompt 模板中心</h1>
+            <span class="og-surface border px-2 py-0.5 rounded-full font-mono og-muted">
+              {{ promptTemplates.length }} 个模板 · 优先级：应用 &gt; 模型 &gt; 全局
+            </span>
+          </div>
+          <button
+            @click="openCreatePromptModal"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+          >
+            + 新增模板
+          </button>
+        </div>
+
+        <div v-if="!promptTemplates.length" class="og-card border rounded-xl py-16 text-center space-y-2 og-muted">
+          <div>尚未配置系统提示词模板</div>
+          <div>创建并启用后，网关会在请求发往上游前自动注入 System Prompt，业务代码免发版热更新。</div>
+        </div>
+
+        <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div
+            v-for="pt in promptTemplates"
+            :key="pt.id"
+            :class="pt.enabled ? '' : 'opacity-65'"
+            class="og-model-card border rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-xs"
+          >
+            <div class="space-y-3">
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0 space-y-1">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-semibold text-sm truncate">{{ pt.name }}</span>
+                    <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono">v{{ pt.version }}</span>
+                    <span class="og-surface border px-2 py-0.5 rounded font-mono">{{ formatPromptScope(pt.target_scope) }}</span>
+                    <span class="og-surface border px-1.5 py-0.5 rounded og-muted">
+                      {{ pt.inject_mode === 'replace' ? '覆盖原 System' : pt.inject_mode === 'append' ? '追加到末尾' : '前置拼接' }}
+                    </span>
+                  </div>
+                  <div v-if="pt.description" class="og-muted">{{ pt.description }}</div>
+                </div>
+                <button
+                  @click="togglePromptEnabled(pt)"
+                  :data-on="String(pt.enabled)"
+                  class="og-switch mt-1"
+                >
+                  <span class="og-switch-knob" />
+                </button>
+              </div>
+
+              <pre class="og-code border rounded-xl p-3 font-mono whitespace-pre-wrap break-words leading-relaxed max-h-36 overflow-y-auto">{{ pt.content }}</pre>
+            </div>
+
+            <div class="pt-3 border-t og-border flex items-center justify-between gap-2">
+              <span class="font-mono og-muted">更新于 {{ formatLogTime(pt.updated_at) }}</span>
+              <div class="flex items-center gap-1.5">
+                <button @click="copyTextWithToast(pt.content, '模板内容')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">复制</button>
+                <button @click="openEditPromptModal(pt)" class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer">编辑</button>
+                <button @click="removePromptTemplate(pt)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">删除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <!-- ==================== TAB 4: APIFOX-STYLE ONLINE DEBUGGER & MODEL ARENA ==================== -->
       <section v-if="activeTab === 'tester'" class="space-y-4 text-xs">
@@ -5139,6 +5313,74 @@ onUnmounted(() => {
           <button @click="saveApplicationKey" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
             {{ editingKeyId ? '保存修改' : '创建并生成 Key' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: PROMPT TEMPLATE ==================== -->
+    <div v-if="showPromptModal" @click.self="showPromptModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl">
+        <div class="flex items-center justify-between">
+          <h3 class="font-semibold text-sm">{{ editingPromptId ? '编辑 Prompt 模板（保存将自动升级版本号）' : '新增 Prompt 模板' }}</h3>
+          <button @click="showPromptModal = false" class="og-muted cursor-pointer">✕</button>
+        </div>
+        <div class="space-y-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">模板名称</label>
+              <input v-model="promptForm.name" placeholder="客服合规护栏" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">生效作用域</label>
+              <select v-model="promptForm.target_scope" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option value="global">全局默认 (global)</option>
+                <optgroup label="按逻辑模型绑定">
+                  <option v-for="m in modelsSummary" :key="'pm-' + m.model" :value="`model:${m.model}`">
+                    模型 · {{ m.model }}
+                  </option>
+                </optgroup>
+                <optgroup label="按应用绑定（最高优先级）">
+                  <option v-for="k in keys" :key="'pa-' + k.id" :value="`app:${k.id}`">
+                    应用 · {{ k.name }}
+                  </option>
+                </optgroup>
+              </select>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">注入模式</label>
+              <select v-model="promptForm.inject_mode" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option value="prepend">前置拼接（放在原 System 前）</option>
+                <option value="append">追加到末尾（放在原 System 后）</option>
+                <option value="replace">强制覆盖原 System Prompt</option>
+              </select>
+            </div>
+            <div>
+              <label class="block og-muted mb-1">简要说明（可选）</label>
+              <input v-model="promptForm.description" placeholder="说明该模板的用途..." class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="og-muted">System Prompt 内容</label>
+              <div class="flex items-center gap-1">
+                <span class="og-muted">插入变量：</span>
+                <button type="button" @click="insertPromptVar('{{app_name}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;app_name&#125;&#125;</button>
+                <button type="button" @click="insertPromptVar('{{model}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;model&#125;&#125;</button>
+                <button type="button" @click="insertPromptVar('{{date}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;date&#125;&#125;</button>
+              </div>
+            </div>
+            <textarea v-model="promptForm.content" rows="5" class="og-code w-full border rounded-xl p-3 font-mono leading-relaxed" />
+          </div>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="promptForm.enabled" type="checkbox" />
+            <span>立即启用</span>
+          </label>
+        </div>
+        <div class="flex justify-end gap-2">
+          <button @click="showPromptModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
+          <button @click="savePromptTemplate" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">保存模板</button>
         </div>
       </div>
     </div>

@@ -84,6 +84,13 @@ async def list_models(
             continue
         model_ids.add(pm.model_name)
 
+    # Expose smart_router virtual model (default 'auto-route') when enabled
+    sr_resolved = next((r for r in plugin_manager.resolve_active(None, phase="pre") if r.plugin.name == "smart_router"), None)
+    if sr_resolved is not None:
+        trig = str(sr_resolved.config.get("trigger_model") or "auto-route").strip()
+        if trig:
+            model_ids.add(trig)
+
     # If caller supplies a Bearer App Key, filter returned models by that app's authorization grants
     api_key = _extract_bearer(authorization)
     if api_key:

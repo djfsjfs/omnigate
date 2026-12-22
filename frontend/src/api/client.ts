@@ -211,6 +211,19 @@ export interface AuditLogItem {
   created_at: string | null
 }
 
+export interface PromptTemplateItem {
+  id: number
+  name: string
+  description: string
+  version: number
+  content: string
+  target_scope: string
+  inject_mode: 'prepend' | 'append' | 'replace'
+  enabled: boolean
+  updated_at: string | null
+  created_at: string | null
+}
+
 export interface AlertWebhookItem {
   id: number
   name: string
@@ -378,4 +391,11 @@ export const api = {
     req<AlertWebhookItem>(`/api/alerts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteAlert: (id: number) => req(`/api/alerts/${id}`, { method: 'DELETE' }),
   testAlert: (id: number) => req<{ ok: boolean; detail: string }>(`/api/alerts/${id}/test`, { method: 'POST' }),
+
+  getPrompts: () => req<PromptTemplateItem[]>('/api/prompts'),
+  createPrompt: (body: Record<string, unknown>) =>
+    req<PromptTemplateItem>('/api/prompts', { method: 'POST', body: JSON.stringify(body) }),
+  updatePrompt: (id: number, body: Record<string, unknown>) =>
+    req<PromptTemplateItem>(`/api/prompts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deletePrompt: (id: number) => req(`/api/prompts/${id}`, { method: 'DELETE' }),
 }

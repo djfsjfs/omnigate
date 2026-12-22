@@ -223,3 +223,20 @@ class AlertWebhook(Base):
     cooldown_seconds: Mapped[int] = mapped_column(Integer, default=300)
     last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PromptTemplate(Base):
+    """集中式 Prompt 模板库（支持版本号与按全局/模型/应用动态注入）"""
+
+    __tablename__ = "prompt_templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    content: Mapped[str] = mapped_column(Text, default="")
+    target_scope: Mapped[str] = mapped_column(String(120), default="global", index=True)  # global | model:<name> | app:<id>
+    inject_mode: Mapped[str] = mapped_column(String(16), default="prepend")  # prepend | append | replace
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
