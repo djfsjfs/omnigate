@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from sqlalchemy import update
+
+from app.core.plugin_engine import BasePlugin, PluginContext
+from app.core.pricing import calculate_model_cost
+from app.db.models import AuditLog, ProviderModel, VirtualKey
+
+
+class BillingAuditPlugin(BasePlugin):
+    name = "billing_audit"
+    title = "多维计费、免费额度抵扣与审计落库"
+    file_path = "app/plugins/billing_audit.py"
+    description = "结合输入/输出/缓存命中价、高低峰分时折扣与免费额度池精确核算费用，扣减预算并写入审计日志。"
+    default_priority = 90
+    phase = "post"
+    default_fail_mode = "open"
+    default_enabled = True
+    hooks = ["on_stream_chunk", "after_response"]
+    default_error_code = "billing_audit_error"
+    default_error_message = "计费与审计落库异常（默认自动放行）"
+    default_config = {
+        "record_ttft": True,
+        "currency": "CNY",
+    }
+    config_schema = [
+        {
+            "key": "record_ttft",
+            "label": "记录首字延迟 (TTFT)",
+            "type": "boolean",
+            "description": "统计并记录每次模型调用的首字节响应耗时（毫秒）。",
+        },
+        {
+            "key": "currency",
+            "label": "计费结算币种",
+            "type": "select",
+            "options": [
+                {"value": "CNY", "label": "人民币 (CNY ¥)"},
+                {"value": "USD", "label": "美元 (USD $)"},
+            ],
+            "description": "计费核算与审计日志展示所使用的默认货币单位。",
+        },
+    ]
+
+    async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
+        ctx.total_ms = max(1, int((time.monotonic() - ctx.started_at) * 1000))
+        cand = ctx.selected_candidate
+        cost_summary = "¥0.000000"
+        free_consumed = 0
+
+        if ctx.cache_hit or ctx.status_code != 200 or cand is None:
+            ctx.cost_cny = 0.0
+        else:
+            breakdown = calculate_model_cost(
+                pm=cand.provider_model,
+                prompt_tokens=ctx.prompt_tokens,
+                completion_tokens=ctx.completion_tokens,
+                cached_tokens=ctx.cached_tokens,
+                cache_write_tokens=ctx.cache_write_tokens,
+            )
+            ctx.cost_cny = breakdown.cost_cny
+            free_consumed = breakdown.free_tokens_consumed
+            cost_summary = breakdown.summary
+
+        if ctx.db is None:
+            return f"已计量：{cost_summary}"
+
+        # Deduct model free quota tokens if used
+        if cand is not None and free_consumed > 0:
+            await ctx.db.execute(
+                update(ProviderModel)
+                .where(ProviderModel.id == cand.provider_model.id)
+                .values(used_free_tokens=ProviderModel.used_free_tokens + free_consumed)
+            )
+
+        # Deduct virtual key budget
+        if ctx.key_record is not None and ctx.cost_cny > 0:
+            await ctx.db.execute(
+                update(VirtualKey)
+                .where(VirtualKey.id == ctx.key_record.id)
+                .values(used_cny=VirtualKey.used_cny + ctx.cost_cny)
+            )
+
+        def _extract_preview(content: Any) -> str:
+            if isinstance(content, list):
+                return " ".join(
+                    str(part.get("text", "[媒体]")) if part.get("type") == "text" else f"[{part.get('type', 'media')}]"
+                    for part in content
+                    if isinstance(part, dict)
+                )
+            return str(content or "")
+
+        first_user_msg = next(
+            (_extract_preview(m.get("content")) for m in ctx.original_messages if m.get("role") == "user"),
+            "",
+        )[:220]
+
+        provider_label = (
+            "response_cache 命中"
+            if ctx.cache_hit
+            else (cand.provider.name if cand else "gateway_blocked")
+        )
+        key_label = "" if ctx.cache_hit or not cand else cand.key_label
+
+        trace_snapshot = [t.to_dict() for t in ctx.plugin_trace]
+        trace_snapshot.append(
+            {
+                "plugin": self.name,
+                "priority": 90,
+                "phase": "post",
+                "status": "ok",
+                "detail": f"计费落库：{ctx.prompt_tokens + ctx.completion_tokens} tok · {cost_summary}",
+                "duration_ms": 1.0,
+            }
+        )
+
+        log = AuditLog(
+            request_id=ctx.request_id,
+            key_value=ctx.api_key or "anonymous",
+            logical_model=ctx.logical_model,
+            provider_name=provider_label,
+            provider_key_label=key_label,
+            status_code=ctx.status_code,
+            tags=",".join(ctx.tags),
+            ttft_ms=ctx.ttft_ms,
+            total_ms=ctx.total_ms,
+            prompt_tokens=ctx.prompt_tokens,
+            completion_tokens=ctx.completion_tokens,
+            cost_cny=ctx.cost_cny,
+            prompt_preview=first_user_msg,
+            plugin_trace_json=json.dumps(trace_snapshot, ensure_ascii=False),
+        )
+        ctx.db.add(log)
+        await ctx.db.commit()
+
+        return f"计费落库：{ctx.prompt_tokens}+{ctx.completion_tokens} tok · {cost_summary} · {ctx.total_ms}ms"

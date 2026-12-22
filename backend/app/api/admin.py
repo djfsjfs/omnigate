@@ -1,0 +1,1031 @@
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.core.circuit_breaker import circuit_breakers
+from app.core.plugin_engine import plugin_manager
+from app.core.plugin_loader import load_external_plugins
+from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
+from app.core.providers import breaker_key_for_api_key, provider_registry
+from app.core.security import (
+    create_admin_token,
+    decrypt_secret,
+    encrypt_secret,
+    is_encrypted_secret,
+    require_admin_auth,
+    verify_admin_credentials,
+    verify_admin_token,
+)
+from app.db.database import get_db
+from app.db.models import (
+    AppModelGrant,
+    AuditLog,
+    KeyPluginOverride,
+    PluginConfig,
+    Provider,
+    ProviderApiKey,
+    ProviderModel,
+    VirtualKey,
+)
+from app.plugins import rate_limit_plugin, response_cache_plugin
+from app.schemas.api_schemas import (
+    AppGrantsUpdateRequest,
+    ModelCreateRequest,
+    ModelUpdateRequest,
+    PluginOverrideRequest,
+    PluginUpdateRequest,
+    ProviderApiKeyInput,
+    ProviderApiKeyUpdateRequest,
+    ProviderCreateRequest,
+    ProviderUpdateRequest,
+    VirtualKeyCreateRequest,
+    VirtualKeyUpdateRequest,
+)
+
+auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
+router = APIRouter(prefix="/api", tags=["admin"], dependencies=[Depends(require_admin_auth)])
+
+
+class AdminLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@auth_router.get("/status")
+async def auth_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    if not settings.omnigate_admin_auth_enabled:
+        return {"auth_enabled": False, "authenticated": True, "user": settings.omnigate_admin_user}
+    if authorization and authorization.lower().startswith("bearer "):
+        try:
+            payload = verify_admin_token(authorization[7:].strip())
+            return {"auth_enabled": True, "authenticated": True, "user": payload.get("sub")}
+        except HTTPException:
+            pass
+    return {"auth_enabled": True, "authenticated": False, "user": None}
+
+
+@auth_router.post("/login")
+async def admin_login(body: AdminLoginRequest) -> dict[str, Any]:
+    if not verify_admin_credentials(body.username, body.password):
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    token, expires_in = create_admin_token(body.username.strip())
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": expires_in,
+        "user": body.username.strip(),
+    }
+
+
+@auth_router.get("/me")
+async def admin_me(user: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
+    return {"user": user.get("sub"), "role": user.get("role", "admin")}
+
+
+# ==================== PLUGINS ====================
+
+
+@router.get("/plugins")
+async def list_plugins(
+    scope: str = Query(default="global"),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    await plugin_manager.sync_from_db(db)
+    key_scope: str | None = None
+    if scope != "global":
+        if scope.startswith("app:"):
+            try:
+                app_id = int(scope.split(":", 1)[1])
+            except ValueError:
+                app_id = -1
+            vk = await db.get(VirtualKey, app_id)
+            key_scope = vk.key_value if vk else "__unknown__"
+        else:
+            key_scope = scope
+    resolved = plugin_manager.resolve_all(key_scope)
+    return [
+        {
+            "name": item.plugin.name,
+            "title": item.plugin.title,
+            "file_path": item.plugin.file_path,
+            "description": item.plugin.description,
+            "phase": item.plugin.phase,
+            "hooks": item.plugin.hooks,
+            "priority": item.priority,
+            "fail_mode": item.fail_mode,
+            "enabled": item.enabled,
+            "overridden": item.overridden,
+            "config": item.config,
+            "config_schema": item.plugin.config_schema,
+            "default_error_code": item.plugin.default_error_code,
+            "default_error_message": item.plugin.default_error_message,
+            "is_external": plugin_manager.is_external(item.plugin.name),
+        }
+        for item in resolved
+    ]
+
+
+@router.patch("/plugins/{plugin_name}")
+async def update_plugin(
+    plugin_name: str,
+    body: PluginUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    row = await db.get(PluginConfig, plugin_name)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"插件不存在: {plugin_name}")
+
+    if body.enabled is not None:
+        row.enabled = body.enabled
+    if body.priority is not None:
+        row.priority = body.priority
+    if body.fail_mode in {"closed", "open"}:
+        row.fail_mode = body.fail_mode
+    if body.config is not None:
+        row.config_json = json.dumps(body.config, ensure_ascii=False)
+
+    await db.commit()
+    await plugin_manager.sync_from_db(db)
+    return {"ok": True, "name": plugin_name}
+
+
+@router.put("/plugins/{plugin_name}/override")
+async def set_plugin_override(
+    plugin_name: str,
+    body: PluginOverrideRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    target_key_val = body.key_value
+    if body.app_id is not None:
+        vk = await db.get(VirtualKey, body.app_id)
+        if vk is None:
+            raise HTTPException(status_code=404, detail="应用不存在")
+        target_key_val = vk.key_value
+    if not target_key_val:
+        raise HTTPException(status_code=400, detail="缺少应用标识")
+    result = await db.execute(
+        select(KeyPluginOverride).where(
+            KeyPluginOverride.key_value == target_key_val,
+            KeyPluginOverride.plugin_name == plugin_name,
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if body.enabled is None:
+        if existing is not None:
+            await db.delete(existing)
+    else:
+        if existing is None:
+            db.add(
+                KeyPluginOverride(
+                    key_value=target_key_val,
+                    plugin_name=plugin_name,
+                    enabled=body.enabled,
+                )
+            )
+        else:
+            existing.enabled = body.enabled
+
+    await db.commit()
+    await plugin_manager.sync_from_db(db)
+    return {"ok": True, "plugin_name": plugin_name, "key_value": body.key_value, "enabled": body.enabled}
+
+
+@router.post("/plugins/cache/clear")
+async def clear_response_cache() -> dict[str, Any]:
+    await response_cache_plugin.clear_async()
+    return {"ok": True}
+
+
+@router.post("/plugins/reload")
+async def reload_external_plugins(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    result = load_external_plugins()
+    await plugin_manager.sync_from_db(db)
+    return {"ok": True, **result}
+
+
+# ==================== PROVIDERS + MULTI-KEY (FAILOVER ONLY) ====================
+
+
+def _mask_secret(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 10:
+        return "****"
+    return s[:6] + "****" + s[-4:]
+
+
+def _provider_to_dict(p: Provider) -> dict[str, Any]:
+    adapter = provider_registry.get(p.adapter_type)
+    try:
+        extra_headers = json.loads(p.extra_headers_json or "{}")
+    except json.JSONDecodeError:
+        extra_headers = {}
+
+    keys_list = []
+    ready_key_count = 0
+    for k in sorted(p.api_keys or [], key=lambda x: (x.priority, x.id)):
+        plain_secret = decrypt_secret(k.api_key)
+        has_secret = bool(plain_secret.strip())
+        key_ready = k.enabled and adapter.is_key_ready(p, k)
+        if key_ready:
+            ready_key_count += 1
+        bk = breaker_key_for_api_key(p.name, k.label)
+        keys_list.append(
+            {
+                "id": k.id,
+                "label": k.label,
+                "has_api_key": has_secret,
+                "api_key_masked": _mask_secret(plain_secret),
+                "encrypted": is_encrypted_secret(k.api_key),
+                "priority": k.priority,
+                "enabled": k.enabled,
+                "ready": key_ready,
+                "circuit_state": circuit_breakers.get_status(bk),
+            }
+        )
+
+    provider_ready = (not adapter.preset.requires_api_key) or (ready_key_count > 0)
+    return {
+        "id": p.id,
+        "name": p.name,
+        "adapter_type": p.adapter_type,
+        "adapter_label": adapter.preset.label,
+        "base_url": p.base_url,
+        "requires_api_key": adapter.preset.requires_api_key,
+        "extra_headers": extra_headers,
+        "timeout_sec": p.timeout_sec,
+        "description": p.description,
+        "enabled": p.enabled,
+        "ready": provider_ready,
+        "ready_key_count": ready_key_count,
+        "model_count": len(p.models or []),
+        "avg_ttft_ms": p.avg_ttft_ms,
+        "suggested_models": adapter.preset.suggested_models,
+        "api_keys": keys_list,
+    }
+
+
+async def _load_provider_full(db: AsyncSession, provider_id: int) -> Provider:
+    result = await db.execute(
+        select(Provider)
+        .options(selectinload(Provider.api_keys), selectinload(Provider.models))
+        .where(Provider.id == provider_id)
+    )
+    p = result.scalar_one_or_none()
+    if p is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+    return p
+
+
+@router.get("/providers/presets")
+async def list_provider_presets() -> list[dict[str, Any]]:
+    return provider_registry.list_presets()
+
+
+@router.get("/providers")
+async def list_providers(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    result = await db.execute(
+        select(Provider)
+        .options(selectinload(Provider.api_keys), selectinload(Provider.models))
+        .order_by(desc(Provider.enabled), Provider.id)
+    )
+    return [_provider_to_dict(p) for p in result.scalars().all()]
+
+
+@router.post("/providers")
+async def create_provider(body: ProviderCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    adapter = provider_registry.get(body.adapter_type)
+    base_url = body.base_url.strip() or adapter.preset.default_base_url
+
+    p = Provider(
+        name=body.name.strip(),
+        adapter_type=body.adapter_type,
+        base_url=base_url,
+        extra_headers_json=json.dumps(body.extra_headers, ensure_ascii=False),
+        timeout_sec=body.timeout_sec,
+        description=body.description.strip() or adapter.preset.description,
+        enabled=body.enabled,
+    )
+    db.add(p)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"供应商名称已存在: {body.name}") from exc
+
+    for idx, k_in in enumerate(body.api_keys, start=1):
+        if not k_in.label.strip():
+            continue
+        db.add(
+            ProviderApiKey(
+                provider_id=p.id,
+                label=k_in.label.strip(),
+                api_key=encrypt_secret(k_in.api_key),
+                priority=k_in.priority or idx,
+                enabled=k_in.enabled,
+            )
+        )
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="同一供应商下存在重复的 API Key 标签") from exc
+
+    return _provider_to_dict(await _load_provider_full(db, p.id))
+
+
+@router.patch("/providers/{provider_id}")
+async def update_provider(
+    provider_id: int,
+    body: ProviderUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    p = await _load_provider_full(db, provider_id)
+    data = body.model_dump(exclude_none=True)
+    if "extra_headers" in data:
+        p.extra_headers_json = json.dumps(data.pop("extra_headers"), ensure_ascii=False)
+    for field, val in data.items():
+        setattr(p, field, val.strip() if isinstance(val, str) else val)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="供应商名称重复") from exc
+    return _provider_to_dict(await _load_provider_full(db, provider_id))
+
+
+@router.delete("/providers/{provider_id}")
+async def delete_provider(provider_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    p = await db.get(Provider, provider_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="供应商不存在")
+    await db.delete(p)
+    await db.commit()
+    return {"ok": True, "deleted_id": provider_id}
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider_connection(
+    provider_id: int,
+    key_id: int | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    p = await _load_provider_full(db, provider_id)
+    key_rec = next((k for k in p.api_keys if k.id == key_id), None) if key_id else None
+    t0 = time.monotonic()
+    adapter = provider_registry.get(p.adapter_type)
+    ok, detail, models = await adapter.probe_and_fetch_models(p, key_rec)
+    latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+    p.avg_ttft_ms = latency_ms
+    await db.commit()
+    return {
+        "ok": ok,
+        "latency_ms": latency_ms,
+        "detail": detail,
+        "models": models,
+        "provider": _provider_to_dict(await _load_provider_full(db, provider_id)),
+    }
+
+
+@router.post("/providers/{provider_id}/keys")
+async def add_provider_key(
+    provider_id: int,
+    body: ProviderApiKeyInput,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _load_provider_full(db, provider_id)
+    k = ProviderApiKey(
+        provider_id=provider_id,
+        label=body.label.strip(),
+        api_key=encrypt_secret(body.api_key),
+        priority=body.priority,
+        enabled=body.enabled,
+    )
+    db.add(k)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"该供应商下已存在同名 Key: {body.label}") from exc
+    return _provider_to_dict(await _load_provider_full(db, provider_id))
+
+
+@router.patch("/providers/{provider_id}/keys/{key_id}")
+async def update_provider_key(
+    provider_id: int,
+    key_id: int,
+    body: ProviderApiKeyUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await db.get(ProviderApiKey, key_id)
+    if k is None or k.provider_id != provider_id:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    for field, val in body.model_dump(exclude_none=True).items():
+        if field == "api_key":
+            k.api_key = encrypt_secret(str(val))
+        else:
+            setattr(k, field, val.strip() if isinstance(val, str) else val)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Key 标签名重复") from exc
+    return _provider_to_dict(await _load_provider_full(db, provider_id))
+
+
+@router.delete("/providers/{provider_id}/keys/{key_id}")
+async def delete_provider_key(
+    provider_id: int,
+    key_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await db.get(ProviderApiKey, key_id)
+    if k is None or k.provider_id != provider_id:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    await db.delete(k)
+    await db.commit()
+    return _provider_to_dict(await _load_provider_full(db, provider_id))
+
+
+@router.post("/providers/{provider_id}/keys/{key_id}/circuit")
+async def toggle_provider_key_circuit(
+    provider_id: int,
+    key_id: int,
+    action: str = Query(pattern="^(open|close)$"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    p = await _load_provider_full(db, provider_id)
+    k = next((x for x in p.api_keys if x.id == key_id), None)
+    if k is None:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    bk = breaker_key_for_api_key(p.name, k.label)
+    if action == "open":
+        circuit_breakers.force_open(bk)
+    else:
+        circuit_breakers.force_close(bk)
+    return _provider_to_dict(p)
+
+
+# ==================== STANDALONE MODEL MANAGEMENT (/api/models) ====================
+
+
+def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
+    p = m.provider
+    adapter = provider_registry.get(p.adapter_type)
+    ready_keys = [k for k in (p.api_keys or []) if k.enabled and adapter.is_key_ready(p, k)]
+    bound_k = m.bound_key
+    bound_ready = bool(bound_k and bound_k.enabled and adapter.is_key_ready(p, bound_k)) if bound_k else False
+    backup_count = len([k for k in ready_keys if not bound_k or k.id != bound_k.id])
+
+    if not m.enabled:
+        run_status = "模型停用"
+        routable = False
+    elif not p.enabled:
+        run_status = "供应商停用"
+        routable = False
+    elif m.stop_on_free_exhausted and m.free_quota_tokens > 0 and m.used_free_tokens >= m.free_quota_tokens:
+        run_status = "免费额度耗尽"
+        routable = False
+    elif not adapter.preset.requires_api_key and not p.api_keys:
+        run_status = "可调用(免Key)"
+        routable = True
+    elif bound_k and bound_ready:
+        run_status = "就绪"
+        routable = True
+    elif m.fallback_to_backup_keys and len(ready_keys) > 0:
+        run_status = "主Key未就绪(可兜底)"
+        routable = True
+    else:
+        run_status = "缺少有效Key"
+        routable = False
+
+    try:
+        caps = json.loads(m.capabilities_json or "[]")
+    except json.JSONDecodeError:
+        caps = []
+
+    off_peak_rules = parse_schedule_rules(m.off_peak_rules_json)
+    if not off_peak_rules and m.off_peak_enabled:
+        off_peak_rules = [{"days": [1, 2, 3, 4, 5, 6, 7], "start": m.off_peak_start, "end": m.off_peak_end}]
+
+    return {
+        "id": m.id,
+        "provider_id": m.provider_id,
+        "provider_name": p.name,
+        "provider_enabled": p.enabled,
+        "adapter_type": p.adapter_type,
+        "model_name": m.model_name,
+        "upstream_model": m.upstream_model,
+        "bound_key_id": m.bound_key_id,
+        "bound_key_label": bound_k.label if bound_k else None,
+        "bound_key_ready": bound_ready,
+        "fallback_to_backup_keys": m.fallback_to_backup_keys,
+        "backup_key_count": backup_count,
+        "priority": m.priority,
+        "price_in_per_1m": m.price_in_per_1m,
+        "price_out_per_1m": m.price_out_per_1m,
+        "price_cache_hit_per_1m": m.price_cache_hit_per_1m,
+        "price_cache_write_per_1m": m.price_cache_write_per_1m,
+        "discount_rate": m.discount_rate,
+        "off_peak_enabled": m.off_peak_enabled,
+        "off_peak_mode": m.off_peak_mode or "peak",
+        "off_peak_rules": off_peak_rules,
+        "off_peak_start": m.off_peak_start,
+        "off_peak_end": m.off_peak_end,
+        "off_peak_discount": m.off_peak_discount,
+        "currently_off_peak": is_model_in_off_peak(m),
+        "free_quota_tokens": m.free_quota_tokens,
+        "used_free_tokens": m.used_free_tokens,
+        "stop_on_free_exhausted": m.stop_on_free_exhausted,
+        "context_length": m.context_length,
+        "max_input_tokens": m.max_input_tokens,
+        "max_output_tokens": m.max_output_tokens,
+        "input_modalities": [x.strip() for x in (m.input_modalities or "text").split(",") if x.strip()],
+        "output_modalities": [x.strip() for x in (m.output_modalities or "text").split(",") if x.strip()],
+        "capabilities": caps if isinstance(caps, list) else [],
+        "enabled": m.enabled,
+        "routable": routable,
+        "run_status": run_status,
+    }
+
+
+@router.get("/models")
+async def list_managed_models(
+    provider_id: int | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = (
+        select(ProviderModel)
+        .options(
+            selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+            selectinload(ProviderModel.bound_key),
+        )
+        .order_by(ProviderModel.model_name, ProviderModel.priority, ProviderModel.id)
+    )
+    if provider_id is not None:
+        stmt = stmt.where(ProviderModel.provider_id == provider_id)
+    result = await db.execute(stmt)
+    return [_model_to_dict(m) for m in result.scalars().all()]
+
+
+@router.post("/models")
+async def create_managed_model(
+    body: ModelCreateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    p = await _load_provider_full(db, body.provider_id)
+    if body.bound_key_id is not None and not any(k.id == body.bound_key_id for k in p.api_keys):
+        raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于该供应商")
+
+    m = ProviderModel(
+        provider_id=body.provider_id,
+        model_name=body.model_name.strip(),
+        upstream_model=(body.upstream_model or body.model_name).strip(),
+        bound_key_id=body.bound_key_id,
+        fallback_to_backup_keys=body.fallback_to_backup_keys,
+        priority=body.priority,
+        price_in_per_1m=body.price_in_per_1m,
+        price_out_per_1m=body.price_out_per_1m,
+        price_cache_hit_per_1m=body.price_cache_hit_per_1m,
+        price_cache_write_per_1m=body.price_cache_write_per_1m,
+        discount_rate=body.discount_rate,
+        off_peak_enabled=body.off_peak_enabled,
+        off_peak_mode=body.off_peak_mode,
+        off_peak_rules_json=json.dumps([r.model_dump() for r in body.off_peak_rules], ensure_ascii=False),
+        off_peak_start=body.off_peak_rules[0].start if body.off_peak_rules else body.off_peak_start,
+        off_peak_end=body.off_peak_rules[0].end if body.off_peak_rules else body.off_peak_end,
+        off_peak_discount=body.off_peak_discount,
+        free_quota_tokens=body.free_quota_tokens,
+        stop_on_free_exhausted=body.stop_on_free_exhausted,
+        context_length=body.context_length,
+        max_input_tokens=body.max_input_tokens,
+        max_output_tokens=body.max_output_tokens,
+        input_modalities=",".join(body.input_modalities),
+        output_modalities=",".join(body.output_modalities),
+        capabilities_json=json.dumps(body.capabilities, ensure_ascii=False),
+        enabled=body.enabled,
+    )
+    db.add(m)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"该供应商下已存在同名模型: {body.model_name}") from exc
+
+    result = await db.execute(
+        select(ProviderModel)
+        .options(
+            selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+            selectinload(ProviderModel.bound_key),
+        )
+        .where(ProviderModel.id == m.id)
+    )
+    return _model_to_dict(result.scalar_one())
+
+
+@router.patch("/models/{model_id}")
+async def update_managed_model(
+    model_id: int,
+    body: ModelUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    m = await db.get(ProviderModel, model_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="模型不存在")
+
+    target_provider_id = body.provider_id if body.provider_id is not None else m.provider_id
+    p = await _load_provider_full(db, target_provider_id)
+
+    data = body.model_dump(exclude_none=True)
+    clear_bound = data.pop("clear_bound_key", False)
+    if clear_bound:
+        m.bound_key_id = None
+    elif "bound_key_id" in data:
+        if not any(k.id == data["bound_key_id"] for k in p.api_keys):
+            raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于目标供应商")
+    elif body.provider_id is not None and body.provider_id != m.provider_id:
+        # Provider changed without specifying new bound key -> reset bound key
+        m.bound_key_id = None
+
+    if "off_peak_rules" in data:
+        rules_list = data.pop("off_peak_rules")
+        m.off_peak_rules_json = json.dumps(rules_list, ensure_ascii=False)
+        if rules_list:
+            m.off_peak_start = rules_list[0].get("start", m.off_peak_start)
+            m.off_peak_end = rules_list[0].get("end", m.off_peak_end)
+    if "input_modalities" in data:
+        m.input_modalities = ",".join(data.pop("input_modalities"))
+    if "output_modalities" in data:
+        m.output_modalities = ",".join(data.pop("output_modalities"))
+    if "capabilities" in data:
+        m.capabilities_json = json.dumps(data.pop("capabilities"), ensure_ascii=False)
+
+    for field, val in data.items():
+        setattr(m, field, val.strip() if isinstance(val, str) else val)
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="同一供应商下模型名称重复") from exc
+
+    result = await db.execute(
+        select(ProviderModel)
+        .options(
+            selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+            selectinload(ProviderModel.bound_key),
+        )
+        .where(ProviderModel.id == model_id)
+    )
+    return _model_to_dict(result.scalar_one())
+
+
+@router.delete("/models/{model_id}")
+async def delete_managed_model(model_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    m = await db.get(ProviderModel, model_id)
+    if m is None:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    await db.delete(m)
+    await db.commit()
+    return {"ok": True, "deleted_id": model_id}
+
+
+@router.get("/models-summary")
+async def list_models_summary(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    result = await db.execute(
+        select(ProviderModel)
+        .join(Provider, ProviderModel.provider_id == Provider.id)
+        .options(
+            selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+            selectinload(ProviderModel.bound_key),
+        )
+        .where(ProviderModel.enabled.is_(True), Provider.enabled.is_(True))
+        .order_by(ProviderModel.model_name, ProviderModel.priority)
+    )
+    summary: dict[str, dict[str, Any]] = {}
+    for pm in result.scalars().all():
+        info = _model_to_dict(pm)
+        item = summary.setdefault(
+            pm.model_name,
+            {"model": pm.model_name, "ready_providers": 0, "targets": []},
+        )
+        if info["routable"]:
+            item["ready_providers"] += 1
+            key_hint = info["bound_key_label"] or "首选Key"
+            item["targets"].append(f"{pm.provider.name}[{key_hint}]")
+    return sorted(summary.values(), key=lambda x: (-x["ready_providers"], x["model"]))
+
+
+# ==================== APPLICATIONS (APP KEYS) ====================
+
+
+def _mask_app_key(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 12:
+        return s[:4] + "••••" + s[-2:]
+    return s[:8] + "••••" + s[-4:]
+
+
+def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any]:
+    cur_rpm, cur_tpm = rate_limit_plugin.get_usage(k.key_value)
+    grants = []
+    for g in (k.model_grants or []):
+        m_rpm, m_tpm = rate_limit_plugin.get_model_usage(k.key_value, g.model_name)
+        grants.append(
+            {
+                "id": g.id,
+                "model_name": g.model_name,
+                "enabled": g.enabled,
+                "rpm_limit_override": g.rpm_limit_override,
+                "tpm_limit_override": g.tpm_limit_override,
+                "current_rpm": m_rpm,
+                "current_tpm": m_tpm,
+            }
+        )
+    enabled_grants = [g for g in grants if g["enabled"]]
+    override_count = sum(
+        1
+        for g in enabled_grants
+        if (g["rpm_limit_override"] is not None and g["rpm_limit_override"] > 0)
+        or (g["tpm_limit_override"] is not None and g["tpm_limit_override"] > 0)
+    )
+    data: dict[str, Any] = {
+        "id": k.id,
+        "key_masked": _mask_app_key(k.key_value),
+        "name": k.name,
+        "allowed_models": k.allowed_models,
+        "model_access_mode": k.model_access_mode or "all",
+        "model_grants": grants,
+        "granted_model_count": len(enabled_grants),
+        "override_limit_count": override_count,
+        "rpm_limit": k.rpm_limit,
+        "tpm_limit": k.tpm_limit,
+        "current_rpm": cur_rpm,
+        "current_tpm": cur_tpm,
+        "budget_cny": k.budget_cny,
+        "used_cny": round(k.used_cny, 6),
+        "active": k.active,
+        "created_at": k.created_at.isoformat() if k.created_at else None,
+    }
+    if include_plain:
+        data["plain_key"] = k.key_value
+        data["key_value"] = k.key_value
+    return data
+
+
+async def _load_key_full(db: AsyncSession, key_id: int) -> VirtualKey:
+    result = await db.execute(
+        select(VirtualKey)
+        .options(selectinload(VirtualKey.model_grants))
+        .where(VirtualKey.id == key_id)
+        .execution_options(populate_existing=True)
+    )
+    k = result.scalar_one_or_none()
+    if k is None:
+        raise HTTPException(status_code=404, detail="应用不存在")
+    return k
+
+
+@router.get("/keys")
+async def list_keys(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    result = await db.execute(
+        select(VirtualKey)
+        .options(selectinload(VirtualKey.model_grants))
+        .order_by(desc(VirtualKey.id))
+    )
+    return [_key_to_dict(k, include_plain=False) for k in result.scalars().all()]
+
+
+@router.post("/keys")
+async def create_key(body: VirtualKeyCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    key_val = f"sk-omni-{secrets.token_hex(6)}"
+    k = VirtualKey(
+        key_value=key_val,
+        name=body.name,
+        allowed_models=body.allowed_models,
+        model_access_mode=body.model_access_mode,
+        rpm_limit=body.rpm_limit,
+        tpm_limit=body.tpm_limit,
+        budget_cny=body.budget_cny,
+        used_cny=0.0,
+        active=True,
+    )
+    db.add(k)
+    await db.commit()
+    return _key_to_dict(await _load_key_full(db, k.id), include_plain=True)
+
+
+@router.patch("/keys/{key_id}")
+async def update_key(
+    key_id: int,
+    body: VirtualKeyUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    for field, val in body.model_dump(exclude_none=True).items():
+        setattr(k, field, val)
+    await db.commit()
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
+
+
+@router.put("/keys/{key_id}/grants")
+async def update_app_grants(
+    key_id: int,
+    body: AppGrantsUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    k.model_access_mode = body.model_access_mode
+
+    # Replace grants atomically (deduplicated by logical model_name)
+    for old in list(k.model_grants):
+        await db.delete(old)
+    await db.flush()
+
+    seen: set[str] = set()
+    granted_names: list[str] = []
+    for item in body.grants:
+        mname = item.model_name.strip()
+        if not mname or mname in seen:
+            continue
+        seen.add(mname)
+        db.add(
+            AppModelGrant(
+                app_id=k.id,
+                model_name=mname,
+                enabled=item.enabled,
+                rpm_limit_override=item.rpm_limit_override,
+                tpm_limit_override=item.tpm_limit_override,
+            )
+        )
+        if item.enabled:
+            granted_names.append(mname)
+
+    k.allowed_models = "*" if body.model_access_mode == "all" else (",".join(granted_names) if granted_names else "")
+    await db.commit()
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
+
+
+@router.post("/keys/{key_id}/rotate")
+async def rotate_key(key_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    old_val = k.key_value
+    new_val = f"sk-omni-{secrets.token_hex(6)}"
+    k.key_value = new_val
+    overrides = (
+        await db.execute(select(KeyPluginOverride).where(KeyPluginOverride.key_value == old_val))
+    ).scalars().all()
+    for ov in overrides:
+        ov.key_value = new_val
+    await db.commit()
+    await plugin_manager.sync_from_db(db)
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=True)
+
+
+# ==================== LOGS & STATS ====================
+
+
+@router.get("/logs")
+async def list_logs(
+    tag: str = Query(default="all"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(limit)
+    if tag and tag != "all":
+        stmt = stmt.where(AuditLog.tags.contains(tag))
+    result = await db.execute(stmt)
+    return [
+        {
+            "id": row.id,
+            "request_id": row.request_id,
+            "key_value": _mask_app_key(row.key_value),
+            "logical_model": row.logical_model,
+            "provider_name": row.provider_name,
+            "provider_key_label": row.provider_key_label,
+            "status_code": row.status_code,
+            "tags": [t for t in row.tags.split(",") if t],
+            "ttft_ms": row.ttft_ms,
+            "total_ms": row.total_ms,
+            "prompt_tokens": row.prompt_tokens,
+            "completion_tokens": row.completion_tokens,
+            "cost_cny": round(row.cost_cny, 6),
+            "prompt_preview": row.prompt_preview,
+            "plugin_trace": json.loads(row.plugin_trace_json or "[]"),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in result.scalars().all()
+    ]
+
+
+@router.get("/stats")
+async def get_stats(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    total_reqs = (await db.scalar(select(func.count(AuditLog.id)))) or 0
+    ok_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.status_code == 200))) or 0
+    cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("cache")))) or 0
+    fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("fallback")))) or 0
+    pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("pii")))) or 0
+    blocked_count = (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.tags.contains("blocked")))) or 0
+    total_cost = (await db.scalar(select(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)))) or 0.0
+    avg_ttft = (await db.scalar(select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(AuditLog.status_code == 200))) or 0.0
+
+    pv_rows = await db.execute(
+        select(
+            AuditLog.provider_name,
+            AuditLog.provider_key_label,
+            func.count(AuditLog.id),
+            func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+        ).group_by(AuditLog.provider_name, AuditLog.provider_key_label)
+    )
+    by_provider = [
+        {
+            "provider": f"{r[0]} [{r[1]}]" if r[1] else r[0],
+            "requests": int(r[2]),
+            "cost_cny": round(float(r[3]), 6),
+        }
+        for r in pv_rows.all()
+    ]
+
+    model_rows = await db.execute(
+        select(
+            AuditLog.logical_model,
+            func.count(AuditLog.id),
+            func.coalesce(func.sum(AuditLog.prompt_tokens + AuditLog.completion_tokens), 0),
+            func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+        )
+        .group_by(AuditLog.logical_model)
+        .order_by(desc(func.count(AuditLog.id)))
+        .limit(8)
+    )
+    by_model = [
+        {
+            "model": r[0] or "unknown",
+            "requests": int(r[1]),
+            "tokens": int(r[2]),
+            "cost_cny": round(float(r[3]), 6),
+        }
+        for r in model_rows.all()
+    ]
+
+    # Recent hourly timeseries (up to latest 12 active time buckets, ordered chronologically)
+    recent_logs = (
+        await db.execute(select(AuditLog).order_by(desc(AuditLog.id)).limit(300))
+    ).scalars().all()
+    bucket_map: dict[str, dict[str, Any]] = {}
+    for row in reversed(recent_logs):
+        if row.created_at:
+            label = row.created_at.strftime("%m-%d %H:00")
+        else:
+            label = "未知时段"
+        b = bucket_map.setdefault(
+            label,
+            {"label": label, "requests": 0, "errors": 0, "ttft_sum": 0, "ok_cnt": 0, "cost_cny": 0.0},
+        )
+        b["requests"] += 1
+        b["cost_cny"] += float(row.cost_cny or 0.0)
+        if row.status_code == 200:
+            b["ok_cnt"] += 1
+            b["ttft_sum"] += int(row.ttft_ms or 0)
+        else:
+            b["errors"] += 1
+
+    timeseries = [
+        {
+            "label": b["label"],
+            "requests": b["requests"],
+            "errors": b["errors"],
+            "avg_ttft_ms": int(b["ttft_sum"] / b["ok_cnt"]) if b["ok_cnt"] else 0,
+            "cost_cny": round(b["cost_cny"], 6),
+        }
+        for b in list(bucket_map.values())[-12:]
+    ]
+
+    return {
+        "total_requests": int(total_reqs),
+        "success_rate": round((ok_reqs / total_reqs) * 100, 2) if total_reqs else 100.0,
+        "cache_hits": int(cache_hits),
+        "cache_hit_rate": round((cache_hits / total_reqs) * 100, 2) if total_reqs else 0.0,
+        "fallback_count": int(fallback_count),
+        "pii_count": int(pii_count),
+        "blocked_count": int(blocked_count),
+        "total_cost_cny": round(float(total_cost), 6),
+        "avg_ttft_ms": int(avg_ttft),
+        "by_provider": by_provider,
+        "by_model": by_model,
+        "timeseries": timeseries,
+    }

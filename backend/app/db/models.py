@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Provider(Base):
+    """上游模型供应商（只管接入地址、适配器、自定义 Header 与多 API Key 列表）"""
+
+    __tablename__ = "providers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    adapter_type: Mapped[str] = mapped_column(String(48), default="custom_openai")
+    base_url: Mapped[str] = mapped_column(String(255), default="")
+    extra_headers_json: Mapped[str] = mapped_column(Text, default="{}")
+    timeout_sec: Mapped[int] = mapped_column(Integer, default=30)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    avg_ttft_ms: Mapped[int] = mapped_column(Integer, default=300)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    api_keys: Mapped[list["ProviderApiKey"]] = relationship(
+        back_populates="provider",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="ProviderApiKey.priority, ProviderApiKey.id",
+    )
+    models: Mapped[list["ProviderModel"]] = relationship(
+        back_populates="provider",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="ProviderModel.id",
+    )
+
+
+class ProviderApiKey(Base):
+    """供应商 API Key（不做负载均衡，按 priority 顺序作为主 Key 与失败兜底备 Key，独立熔断）"""
+
+    __tablename__ = "provider_api_keys"
+    __table_args__ = (UniqueConstraint("provider_id", "label", name="uq_provider_key_label"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("providers.id", ondelete="CASCADE"), index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    api_key: Mapped[str] = mapped_column(String(255), default="")
+    priority: Mapped[int] = mapped_column(Integer, default=1)  # 兜底顺序：数字越小越优先
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    provider: Mapped[Provider] = relationship(back_populates="api_keys")
+
+
+class ProviderModel(Base):
+    """独立管理的模型配置：归属供应商 + 提前绑定主 Key + 多维定价/折扣/免费额度 + 能力规格"""
+
+    __tablename__ = "provider_models"
+    __table_args__ = (UniqueConstraint("provider_id", "model_name", name="uq_provider_model_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("providers.id", ondelete="CASCADE"), index=True, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    upstream_model: Mapped[str] = mapped_column(String(120), nullable=False)
+    bound_key_id: Mapped[int | None] = mapped_column(
+        ForeignKey("provider_api_keys.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    fallback_to_backup_keys: Mapped[bool] = mapped_column(Boolean, default=True)
+    priority: Mapped[int] = mapped_column(Integer, default=1)
+
+    # Multi-tier pricing (CNY / 1M tokens)
+    price_in_per_1m: Mapped[float] = mapped_column(Float, default=2.0)
+    price_out_per_1m: Mapped[float] = mapped_column(Float, default=8.0)
+    price_cache_hit_per_1m: Mapped[float] = mapped_column(Float, default=0.5)
+    price_cache_write_per_1m: Mapped[float] = mapped_column(Float, default=0.0)
+    discount_rate: Mapped[float] = mapped_column(Float, default=1.0)  # 1.0=原价, 0.5=5折
+
+    # Off-peak pricing (e.g. DeepSeek 00:30-08:30 50% off)
+    off_peak_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    off_peak_mode: Mapped[str] = mapped_column(String(16), default="peak")  # peak | off_peak
+    off_peak_rules_json: Mapped[str] = mapped_column(Text, default="[]")
+    off_peak_start: Mapped[str] = mapped_column(String(8), default="00:30")
+    off_peak_end: Mapped[str] = mapped_column(String(8), default="08:30")
+    off_peak_discount: Mapped[float] = mapped_column(Float, default=0.5)
+
+    # Free quota management (like Aliyun Bailian)
+    free_quota_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    used_free_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    stop_on_free_exhausted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Context & capabilities metadata
+    context_length: Mapped[int] = mapped_column(Integer, default=128000)
+    max_input_tokens: Mapped[int] = mapped_column(Integer, default=128000)
+    max_output_tokens: Mapped[int] = mapped_column(Integer, default=8192)
+    input_modalities: Mapped[str] = mapped_column(String(120), default="text")
+    output_modalities: Mapped[str] = mapped_column(String(120), default="text")
+    capabilities_json: Mapped[str] = mapped_column(Text, default='["function_calling","structured_output"]')
+
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    provider: Mapped[Provider] = relationship(back_populates="models")
+    bound_key: Mapped[ProviderApiKey | None] = relationship(lazy="selectin")
+
+
+class VirtualKey(Base):
+    """接入网关的应用与 App Key"""
+
+    __tablename__ = "virtual_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_value: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    allowed_models: Mapped[str] = mapped_column(String(255), default="*")
+    model_access_mode: Mapped[str] = mapped_column(String(16), default="all")  # all | restricted
+    rpm_limit: Mapped[int] = mapped_column(Integer, default=60)
+    tpm_limit: Mapped[int] = mapped_column(Integer, default=100000)
+    budget_cny: Mapped[float] = mapped_column(Float, default=50.0)
+    used_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    model_grants: Mapped[list["AppModelGrant"]] = relationship(
+        back_populates="app",
+        cascade="all, delete-orphan",
+        order_by="AppModelGrant.model_name",
+        lazy="selectin",
+    )
+
+
+class AppModelGrant(Base):
+    """应用 -> 对外逻辑模型授权关系表（含可选单模型 RPM / TPM 限流覆盖）"""
+
+    __tablename__ = "app_model_grants"
+    __table_args__ = (UniqueConstraint("app_id", "model_name", name="uq_app_model_grant"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    app_id: Mapped[int] = mapped_column(
+        ForeignKey("virtual_keys.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    model_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rpm_limit_override: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    tpm_limit_override: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    app: Mapped[VirtualKey] = relationship(back_populates="model_grants")
+
+
+class PluginConfig(Base):
+    """全局插件配置"""
+
+    __tablename__ = "plugin_configs"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    fail_mode: Mapped[str] = mapped_column(String(16), default="open")
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class KeyPluginOverride(Base):
+    """租户（虚拟 Key）级插件开关覆盖"""
+
+    __tablename__ = "key_plugin_overrides"
+    __table_args__ = (UniqueConstraint("key_value", "plugin_name", name="uq_key_plugin"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_value: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    plugin_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class AuditLog(Base):
+    """代理请求审计日志"""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    key_value: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    logical_model: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    provider_key_label: Mapped[str] = mapped_column(String(80), default="")
+    status_code: Mapped[int] = mapped_column(Integer, default=200)
+    tags: Mapped[str] = mapped_column(String(128), default="")
+    ttft_ms: Mapped[int] = mapped_column(Integer, default=0)
+    total_ms: Mapped[int] = mapped_column(Integer, default=0)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    prompt_preview: Mapped[str] = mapped_column(String(240), default="")
+    plugin_trace_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

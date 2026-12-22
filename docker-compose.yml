@@ -1,0 +1,43 @@
+services:
+  omnigate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: omnigate-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      OMNIGATE_APP_NAME: OmniGate
+      OMNIGATE_DATABASE_URL: sqlite+aiosqlite:////app/data/omnigate.db
+      OMNIGATE_ADMIN_AUTH_ENABLED: "true"
+      OMNIGATE_ADMIN_USER: ${OMNIGATE_ADMIN_USER:-admin}
+      OMNIGATE_ADMIN_PASSWORD: ${OMNIGATE_ADMIN_PASSWORD:-omnigate123}
+      OMNIGATE_SECRET_KEY: ${OMNIGATE_SECRET_KEY:-change-this-secret-in-production}
+      OMNIGATE_REDIS_URL: ${OMNIGATE_REDIS_URL:-redis://redis:6379/0}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
+    volumes:
+      - omnigate_data:/app/data
+      - ./backend/plugins_ext:/app/backend/plugins_ext
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: omnigate-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - omnigate_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  omnigate_data:
+  omnigate_redis:

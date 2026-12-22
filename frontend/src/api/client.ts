@@ -1,0 +1,357 @@
+export interface PluginConfigField {
+  key: string
+  label: string
+  type: 'boolean' | 'integer' | 'number' | 'string' | 'select' | 'string_list'
+  description: string
+  unit?: string
+  min?: number
+  max?: number
+  step?: number
+  options?: { value: string; label: string }[]
+}
+
+export interface PluginItem {
+  name: string
+  title: string
+  file_path: string
+  description: string
+  phase: 'pre' | 'post'
+  hooks: string[]
+  priority: number
+  fail_mode: 'closed' | 'open'
+  enabled: boolean
+  overridden: boolean
+  config: Record<string, unknown>
+  config_schema: PluginConfigField[]
+  default_error_code: string
+  default_error_message: string
+  is_external?: boolean
+}
+
+export interface ProviderPreset {
+  adapter_type: string
+  label: string
+  default_base_url: string
+  requires_api_key: boolean
+  suggested_models: string[]
+  default_price_in: number
+  default_price_out: number
+  description: string
+  default_headers: Record<string, string>
+}
+
+export interface ProviderApiKeyItem {
+  id: number
+  label: string
+  has_api_key: boolean
+  api_key_masked: string
+  encrypted?: boolean
+  priority: number
+  enabled: boolean
+  ready: boolean
+  circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN'
+}
+
+export interface ProviderItem {
+  id: number
+  name: string
+  adapter_type: string
+  adapter_label: string
+  base_url: string
+  requires_api_key: boolean
+  extra_headers: Record<string, string>
+  timeout_sec: number
+  description: string
+  enabled: boolean
+  ready: boolean
+  ready_key_count: number
+  model_count: number
+  avg_ttft_ms: number
+  suggested_models: string[]
+  api_keys: ProviderApiKeyItem[]
+}
+
+export interface ScheduleRule {
+  days: number[]
+  start: string
+  end: string
+}
+
+export interface ManagedModelItem {
+  id: number
+  provider_id: number
+  provider_name: string
+  provider_enabled: boolean
+  adapter_type: string
+  model_name: string
+  upstream_model: string
+  bound_key_id: number | null
+  bound_key_label: string | null
+  bound_key_ready: boolean
+  fallback_to_backup_keys: boolean
+  backup_key_count: number
+  priority: number
+  price_in_per_1m: number
+  price_out_per_1m: number
+  price_cache_hit_per_1m: number
+  price_cache_write_per_1m: number
+  discount_rate: number
+  off_peak_enabled: boolean
+  off_peak_mode: 'peak' | 'off_peak'
+  off_peak_rules: ScheduleRule[]
+  off_peak_start: string
+  off_peak_end: string
+  off_peak_discount: number
+  currently_off_peak: boolean
+  free_quota_tokens: number
+  used_free_tokens: number
+  stop_on_free_exhausted: boolean
+  context_length: number
+  max_input_tokens: number
+  max_output_tokens: number
+  input_modalities: string[]
+  output_modalities: string[]
+  capabilities: string[]
+  enabled: boolean
+  routable: boolean
+  run_status: string
+}
+
+export interface ModelSummaryItem {
+  model: string
+  ready_providers: number
+  targets: string[]
+}
+
+export interface AppModelGrantItem {
+  id?: number
+  model_name: string
+  enabled: boolean
+  rpm_limit_override: number | null
+  tpm_limit_override: number | null
+  current_rpm?: number
+  current_tpm?: number
+}
+
+export interface VirtualKeyItem {
+  id: number
+  key_masked: string
+  plain_key?: string
+  name: string
+  allowed_models: string
+  model_access_mode: 'all' | 'restricted'
+  model_grants: AppModelGrantItem[]
+  granted_model_count: number
+  override_limit_count: number
+  rpm_limit: number
+  tpm_limit: number
+  current_rpm?: number
+  current_tpm?: number
+  budget_cny: number
+  used_cny: number
+  active: boolean
+  created_at: string | null
+}
+
+export interface PluginTraceItem {
+  plugin: string
+  priority: number
+  phase: string
+  status: 'ok' | 'warn' | 'error' | 'skipped'
+  detail: string
+  duration_ms: number
+}
+
+export interface PlaygroundMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+export interface PlaygroundResult {
+  ok: boolean
+  request_id: string
+  status_code: number
+  content?: string
+  reasoning_content?: string | null
+  tool_calls?: Record<string, unknown>[] | null
+  error_code?: string
+  error_message?: string
+  provider_name: string
+  provider_key_label: string
+  cache_hit?: boolean
+  fallback_triggered?: boolean
+  tags: string[]
+  ttft_ms: number
+  total_ms: number
+  prompt_tokens: number
+  completion_tokens: number
+  cost_cny: number
+  pii_diff: { original: string; masked: string; replacements: Record<string, string> } | null
+  plugin_trace: PluginTraceItem[]
+  raw_response?: Record<string, unknown> | null
+  response_headers?: Record<string, string>
+}
+
+export interface AuditLogItem {
+  id: number
+  request_id: string
+  key_value: string
+  logical_model: string
+  provider_name: string
+  provider_key_label: string
+  status_code: number
+  tags: string[]
+  ttft_ms: number
+  total_ms: number
+  prompt_tokens: number
+  completion_tokens: number
+  cost_cny: number
+  prompt_preview: string
+  plugin_trace: PluginTraceItem[]
+  created_at: string | null
+}
+
+export interface StatsData {
+  total_requests: number
+  success_rate: number
+  cache_hits: number
+  cache_hit_rate: number
+  fallback_count: number
+  pii_count: number
+  blocked_count: number
+  total_cost_cny: number
+  avg_ttft_ms: number
+  by_provider: { provider: string; requests: number; cost_cny: number }[]
+  by_model?: { model: string; requests: number; tokens: number; cost_cny: number }[]
+  timeseries?: { label: string; requests: number; errors: number; avg_ttft_ms: number; cost_cny: number }[]
+}
+
+const ADMIN_TOKEN_KEY = 'omnigate_admin_token'
+let unauthorizedHandler: (() => void) | null = null
+
+export function getAdminToken(): string {
+  return localStorage.getItem(ADMIN_TOKEN_KEY) || ''
+}
+
+export function setAdminToken(token: string) {
+  localStorage.setItem(ADMIN_TOKEN_KEY, token)
+}
+
+export function clearAdminToken() {
+  localStorage.removeItem(ADMIN_TOKEN_KEY)
+}
+
+export function onUnauthorized(cb: () => void) {
+  unauthorizedHandler = cb
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = getAdminToken()
+  return token ? { Authorization: `Bearer ${token}` } : {}
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...(init?.headers || {}) },
+    ...init,
+  })
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    clearAdminToken()
+    if (unauthorizedHandler) unauthorizedHandler()
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`
+    try {
+      const err = await res.json()
+      msg = err.detail || err.error?.message || msg
+    } catch {
+      msg = (await res.text()) || msg
+    }
+    throw new Error(msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  getAuthStatus: () =>
+    req<{ auth_enabled: boolean; authenticated: boolean; user: string | null }>('/api/auth/status'),
+  login: (username: string, password: string) =>
+    req<{ access_token: string; token_type: string; expires_in: number; user: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  getPlugins: (scope = 'global') => req<PluginItem[]>(`/api/plugins?scope=${encodeURIComponent(scope)}`),
+  updatePlugin: (
+    name: string,
+    body: Partial<{ enabled: boolean; priority: number; fail_mode: string; config: Record<string, unknown> }>
+  ) => req(`/api/plugins/${name}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  setPluginOverride: (name: string, app_id: number, enabled: boolean | null) =>
+    req(`/api/plugins/${name}/override`, { method: 'PUT', body: JSON.stringify({ app_id, enabled }) }),
+  clearCache: () => req('/api/plugins/cache/clear', { method: 'POST' }),
+  reloadExternalPlugins: () =>
+    req<{
+      ok: boolean
+      plugins_dir: string
+      loaded: { name: string; title: string; file: string }[]
+      errors: { file: string; error: string }[]
+    }>('/api/plugins/reload', { method: 'POST' }),
+
+  playgroundChat: (body: Record<string, unknown>) =>
+    req<PlaygroundResult>('/api/playground/chat', { method: 'POST', body: JSON.stringify(body) }),
+
+  getProviderPresets: () => req<ProviderPreset[]>('/api/providers/presets'),
+  getProviders: () => req<ProviderItem[]>('/api/providers'),
+  createProvider: (body: Record<string, unknown>) =>
+    req<ProviderItem>('/api/providers', { method: 'POST', body: JSON.stringify(body) }),
+  updateProvider: (id: number, body: Record<string, unknown>) =>
+    req<ProviderItem>(`/api/providers/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteProvider: (id: number) => req(`/api/providers/${id}`, { method: 'DELETE' }),
+  testProvider: (id: number, keyId?: number) =>
+    req<{ ok: boolean; latency_ms: number; detail: string; models: string[]; provider: ProviderItem }>(
+      `/api/providers/${id}/test${keyId ? `?key_id=${keyId}` : ''}`,
+      { method: 'POST' }
+    ),
+
+  addProviderKey: (providerId: number, body: Record<string, unknown>) =>
+    req<ProviderItem>(`/api/providers/${providerId}/keys`, { method: 'POST', body: JSON.stringify(body) }),
+  updateProviderKey: (providerId: number, keyId: number, body: Record<string, unknown>) =>
+    req<ProviderItem>(`/api/providers/${providerId}/keys/${keyId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteProviderKey: (providerId: number, keyId: number) =>
+    req<ProviderItem>(`/api/providers/${providerId}/keys/${keyId}`, { method: 'DELETE' }),
+  toggleKeyCircuit: (providerId: number, keyId: number, action: 'open' | 'close') =>
+    req<ProviderItem>(`/api/providers/${providerId}/keys/${keyId}/circuit?action=${action}`, { method: 'POST' }),
+
+  // Standalone Model Management
+  getModels: (providerId?: number) =>
+    req<ManagedModelItem[]>(providerId ? `/api/models?provider_id=${providerId}` : '/api/models'),
+  createModel: (body: Record<string, unknown>) =>
+    req<ManagedModelItem>('/api/models', { method: 'POST', body: JSON.stringify(body) }),
+  updateModel: (modelId: number, body: Record<string, unknown>) =>
+    req<ManagedModelItem>(`/api/models/${modelId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteModel: (modelId: number) => req(`/api/models/${modelId}`, { method: 'DELETE' }),
+  getModelsSummary: () => req<ModelSummaryItem[]>('/api/models-summary'),
+
+  getKeys: () => req<VirtualKeyItem[]>('/api/keys'),
+  createKey: (body: { name: string; budget_cny: number }) =>
+    req<VirtualKeyItem>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
+  updateKey: (
+    id: number,
+    body: Partial<{ name: string; active: boolean; budget_cny: number }>
+  ) => req<VirtualKeyItem>(`/api/keys/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  updateKeyGrants: (
+    id: number,
+    body: {
+      model_access_mode: 'all' | 'restricted'
+      grants: {
+        model_name: string
+        enabled: boolean
+        rpm_limit_override: number | null
+        tpm_limit_override: number | null
+      }[]
+    }
+  ) => req<VirtualKeyItem>(`/api/keys/${id}/grants`, { method: 'PUT', body: JSON.stringify(body) }),
+  rotateKey: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/rotate`, { method: 'POST' }),
+
+  getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
+  getStats: () => req<StatsData>('/api/stats'),
+}

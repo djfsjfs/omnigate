@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api.admin import auth_router, router as admin_router
+from app.api.proxy import router as proxy_router
+from app.config import settings
+from app.core.errors import build_openai_error_response
+from app.core.plugin_engine import plugin_manager
+from app.core.plugin_loader import load_external_plugins
+from app.core.storage import get_storage_mode
+from app.db.database import AsyncSessionLocal, init_db
+from app.db.seed import seed_initial_data
+from app.plugins import register_builtin_plugins
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    register_builtin_plugins()
+    load_external_plugins()
+    await init_db()
+    async with AsyncSessionLocal() as db:
+        await seed_initial_data(db)
+        await plugin_manager.sync_from_db(db)
+    yield
+
+
+app = FastAPI(
+    title="OmniGate — Plugin-Based AI Model Proxy Gateway",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith("/v1/"):
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", []) if x != "body") or None
+        msg = first.get("msg", "请求参数格式不合法")
+        return build_openai_error_response(
+            status_code=400,
+            code="invalid_request",
+            message=f"请求参数校验失败：{msg}" + (f"（字段: {loc}）" if loc else ""),
+            param=loc,
+            source="gateway",
+        )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    if request.url.path.startswith("/v1/"):
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=f"http_{exc.status_code}",
+            message=str(exc.detail),
+            source="gateway",
+        )
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    if request.url.path.startswith("/v1/"):
+        return build_openai_error_response(
+            status_code=500,
+            code="internal_server_error",
+            message=f"网关内部异常：{exc}",
+            source="gateway",
+        )
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {
+        "status": "ok",
+        "service": settings.omnigate_app_name,
+        "storage_backend": get_storage_mode(),
+    }
+
+
+app.include_router(proxy_router)
+app.include_router(auth_router)
+app.include_router(admin_router)
+
+# Serve built Vue 3 frontend automatically if frontend/dist exists
+_dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _dist_dir.exists():
+    app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")

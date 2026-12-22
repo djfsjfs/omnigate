@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import sys
+from pathlib import Path
+from typing import Any
+
+from app.config import settings
+from app.core.plugin_engine import BasePlugin, plugin_manager
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_plugins_dir(custom_dir: str | Path | None = None) -> Path:
+    raw = custom_dir if custom_dir is not None else settings.omnigate_plugins_dir
+    path = Path(raw)
+    if not path.is_absolute():
+        path = _BACKEND_ROOT / path
+    return path
+
+
+def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any]:
+    """
+    动态扫描并热加载 plugins_ext/*.py 中的外部插件。
+    任何继承 BasePlugin 且定义了唯一 name 的类都会自动注册进 plugin_manager。
+    单个插件语法/运行异常不会拖垮网关，而是收集到 errors 列表中返回。
+    """
+    target_dir = resolve_plugins_dir(custom_dir)
+    plugin_manager.unregister_external()
+
+    loaded: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+
+    if not target_dir.exists() or not target_dir.is_dir():
+        return {
+            "plugins_dir": str(target_dir),
+            "loaded": loaded,
+            "errors": errors,
+        }
+
+    for py_file in sorted(target_dir.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        mod_name = f"omnigate_ext.{py_file.stem}"
+        try:
+            sys.modules.pop(mod_name, None)
+            spec = importlib.util.spec_from_file_location(mod_name, py_file)
+            if spec is None or spec.loader is None:
+                errors.append({"file": py_file.name, "error": "无法创建模块加载器"})
+                continue
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            spec.loader.exec_module(module)
+
+            found_in_file = 0
+            for _, obj in inspect.getmembers(module, inspect.isclass):
+                if (
+                    issubclass(obj, BasePlugin)
+                    and obj is not BasePlugin
+                    and obj.__module__ == mod_name
+                    and getattr(obj, "name", "")
+                ):
+                    instance = obj()
+                    if not instance.file_path:
+                        instance.file_path = f"plugins_ext/{py_file.name}"
+                    plugin_manager.register(instance, external=True)
+                    loaded.append(
+                        {
+                            "name": instance.name,
+                            "title": instance.title or instance.name,
+                            "file": py_file.name,
+                        }
+                    )
+                    found_in_file += 1
+
+            if found_in_file == 0:
+                errors.append({"file": py_file.name, "error": "未发现继承 BasePlugin 的有效插件类"})
+        except Exception as exc:
+            errors.append({"file": py_file.name, "error": str(exc)})
+
+    return {
+        "plugins_dir": str(target_dir),
+        "loaded": loaded,
+        "errors": errors,
+    }
