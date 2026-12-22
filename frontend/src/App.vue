@@ -310,17 +310,54 @@ const BUILTIN_COMPONENT_OPTIONS = [
   { key: 'rbac', label: '权限中心 (rbac)' },
 ]
 
-const flattenedMenuRows = computed<{ node: MenuTreeNode; depth: number; parentName: string }[]>(() => {
-  const out: { node: MenuTreeNode; depth: number; parentName: string }[] = []
-  const walk = (nodes: MenuTreeNode[], depth: number, parentName: string) => {
+const menuTreeSearchQuery = ref('')
+const collapsedMenuIds = ref<number[]>([])
+
+function toggleMenuCollapse(id: number) {
+  const idx = collapsedMenuIds.value.indexOf(id)
+  if (idx >= 0) collapsedMenuIds.value.splice(idx, 1)
+  else collapsedMenuIds.value.push(id)
+}
+
+function expandAllMenus() {
+  collapsedMenuIds.value = []
+}
+
+function collapseAllMenus() {
+  collapsedMenuIds.value = rbacMenuItems.value
+    .filter((m) => m.node_type === 'directory' || m.node_type === 'menu')
+    .map((m) => m.id)
+}
+
+const flattenedMenuRows = computed<{ node: MenuTreeNode; depth: number; hasChildren: boolean; collapsed: boolean }[]>(() => {
+  const q = menuTreeSearchQuery.value.trim().toLowerCase()
+  const out: { node: MenuTreeNode; depth: number; hasChildren: boolean; collapsed: boolean }[] = []
+
+  const nodeMatches = (n: MenuTreeNode): boolean => {
+    if (!q) return true
+    if (
+      n.name.toLowerCase().includes(q) ||
+      n.code.toLowerCase().includes(q) ||
+      (n.perm_code || '').toLowerCase().includes(q) ||
+      (n.external_url || '').toLowerCase().includes(q)
+    ) {
+      return true
+    }
+    return (n.children || []).some(nodeMatches)
+  }
+
+  const walk = (nodes: MenuTreeNode[], depth: number) => {
     for (const n of nodes) {
-      out.push({ node: n, depth, parentName })
-      if (n.children && n.children.length) {
-        walk(n.children, depth + 1, n.name)
+      if (!nodeMatches(n)) continue
+      const hasChildren = Boolean(n.children && n.children.length > 0)
+      const collapsed = !q && collapsedMenuIds.value.includes(n.id)
+      out.push({ node: n, depth, hasChildren, collapsed })
+      if (hasChildren && !collapsed) {
+        walk(n.children, depth + 1)
       }
     }
   }
-  walk(rbacMenuTree.value, 0, '顶级')
+  walk(rbacMenuTree.value, 0)
   return out
 })
 
@@ -3246,31 +3283,33 @@ onUnmounted(() => {
         </template>
       </nav>
 
-      <div class="hidden lg:block mt-auto p-3 border-t og-border space-y-2 text-xs">
-        <div class="flex items-center justify-between">
+      <div class="hidden lg:block mt-auto px-3 py-2.5 border-t og-border space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-1.5">
           <span class="inline-flex items-center gap-1.5 og-muted">
             <span class="w-2 h-2 rounded-full" :class="gatewayHealth.online ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'" />
             <span>{{ gatewayHealth.online ? '网关在线' : '连接异常' }}</span>
           </span>
-          <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">
-            {{ gatewayHealth.storage === 'redis' ? 'Redis' : '内存模式' }}
-          </span>
+          <div class="flex items-center gap-1">
+            <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">
+              {{ gatewayHealth.storage === 'redis' ? 'Redis' : '内存模式' }}
+            </span>
+            <button
+              @click="loadAll"
+              :disabled="loading"
+              title="刷新全部数据"
+              class="og-icon-btn w-6 h-6 border og-border disabled:opacity-50"
+            >
+              <svg :class="loading ? 'animate-spin' : ''" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            </button>
+          </div>
         </div>
         <button
           @click="copyTextWithToast(`${gatewayOrigin}/v1`, 'OpenAI 入口地址')"
           title="点击复制 OpenAI 兼容入口"
-          class="og-code w-full text-left p-2 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-1.5 hover:opacity-85 cursor-pointer"
+          class="og-code w-full text-left px-2.5 py-1.5 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-1.5 hover:opacity-85 cursor-pointer"
         >
           <span class="truncate">{{ gatewayOrigin }}/v1</span>
           <span class="og-muted shrink-0">复制</span>
-        </button>
-        <button
-          @click="loadAll"
-          :disabled="loading"
-          class="og-btn-ghost w-full py-1.5 rounded-lg border font-medium flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
-        >
-          <svg :class="loading ? 'animate-spin' : ''" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-          <span>{{ loading ? '同步中...' : '刷新全部数据' }}</span>
         </button>
         <div v-if="authEnabled && adminUser" class="pt-1.5 border-t og-border flex items-center justify-between gap-1.5">
           <div class="min-w-0">
@@ -6338,113 +6377,182 @@ onUnmounted(() => {
 
         <!-- SUB-TAB 3: DYNAMIC MENU & BUTTON RESOURCE TREE -->
         <div v-else-if="rbacSubTab === 'menus' && can('rbac:manage')" class="space-y-3">
-          <div class="og-card border rounded-xl overflow-hidden shadow-xs">
-            <div class="px-4 py-2.5 og-surface border-b og-border flex flex-wrap items-center justify-between gap-2 og-muted">
-              <span>支持动态管理左侧导航的「目录 → 菜单 → 按钮」资源树：新增内嵌页 (iframe) / 外链菜单、改名、排序与按钮权限均免发版实时生效。</span>
-              <span class="font-mono">共 {{ rbacMenuItems.length }} 个节点</span>
+          <div class="og-card border rounded-xl overflow-hidden">
+            <!-- Clean Minimal Toolbar (No Double Gray Header) -->
+            <div class="px-4 py-2.5 border-b og-border flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
+                <div class="og-search-box w-60">
+                  <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <input
+                    v-model="menuTreeSearchQuery"
+                    placeholder="搜索菜单名 / code / 权限标识..."
+                    class="og-input border rounded-lg py-1.5 w-full"
+                  />
+                  <button v-if="menuTreeSearchQuery" @click="menuTreeSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+                </div>
+                <button @click="expandAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+                  全部展开
+                </button>
+                <button @click="collapseAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+                  全部收起
+                </button>
+              </div>
+              <span class="og-muted font-mono og-tabular">共 {{ rbacMenuItems.length }} 个资源节点</span>
             </div>
+
             <div class="overflow-x-auto">
               <table class="w-full text-left">
                 <thead class="og-surface og-muted border-b og-border">
                   <tr>
                     <th class="px-4 py-2.5 font-medium">资源名称 / 层级</th>
                     <th class="px-4 py-2.5 font-medium">类型</th>
-                    <th class="px-4 py-2.5 font-medium">权限标识 (perm_code)</th>
+                    <th class="px-4 py-2.5 font-medium">权限标识</th>
                     <th class="px-4 py-2.5 font-medium">目标组件 / URL</th>
-                    <th class="px-4 py-2.5 font-medium">排序</th>
-                    <th class="px-4 py-2.5 font-medium">显示 / 启用</th>
-                    <th class="px-4 py-2.5 font-medium">操作</th>
+                    <th class="px-3 py-2.5 font-medium text-center">排序</th>
+                    <th class="px-3 py-2.5 font-medium text-center">显示</th>
+                    <th class="px-3 py-2.5 font-medium text-center">启用</th>
+                    <th class="px-4 py-2.5 font-medium text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y og-border">
-                  <tr v-for="row in flattenedMenuRows" :key="row.node.id" class="og-row-hover">
+                  <tr v-if="!flattenedMenuRows.length">
+                    <td colspan="8" class="px-4 py-10 text-center og-muted">未找到匹配的菜单或按钮资源</td>
+                  </tr>
+                  <tr
+                    v-for="row in flattenedMenuRows"
+                    :key="row.node.id"
+                    :class="[
+                      row.node.node_type === 'directory' ? 'og-dir-row' : 'og-row-hover',
+                      row.node.enabled ? '' : 'opacity-55',
+                    ]"
+                  >
                     <td class="px-4 py-2.5 whitespace-nowrap">
-                      <div class="flex items-center gap-2" :style="{ paddingLeft: `${row.depth * 22}px` }">
-                        <span v-if="row.depth > 0" class="og-muted font-mono">└─</span>
-                        <div>
-                          <div class="font-medium flex items-center gap-1.5">
-                            <span>{{ row.node.name }}</span>
-                            <span v-if="row.node.is_system" class="og-surface border px-1 py-0.5 rounded text-[10px] og-muted">内置</span>
+                      <div class="flex items-center gap-1.5" :style="{ paddingLeft: `${row.depth * 24}px` }">
+                        <span
+                          v-if="row.depth > 0"
+                          class="inline-block w-3 h-3 border-l border-b og-border rounded-bl-[4px] -mt-1.5 shrink-0 opacity-75"
+                        />
+                        <button
+                          v-if="row.hasChildren"
+                          @click="toggleMenuCollapse(row.node.id)"
+                          class="w-5 h-5 rounded flex items-center justify-center og-muted hover:opacity-100 hover:bg-[var(--og-surface)] cursor-pointer shrink-0 transition"
+                          :title="row.collapsed ? '展开子节点' : '收起子节点'"
+                        >
+                          <svg
+                            :class="row.collapsed ? '-rotate-90' : ''"
+                            class="w-3.5 h-3.5 transition-transform duration-150"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                          >
+                            <path d="m6 9 6 6 6-6" />
+                          </svg>
+                        </button>
+                        <span v-else class="w-5 shrink-0" />
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5">
+                            <span :class="row.node.node_type === 'directory' ? 'font-semibold' : 'font-medium'">
+                              {{ row.node.name }}
+                            </span>
+                            <span v-if="!row.node.is_system" class="og-badge-accent px-1.5 py-0.2 rounded text-[10px]">
+                              自定义
+                            </span>
                           </div>
                           <div class="font-mono text-[11px] og-muted">{{ row.node.code }}</div>
                         </div>
                       </div>
                     </td>
                     <td class="px-4 py-2.5 whitespace-nowrap">
-                      <span
-                        v-if="row.node.node_type === 'directory'"
-                        class="og-surface border px-2 py-0.5 rounded font-medium"
-                      >
-                        目录
+                      <span v-if="row.node.node_type === 'directory'" class="inline-flex items-center gap-1.5 og-muted font-medium">
+                        <span class="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                        <span>目录</span>
+                      </span>
+                      <span v-else-if="row.node.node_type === 'button'" class="inline-flex items-center gap-1.5 font-medium" style="color: var(--og-success-text)">
+                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                        <span>按钮权限</span>
                       </span>
                       <span
-                        v-else-if="row.node.node_type === 'button'"
-                        class="og-badge-success px-2 py-0.5 rounded font-medium"
+                        v-else-if="row.node.route_type === 'iframe'"
+                        class="og-badge-accent px-2 py-0.5 rounded-full text-[11px] font-medium"
                       >
-                        按钮权限
+                        内嵌页
                       </span>
                       <span
-                        v-else
-                        :class="row.node.route_type === 'iframe' ? 'og-badge-accent' : row.node.route_type === 'external' ? 'og-badge-warn' : 'og-badge-accent'"
-                        class="px-2 py-0.5 rounded font-medium"
+                        v-else-if="row.node.route_type === 'external'"
+                        class="og-badge-warn px-2 py-0.5 rounded-full text-[11px] font-medium"
                       >
-                        {{ row.node.route_type === 'iframe' ? '内嵌页' : row.node.route_type === 'external' ? '外链菜单' : '内置菜单' }}
+                        外链
+                      </span>
+                      <span v-else class="inline-flex items-center gap-1.5 font-medium" style="color: var(--og-accent-text)">
+                        <span class="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                        <span>内置菜单</span>
                       </span>
                     </td>
                     <td class="px-4 py-2.5 font-mono whitespace-nowrap">
-                      <span v-if="row.node.perm_code" class="og-surface border px-1.5 py-0.5 rounded">{{ row.node.perm_code }}</span>
-                      <span v-else class="og-muted">-</span>
+                      <span v-if="row.node.perm_code" class="og-code border px-1.5 py-0.5 rounded text-[11px]">{{ row.node.perm_code }}</span>
+                      <span v-else class="og-muted opacity-35">—</span>
                     </td>
-                    <td class="px-4 py-2.5 font-mono max-w-[220px] truncate og-muted">
+                    <td class="px-4 py-2.5 font-mono max-w-[220px] truncate og-muted text-[11px]">
                       <template v-if="row.node.node_type === 'menu'">
-                        {{ row.node.route_type === 'builtin' ? `view:${row.node.component_key || '-'}` : row.node.external_url || '-' }}
+                        {{ row.node.route_type === 'builtin' ? `view:${row.node.component_key || '—'}` : row.node.external_url || '—' }}
                       </template>
-                      <template v-else>-</template>
+                      <span v-else class="opacity-35">—</span>
                     </td>
-                    <td class="px-4 py-2.5 font-mono og-tabular">{{ row.node.sort_order }}</td>
-                    <td class="px-4 py-2.5 whitespace-nowrap space-x-1">
+                    <td class="px-3 py-2.5 font-mono og-tabular og-muted text-center">{{ row.node.sort_order }}</td>
+                    <td class="px-3 py-2.5 text-center whitespace-nowrap">
                       <button
                         v-if="row.node.node_type !== 'button'"
                         @click="toggleMenuField(row.node, 'visible')"
-                        :class="row.node.visible ? 'og-badge-accent' : 'og-surface og-muted border'"
-                        class="px-2 py-0.5 rounded cursor-pointer"
-                        title="控制是否在左侧导航栏显示"
+                        :data-on="String(row.node.visible)"
+                        class="og-switch-sm"
+                        :title="row.node.visible ? '侧栏显示中，点击隐藏' : '已隐藏，点击显示'"
                       >
-                        {{ row.node.visible ? '显示' : '隐藏' }}
+                        <span class="og-switch-sm-knob" />
                       </button>
+                      <span v-else class="og-muted opacity-35">—</span>
+                    </td>
+                    <td class="px-3 py-2.5 text-center whitespace-nowrap">
                       <button
                         @click="toggleMenuField(row.node, 'enabled')"
-                        :class="row.node.enabled ? 'og-badge-success' : 'og-badge-danger'"
-                        class="px-2 py-0.5 rounded cursor-pointer"
+                        :data-on="String(row.node.enabled)"
+                        data-tone="success"
+                        class="og-switch-sm"
+                        :title="row.node.enabled ? '已启用，点击停用' : '已停用，点击启用'"
                       >
-                        {{ row.node.enabled ? '启用' : '停用' }}
+                        <span class="og-switch-sm-knob" />
                       </button>
                     </td>
-                    <td class="px-4 py-2.5 whitespace-nowrap space-x-1.5">
-                      <button
-                        v-if="row.node.node_type === 'directory'"
-                        @click="openCreateMenuDrawer('menu', row.node.id)"
-                        class="og-badge-accent px-2 py-1 rounded font-medium cursor-pointer"
-                      >
-                        + 菜单
-                      </button>
-                      <button
-                        v-if="row.node.node_type === 'menu'"
-                        @click="openCreateMenuDrawer('button', row.node.id)"
-                        class="og-badge-success px-2 py-1 rounded font-medium cursor-pointer"
-                      >
-                        + 按钮
-                      </button>
-                      <button @click="openEditMenuDrawer(row.node)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">
-                        编辑
-                      </button>
-                      <button
-                        v-if="!row.node.is_system"
-                        @click="removeMenuNode(row.node)"
-                        class="og-badge-danger px-2 py-1 rounded cursor-pointer"
-                      >
-                        删除
-                      </button>
+                    <td class="px-4 py-2.5 whitespace-nowrap text-right">
+                      <div class="inline-flex items-center justify-end gap-1">
+                        <button
+                          v-if="row.node.node_type === 'directory'"
+                          @click="openCreateMenuDrawer('menu', row.node.id)"
+                          class="og-action-link"
+                          style="color: var(--og-accent-text)"
+                        >
+                          + 菜单
+                        </button>
+                        <button
+                          v-if="row.node.node_type === 'menu'"
+                          @click="openCreateMenuDrawer('button', row.node.id)"
+                          class="og-action-link"
+                          style="color: var(--og-accent-text)"
+                        >
+                          + 按钮
+                        </button>
+                        <button @click="openEditMenuDrawer(row.node)" class="og-action-link og-muted hover:text-[var(--og-text)]">
+                          编辑
+                        </button>
+                        <button
+                          v-if="!row.node.is_system"
+                          @click="removeMenuNode(row.node)"
+                          class="og-action-link"
+                          style="color: var(--og-danger-text)"
+                        >
+                          删除
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
