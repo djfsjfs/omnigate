@@ -3488,12 +3488,13 @@ onUnmounted(() => {
             </div>
 
             <!-- API Keys -->
-            <div class="og-card border rounded-xl overflow-hidden shadow-xs">
+            <div class="og-card border rounded-xl overflow-hidden">
               <div class="px-4 py-3 border-b og-border flex flex-wrap items-center justify-between gap-2">
                 <span class="font-semibold text-sm">API Key</span>
                 <button
+                  v-if="can('providers:write')"
                   @click="openAddProvKey"
-                  class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                  class="og-btn-primary px-3 py-1.5 rounded-lg font-medium cursor-pointer"
                 >
                   + 添加 Key
                 </button>
@@ -3502,42 +3503,71 @@ onUnmounted(() => {
                 <table class="w-full text-left">
                   <thead class="og-surface og-muted border-b og-border">
                     <tr>
-                      <th class="px-4 py-2 font-medium">优先级</th>
-                      <th class="px-4 py-2 font-medium">标签</th>
-                      <th class="px-4 py-2 font-medium">密钥</th>
-                      <th class="px-4 py-2 font-medium">状态</th>
-                      <th class="px-4 py-2 font-medium">操作</th>
+                      <th class="px-4 py-2.5 font-medium">优先级</th>
+                      <th class="px-4 py-2.5 font-medium">标签</th>
+                      <th class="px-4 py-2.5 font-medium">密钥</th>
+                      <th class="px-4 py-2.5 font-medium">健康状态</th>
+                      <th class="px-3 py-2.5 font-medium text-center">启用</th>
+                      <th class="px-4 py-2.5 font-medium text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y og-border">
                     <tr v-if="!selectedProvider.api_keys.length">
-                      <td colspan="5" class="px-4 py-5 text-center og-muted">暂无 API Key</td>
+                      <td colspan="6" class="px-4 py-6 text-center og-muted">暂无 API Key</td>
                     </tr>
-                    <tr v-for="k in selectedProvider.api_keys" :key="k.id" class="og-row-hover">
-                      <td class="px-4 py-2.5 font-mono font-semibold">#{{ k.priority }}</td>
-                      <td class="px-4 py-2.5 font-semibold">{{ k.label }}</td>
-                      <td class="px-4 py-2.5 font-mono og-muted">
+                    <tr
+                      v-for="k in selectedProvider.api_keys"
+                      :key="k.id"
+                      :class="k.enabled ? '' : 'opacity-55'"
+                      class="og-row-hover"
+                    >
+                      <td class="px-4 py-2.5 font-mono font-semibold og-tabular">#{{ k.priority }}</td>
+                      <td class="px-4 py-2.5 font-medium whitespace-nowrap">{{ k.label }}</td>
+                      <td class="px-4 py-2.5 font-mono og-muted whitespace-nowrap">
                         <span>{{ k.has_api_key ? k.api_key_masked : '未填写' }}</span>
-                        <span v-if="k.encrypted" class="og-badge-accent px-1.5 py-0.5 rounded ml-1.5 text-[10px]">密文存储</span>
+                        <span v-if="k.encrypted" class="og-surface border px-1.5 py-0.5 rounded ml-1.5 text-[10px] og-muted">密文</span>
                       </td>
-                      <td class="px-4 py-2.5 font-mono space-x-1 whitespace-nowrap">
-                        <span :class="k.ready ? 'og-badge-success' : 'og-badge-warn'" class="px-2 py-0.5 rounded">
-                          {{ !k.enabled ? '停用' : k.ready ? '可用' : '未填密钥' }}
-                        </span>
-                        <span :class="k.circuit_state === 'OPEN' ? 'og-badge-danger' : 'og-surface border'" class="px-2 py-0.5 rounded">
-                          {{ k.circuit_state }}
-                        </span>
+                      <td class="px-4 py-2.5 whitespace-nowrap">
+                        <div class="inline-flex items-center gap-2.5">
+                          <span
+                            class="inline-flex items-center gap-1.5 font-medium"
+                            :style="k.ready ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'"
+                          >
+                            <span class="w-1.5 h-1.5 rounded-full" :class="k.ready ? 'bg-emerald-500' : 'bg-amber-500'" />
+                            <span>{{ k.ready ? '可用' : '未填密钥' }}</span>
+                          </span>
+                          <span
+                            v-if="k.circuit_state === 'OPEN'"
+                            class="og-badge-danger px-1.5 py-0.5 rounded font-mono text-[10px]"
+                          >
+                            已熔断
+                          </span>
+                        </div>
                       </td>
-                      <td class="px-4 py-2.5 space-x-1 whitespace-nowrap">
-                        <button @click="openEditProvKey(k)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">编辑</button>
-                        <button @click="testProviderConn(selectedProvider, k.id)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">测连通</button>
-                        <button @click="toggleProvKeyCircuit(k)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">
-                          {{ k.circuit_state === 'OPEN' ? '恢复' : '熔断' }}
+                      <td class="px-3 py-2.5 text-center whitespace-nowrap">
+                        <button
+                          @click="toggleProvKeyEnabled(k)"
+                          :data-on="String(k.enabled)"
+                          data-tone="success"
+                          class="og-switch-sm"
+                          :title="k.enabled ? '已启用，点击停用' : '已停用，点击启用'"
+                        >
+                          <span class="og-switch-sm-knob" />
                         </button>
-                        <button @click="toggleProvKeyEnabled(k)" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">
-                          {{ k.enabled ? '停用' : '启用' }}
-                        </button>
-                        <button @click="removeProvKey(k)" class="og-badge-danger px-2 py-1 rounded cursor-pointer">删除</button>
+                      </td>
+                      <td class="px-4 py-2.5 whitespace-nowrap text-right">
+                        <div class="inline-flex items-center justify-end gap-1">
+                          <button @click="testProviderConn(selectedProvider, k.id)" class="og-action-link" style="color: var(--og-accent-text)">测连通</button>
+                          <button
+                            @click="toggleProvKeyCircuit(k)"
+                            class="og-action-link"
+                            :style="k.circuit_state === 'OPEN' ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'"
+                          >
+                            {{ k.circuit_state === 'OPEN' ? '恢复' : '熔断' }}
+                          </button>
+                          <button @click="openEditProvKey(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
+                          <button @click="removeProvKey(k)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
+                        </div>
                       </td>
                     </tr>
                   </tbody>
@@ -4175,8 +4205,13 @@ onUnmounted(() => {
                 {{ k.name }} ({{ k.key_masked }})
               </option>
             </select>
-            <button v-if="can('plugins:ide')" @click="openPluginIdeModal" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
-              🧩 插件源码编辑
+            <button
+              v-if="can('plugins:ide')"
+              @click="openPluginIdeModal"
+              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              <span>插件源码编辑</span>
             </button>
             <button v-if="can('plugins:write')" @click="reloadExternalPlugins" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
               热重载扩展插件
@@ -4638,11 +4673,11 @@ onUnmounted(() => {
             </div>
 
             <div class="pt-3 border-t og-border flex items-center justify-between gap-2">
-              <span class="font-mono og-muted">更新于 {{ formatLogTime(pt.updated_at) }}</span>
-              <div class="flex items-center gap-1.5">
-                <button @click="copyTextWithToast(pt.content, '模板内容')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">复制</button>
-                <button @click="openEditPromptModal(pt)" class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer">编辑</button>
-                <button @click="removePromptTemplate(pt)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">删除</button>
+              <span class="font-mono og-muted text-[11px]">更新于 {{ formatLogTime(pt.updated_at) }}</span>
+              <div class="inline-flex items-center gap-1">
+                <button @click="copyTextWithToast(pt.content, '模板内容')" class="og-action-link og-muted hover:text-[var(--og-text)]">复制</button>
+                <button @click="openEditPromptModal(pt)" class="og-action-link" style="color: var(--og-accent-text)">编辑</button>
+                <button @click="removePromptTemplate(pt)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
               </div>
             </div>
           </div>
@@ -4650,10 +4685,10 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== TAB 4: APIFOX-STYLE ONLINE DEBUGGER & MODEL ARENA ==================== -->
-      <section v-if="activeTab === 'tester'" class="space-y-4 text-xs">
+      <section v-if="activeTab === 'tester'" class="og-section space-y-4 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-3">
-            <h1 class="text-lg font-semibold">在线调试</h1>
+            <h1 class="text-lg font-semibold tracking-tight">在线调试</h1>
             <div class="flex p-0.5 rounded-lg og-surface border">
               <button
                 @click="testerMode = 'single'"
@@ -4748,9 +4783,10 @@ onUnmounted(() => {
                 <button
                   v-else
                   @click="runModelArena"
-                  class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                  class="og-btn-primary px-5 py-2.5 rounded-xl font-medium cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
-                  ⚡ 并发对比 ({{ arenaModels.length }})
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span>并发对比 ({{ arenaModels.length }})</span>
                 </button>
               </div>
             </div>
@@ -5577,32 +5613,38 @@ onUnmounted(() => {
                   <th class="px-4 py-2.5 font-medium">应用名称 / App Key</th>
                   <th class="px-4 py-2.5 font-medium">模型授权与限流</th>
                   <th class="px-4 py-2.5 font-medium">预算消耗</th>
-                  <th class="px-4 py-2.5 font-medium">状态</th>
-                  <th class="px-4 py-2.5 font-medium">操作</th>
+                  <th class="px-3 py-2.5 font-medium text-center">启用</th>
+                  <th class="px-4 py-2.5 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
                 <tr v-if="!filteredKeys.length">
                   <td colspan="5" class="px-4 py-8 text-center og-muted">未找到匹配的应用</td>
                 </tr>
-                <tr v-for="k in filteredKeys" :key="k.id" class="og-row-hover">
+                <tr
+                  v-for="k in filteredKeys"
+                  :key="k.id"
+                  :class="k.active ? '' : 'opacity-55'"
+                  class="og-row-hover"
+                >
                   <td class="px-4 py-3">
                     <div class="font-medium">{{ k.name }}</div>
-                    <div class="font-mono og-muted">{{ k.key_masked }}</div>
+                    <div class="font-mono text-[11px] og-muted">{{ k.key_masked }}</div>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
                     <button
                       @click="openAppGrantsDrawer(k)"
-                      class="inline-flex items-center gap-1.5 cursor-pointer"
+                      class="inline-flex items-center gap-2 cursor-pointer hover:opacity-80 transition"
                     >
                       <span
-                        :class="k.model_access_mode === 'restricted' ? 'og-badge-accent' : 'og-badge-success'"
-                        class="px-2 py-0.5 rounded font-medium"
+                        class="inline-flex items-center gap-1.5 font-medium"
+                        :style="k.model_access_mode === 'restricted' ? 'color: var(--og-accent-text)' : 'color: var(--og-success-text)'"
                       >
-                        {{ k.model_access_mode === 'restricted' ? `白名单 · ${k.granted_model_count} 个模型` : '全部模型' }}
+                        <span class="w-1.5 h-1.5 rounded-full" :class="k.model_access_mode === 'restricted' ? 'bg-indigo-500' : 'bg-emerald-500'" />
+                        <span>{{ k.model_access_mode === 'restricted' ? `白名单 · ${k.granted_model_count} 模型` : '全部模型' }}</span>
                       </span>
-                      <span v-if="k.override_limit_count > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono">
-                        {{ k.override_limit_count }} 个已限流
+                      <span v-if="k.override_limit_count > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]">
+                        {{ k.override_limit_count }} 限流
                       </span>
                     </button>
                   </td>
@@ -5621,27 +5663,24 @@ onUnmounted(() => {
                       />
                     </div>
                   </td>
-                  <td class="px-4 py-3 font-mono whitespace-nowrap">
-                    <span :class="k.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">
-                      {{ k.active ? '启用' : '已禁用' }}
-                    </span>
+                  <td class="px-3 py-3 text-center whitespace-nowrap">
+                    <button
+                      @click="toggleKeyActive(k)"
+                      :data-on="String(k.active)"
+                      data-tone="success"
+                      class="og-switch-sm"
+                      :title="k.active ? '已启用，点击禁用' : '已禁用，点击启用'"
+                    >
+                      <span class="og-switch-sm-knob" />
+                    </button>
                   </td>
-                  <td class="px-4 py-3 space-x-1.5 whitespace-nowrap">
-                    <button @click="openAppGrantsDrawer(k)" class="og-badge-accent px-2.5 py-1 rounded font-medium cursor-pointer">
-                      模型授权
-                    </button>
-                    <button @click="jumpToTestApp(k.id)" class="og-badge-success px-2.5 py-1 rounded font-medium cursor-pointer">
-                      调试
-                    </button>
-                    <button @click="openEditKeyModal(k)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
-                      编辑
-                    </button>
-                    <button @click="rotateAppKey(k)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
-                      重置 Key
-                    </button>
-                    <button @click="toggleKeyActive(k)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
-                      {{ k.active ? '禁用' : '启用' }}
-                    </button>
+                  <td class="px-4 py-3 whitespace-nowrap text-right">
+                    <div class="inline-flex items-center justify-end gap-1">
+                      <button @click="openAppGrantsDrawer(k)" class="og-action-link" style="color: var(--og-accent-text)">模型授权</button>
+                      <button @click="jumpToTestApp(k.id)" class="og-action-link" style="color: var(--og-success-text)">调试</button>
+                      <button @click="openEditKeyModal(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
+                      <button @click="rotateAppKey(k)" class="og-action-link" style="color: var(--og-warn-text)">重置 Key</button>
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -5889,7 +5928,7 @@ onUnmounted(() => {
                   <th class="px-4 py-2.5 font-medium">状态 / 标签</th>
                   <th class="px-4 py-2.5 font-medium">耗时</th>
                   <th class="px-4 py-2.5 font-medium">Token / 费用</th>
-                  <th class="px-4 py-2.5 font-medium">详情</th>
+                  <th class="px-4 py-2.5 font-medium text-right">详情</th>
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
@@ -5923,12 +5962,13 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.ttft_ms }}ms / {{ row.total_ms }}ms</td>
                   <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.prompt_tokens + row.completion_tokens }} tok · ¥{{ row.cost_cny.toFixed(6) }}</td>
-                  <td class="px-4 py-2.5 whitespace-nowrap">
+                  <td class="px-4 py-2.5 whitespace-nowrap text-right">
                     <button
                       @click.stop="selectedAuditLog = row"
-                      class="og-badge-accent px-2.5 py-1 rounded font-medium cursor-pointer"
+                      class="og-action-link"
+                      style="color: var(--og-accent-text)"
                     >
-                      链路详情
+                      链路详情 →
                     </button>
                   </td>
                 </tr>
@@ -6138,8 +6178,8 @@ onUnmounted(() => {
                   <th class="px-4 py-2.5 font-medium">绑定角色</th>
                   <th class="px-4 py-2.5 font-medium">数据范围</th>
                   <th class="px-4 py-2.5 font-medium">最近登录</th>
-                  <th class="px-4 py-2.5 font-medium">状态</th>
-                  <th class="px-4 py-2.5 font-medium">操作</th>
+                  <th class="px-3 py-2.5 font-medium text-center">启用</th>
+                  <th class="px-4 py-2.5 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
@@ -6148,34 +6188,51 @@ onUnmounted(() => {
                     暂无独立成员账号（当前使用环境变量根超管登录，点击右上角「+ 新增成员」即可分配不同岗位角色）
                   </td>
                 </tr>
-                <tr v-for="u in adminUsers" :key="u.id" class="og-row-hover">
+                <tr
+                  v-for="u in adminUsers"
+                  :key="u.id"
+                  :class="u.active ? '' : 'opacity-55'"
+                  class="og-row-hover"
+                >
                   <td class="px-4 py-3">
-                    <div class="font-semibold">{{ u.display_name }}</div>
-                    <div class="font-mono og-muted">{{ u.username }}</div>
+                    <div class="font-medium">{{ u.display_name }}</div>
+                    <div class="font-mono text-[11px] og-muted">{{ u.username }}</div>
                   </td>
-                  <td class="px-4 py-3">
+                  <td class="px-4 py-3 whitespace-nowrap">
                     <span class="og-badge-accent px-2 py-0.5 rounded font-medium">{{ u.role_name }}</span>
-                    <span class="font-mono og-muted ml-1.5">{{ u.role }}</span>
+                    <span class="font-mono text-[11px] og-muted ml-1.5">{{ u.role }}</span>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
-                    <span :class="u.data_scope === 'all' ? 'og-badge-success' : 'og-badge-warn'" class="px-2 py-0.5 rounded">
-                      {{ u.data_scope === 'all' ? '全平台数据' : `个人 + ${u.allowed_app_ids.length} 个指定应用` }}
+                    <span
+                      class="inline-flex items-center gap-1.5 font-medium"
+                      :style="u.data_scope === 'all' ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'"
+                    >
+                      <span class="w-1.5 h-1.5 rounded-full" :class="u.data_scope === 'all' ? 'bg-emerald-500' : 'bg-amber-500'" />
+                      <span>{{ u.data_scope === 'all' ? '全平台数据' : `个人 + ${u.allowed_app_ids.length} 个指定应用` }}</span>
                     </span>
                   </td>
-                  <td class="px-4 py-3 font-mono og-muted og-tabular">{{ formatLogTime(u.last_login_at) }}</td>
-                  <td class="px-4 py-3 whitespace-nowrap">
-                    <span :class="u.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">
-                      {{ u.active ? '启用' : '已停用' }}
-                    </span>
+                  <td class="px-4 py-3 font-mono og-muted og-tabular text-[11px]">
+                    <span v-if="u.last_login_at">{{ formatLogTime(u.last_login_at) }}</span>
+                    <span v-else class="opacity-35">—</span>
                   </td>
-                  <td class="px-4 py-3 space-x-1.5 whitespace-nowrap">
-                    <button @click="openEditUserDrawer(u)" class="og-badge-accent px-2.5 py-1 rounded font-medium cursor-pointer">
-                      配置角色/应用
+                  <td class="px-3 py-3 text-center whitespace-nowrap">
+                    <button
+                      @click="toggleRbacUserActive(u)"
+                      :data-on="String(u.active)"
+                      data-tone="success"
+                      class="og-switch-sm"
+                      :title="u.active ? '已启用，点击停用' : '已停用，点击启用'"
+                    >
+                      <span class="og-switch-sm-knob" />
                     </button>
-                    <button @click="toggleRbacUserActive(u)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
-                      {{ u.active ? '停用' : '启用' }}
-                    </button>
-                    <button @click="removeRbacUser(u)" class="og-badge-danger px-2.5 py-1 rounded cursor-pointer">删除</button>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap text-right">
+                    <div class="inline-flex items-center justify-end gap-1">
+                      <button @click="openEditUserDrawer(u)" class="og-action-link" style="color: var(--og-accent-text)">
+                        配置角色/应用
+                      </button>
+                      <button @click="removeRbacUser(u)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
+                    </div>
                   </td>
                 </tr>
               </tbody>
