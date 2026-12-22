@@ -273,6 +273,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getHealth: () => req<{ status: string; service: string; storage_backend?: string }>('/health'),
   getAuthStatus: () =>
     req<{ auth_enabled: boolean; authenticated: boolean; user: string | null }>('/api/auth/status'),
   login: (username: string, password: string) =>

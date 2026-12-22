@@ -25,11 +25,13 @@
   --og-danger-soft: #fff1f2;
   --og-danger-text: #be123c;
   --og-danger-border: #fecdd3;
+  --og-scroll-thumb: #cbd5e1;
+  --og-scroll-thumb-hover: #94a3b8;
 }
 
 [data-theme="dark"] {
   --og-bg: #020617;
-  --og-sidebar: #0f172a;
+  --og-sidebar: #0b1120;
   --og-card: #0f172a;
   --og-surface: #1e293b;
   --og-surface-hover: #334155;
@@ -52,12 +54,35 @@
   --og-danger-soft: rgba(244, 63, 94, 0.16);
   --og-danger-text: #fda4af;
   --og-danger-border: rgba(244, 63, 94, 0.35);
+  --og-scroll-thumb: #334155;
+  --og-scroll-thumb-hover: #475569;
 }
 
 body {
   background-color: var(--og-bg);
   color: var(--og-text);
   transition: background-color 0.2s ease, color 0.2s ease;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* Custom sleek scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--og-scroll-thumb) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--og-scroll-thumb);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--og-scroll-thumb-hover);
 }
 
 .og-page { background-color: var(--og-bg); color: var(--og-text); }
@@ -68,6 +93,7 @@ body {
   background-color: var(--og-input);
   border-color: var(--og-border);
   color: var(--og-text);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .og-code {
   background-color: var(--og-code-bg);
@@ -77,15 +103,18 @@ body {
 .og-border { border-color: var(--og-border); }
 .divide-y.og-border > * { border-color: var(--og-border); }
 .og-muted { color: var(--og-muted); }
+.og-tabular { font-variant-numeric: tabular-nums; }
+.og-row-hover { transition: background-color 0.12s ease; }
 .og-row-hover:hover { background-color: var(--og-surface); }
+
 .og-model-card {
   background-color: var(--og-card);
   border-color: var(--og-border);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.18s ease, transform 0.15s ease;
 }
 .og-model-card:hover {
   border-color: var(--og-accent-border);
-  box-shadow: 0 4px 16px -4px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 6px 20px -6px rgba(15, 23, 42, 0.1);
 }
 .og-input:focus {
   outline: none;
@@ -96,9 +125,10 @@ body {
   background-color: var(--og-card);
   border-color: var(--og-border);
   color: var(--og-text);
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
 }
 .og-btn-ghost:hover { background-color: var(--og-surface); }
+.og-btn-ghost:active { transform: scale(0.98); }
 
 .og-nav-active {
   background-color: var(--og-accent-soft);
@@ -154,10 +184,47 @@ body {
   transform: translateX(1.15rem);
 }
 
+/* Subtle login dot-grid backdrop */
+.og-login-bg {
+  background-color: var(--og-bg);
+  background-image:
+    radial-gradient(circle at 20% 20%, var(--og-accent-soft) 0%, transparent 45%),
+    radial-gradient(circle at 80% 80%, var(--og-success-soft) 0%, transparent 40%),
+    radial-gradient(var(--og-border) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+/* Smooth entry animations */
 @keyframes ogDrawerIn {
   from { transform: translateX(100%); opacity: 0.85; }
   to { transform: translateX(0); opacity: 1; }
 }
 .og-drawer-panel {
   animation: ogDrawerIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes ogModalIn {
+  from { transform: translateY(8px) scale(0.98); opacity: 0; }
+  to { transform: translateY(0) scale(1); opacity: 1; }
+}
+.og-modal-panel {
+  animation: ogModalIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes ogToastIn {
+  from { transform: translateY(-10px) scale(0.97); opacity: 0; }
+  to { transform: translateY(0) scale(1); opacity: 1; }
+}
+.og-toast {
+  animation: ogToastIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes ogShimmer {
+  0% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+  100% { opacity: 0.45; }
+}
+.og-skeleton {
+  background-color: var(--og-surface);
+  animation: ogShimmer 1.4s ease-in-out infinite;
 }

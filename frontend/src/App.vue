@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   api,
   clearAdminToken,
@@ -38,7 +38,47 @@ function toggleTheme() {
 
 const activeTab = ref<TabId>('providers')
 const loading = ref(false)
-const toast = ref('')
+const initialLoaded = ref(false)
+const toast = ref<{ message: string; tone: 'success' | 'error' | 'warn' | 'info' } | null>(null)
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+// Gateway health / storage backend badge
+const gatewayHealth = ref<{ online: boolean; storage: string }>({ online: true, storage: 'memory' })
+
+// Quick Command Palette (Ctrl+K / ⌘K)
+const showCommandPalette = ref(false)
+const commandQuery = ref('')
+
+// Search & Filter states across pages
+const providerSearchQuery = ref('')
+const modelStatusFilter = ref<'all' | 'routable' | 'issue'>('all')
+const pluginSearchQuery = ref('')
+const pluginStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
+const appSearchQuery = ref('')
+const logSearchQuery = ref('')
+
+// Interactive chart tooltip index
+const hoveredChartIdx = ref<number | null>(null)
+
+// Login password visibility
+const showLoginPassword = ref(false)
+
+const TAB_TITLE_MAP: Record<TabId, string> = {
+  providers: '供应商管理',
+  models: '模型管理',
+  plugins: '策略中心',
+  tester: '在线调试',
+  overview: '监控大盘',
+  keys: '应用管理',
+  logs: '审计日志',
+}
+watch(
+  activeTab,
+  (tab) => {
+    document.title = `${TAB_TITLE_MAP[tab] || '控制台'} · OmniGate`
+  },
+  { immediate: true }
+)
 
 // Admin JWT Authentication state
 const authChecking = ref(true)
@@ -234,11 +274,20 @@ function pluginMeta(name: string) {
 }
 
 const groupedPlugins = computed(() => {
+  const q = pluginSearchQuery.value.trim().toLowerCase()
   return PLUGIN_GROUPS.map((g) => ({
     ...g,
     items: plugins.value.filter((p) => {
       const grp = PLUGIN_CATEGORY_MAP[p.name]?.group || 'custom'
-      return grp === g.id
+      if (grp !== g.id) return false
+      if (pluginStatusFilter.value === 'enabled' && !p.enabled) return false
+      if (pluginStatusFilter.value === 'disabled' && p.enabled) return false
+      if (!q) return true
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q)
+      )
     }),
   })).filter((g) => g.items.length > 0)
 })
@@ -463,21 +512,50 @@ function isModelAuthorizedForTester(modelName: string): boolean {
   return (app.model_grants || []).some((g) => g.enabled && g.model_name === modelName)
 }
 
-function showToast(msg: string) {
-  toast.value = msg
-  setTimeout(() => {
-    if (toast.value === msg) toast.value = ''
-  }, 2800)
+function showToast(msg: string, tone?: 'success' | 'error' | 'warn' | 'info') {
+  const autoTone: 'success' | 'error' | 'warn' | 'info' =
+    tone ||
+    (/失败|错误|异常|有误/.test(msg)
+      ? 'error'
+      : /警告|停用|禁用|删除|清空|停止/.test(msg)
+        ? 'warn'
+        : /已|成功|复制|通过|就绪/.test(msg)
+          ? 'success'
+          : 'info')
+  toast.value = { message: msg, tone: autoTone }
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toast.value = null
+  }, 3200)
 }
 
+function dismissToast() {
+  if (toastTimer) clearTimeout(toastTimer)
+  toast.value = null
+}
+
+const filteredProviders = computed(() => {
+  const q = providerSearchQuery.value.trim().toLowerCase()
+  if (!q) return providers.value
+  return providers.value.filter(
+    (p) =>
+      p.name.toLowerCase().includes(q) ||
+      p.adapter_label.toLowerCase().includes(q) ||
+      p.adapter_type.toLowerCase().includes(q) ||
+      p.base_url.toLowerCase().includes(q)
+  )
+})
+
 const selectedProvider = computed(
-  () => providers.value.find((p) => p.id === selectedProviderId.value) || providers.value[0] || null
+  () => providers.value.find((p) => p.id === selectedProviderId.value) || filteredProviders.value[0] || providers.value[0] || null
 )
 
 const filteredModels = computed(() => {
   const q = modelSearchQuery.value.trim().toLowerCase()
   return managedModels.value.filter((m) => {
     if (modelFilterProviderId.value !== 'all' && m.provider_id !== modelFilterProviderId.value) return false
+    if (modelStatusFilter.value === 'routable' && !m.routable) return false
+    if (modelStatusFilter.value === 'issue' && m.routable) return false
     if (!q) return true
     return (
       m.model_name.toLowerCase().includes(q) ||
@@ -486,6 +564,131 @@ const filteredModels = computed(() => {
     )
   })
 })
+
+const filteredKeys = computed(() => {
+  const q = appSearchQuery.value.trim().toLowerCase()
+  if (!q) return keys.value
+  return keys.value.filter(
+    (k) => k.name.toLowerCase().includes(q) || k.key_masked.toLowerCase().includes(q)
+  )
+})
+
+const filteredLogs = computed(() => {
+  const q = logSearchQuery.value.trim().toLowerCase()
+  if (!q) return logs.value
+  return logs.value.filter(
+    (row) =>
+      row.request_id.toLowerCase().includes(q) ||
+      row.logical_model.toLowerCase().includes(q) ||
+      row.provider_name.toLowerCase().includes(q) ||
+      row.key_value.toLowerCase().includes(q) ||
+      (row.prompt_preview || '').toLowerCase().includes(q)
+  )
+})
+
+function formatLogTime(iso: string | null): string {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function budgetBarColor(used: number, budget: number): string {
+  if (!budget || budget <= 0) return 'bg-indigo-500'
+  const pct = (used / budget) * 100
+  if (pct >= 95) return 'bg-rose-500'
+  if (pct >= 80) return 'bg-amber-500'
+  return 'bg-indigo-500'
+}
+
+function jumpToTestApp(appId: number) {
+  testerAppId.value = appId
+  activeTab.value = 'tester'
+  showToast('已切换到该应用，可直接发送请求验证授权与限流', 'info')
+}
+
+function clearTesterResponse() {
+  testerResult.value = null
+  testerStreamText.value = ''
+  testerStreamReasoning.value = ''
+  testerStreamToolCalls.value = []
+  testerRawSseLines.value = []
+}
+
+interface CommandPaletteItem {
+  id: string
+  group: string
+  label: string
+  hint: string
+  run: () => void
+}
+
+const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
+  const items: CommandPaletteItem[] = [
+    { id: 'tab-providers', group: '页面导航', label: '供应商管理', hint: `${providers.value.length} 个供应商`, run: () => { activeTab.value = 'providers' } },
+    { id: 'tab-models', group: '页面导航', label: '模型管理', hint: `${managedModels.value.length} 个模型`, run: () => { activeTab.value = 'models'; modelPageMode.value = 'list' } },
+    { id: 'tab-plugins', group: '页面导航', label: '策略中心', hint: `${enabledPluginCount.value}/${plugins.value.length} 已启用`, run: () => { activeTab.value = 'plugins' } },
+    { id: 'tab-tester', group: '页面导航', label: '在线调试', hint: 'Apifox 风格 SSE 工作台', run: () => { activeTab.value = 'tester' } },
+    { id: 'tab-overview', group: '页面导航', label: '监控大盘', hint: '趋势图表与预算消耗', run: () => { activeTab.value = 'overview' } },
+    { id: 'tab-keys', group: '页面导航', label: '应用管理', hint: `${keys.value.length} 个应用`, run: () => { activeTab.value = 'keys' } },
+    { id: 'tab-logs', group: '页面导航', label: '审计日志', hint: '全链路策略轨迹', run: () => { activeTab.value = 'logs' } },
+    { id: 'act-theme', group: '快捷操作', label: theme.value === 'light' ? '切换为暗色主题' : '切换为亮色主题', hint: '外观', run: () => { toggleTheme() } },
+    { id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } },
+    { id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } },
+  ]
+  for (const p of providers.value) {
+    items.push({
+      id: `pv-${p.id}`,
+      group: '供应商',
+      label: p.name,
+      hint: p.adapter_label,
+      run: () => { selectedProviderId.value = p.id; activeTab.value = 'providers' },
+    })
+  }
+  for (const m of managedModels.value) {
+    items.push({
+      id: `m-${m.id}`,
+      group: '模型',
+      label: m.model_name,
+      hint: `${m.provider_name} · ${m.run_status}`,
+      run: () => { openEditModel(m) },
+    })
+  }
+  const q = commandQuery.value.trim().toLowerCase()
+  if (!q) return items.slice(0, 14)
+  return items.filter((it) => it.label.toLowerCase().includes(q) || it.hint.toLowerCase().includes(q) || it.group.toLowerCase().includes(q)).slice(0, 14)
+})
+
+function executeCommandItem(item: CommandPaletteItem) {
+  showCommandPalette.value = false
+  commandQuery.value = ''
+  item.run()
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if (authEnabled.value && !isAuthenticated.value) return
+    e.preventDefault()
+    showCommandPalette.value = !showCommandPalette.value
+    commandQuery.value = ''
+    return
+  }
+  if (e.key === 'Escape') {
+    if (showCommandPalette.value) { showCommandPalette.value = false; return }
+    if (selectedAuditLog.value) { selectedAuditLog.value = null; return }
+    if (showAppGrantsDrawer.value) { showAppGrantsDrawer.value = false; return }
+    if (showPluginDrawer.value) { showPluginDrawer.value = false; return }
+    if (oneTimeSecretModal.value) { oneTimeSecretModal.value = null; return }
+    if (showKeyModal.value) { showKeyModal.value = false; return }
+    if (showProvKeyModal.value) { showProvKeyModal.value = false; return }
+    if (showProviderModal.value) { showProviderModal.value = false; return }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && activeTab.value === 'tester' && !testerLoading.value) {
+    e.preventDefault()
+    sendPlayground()
+  }
+}
 
 const routableModelCount = computed(() => filteredModels.value.filter((m) => m.routable).length)
 
@@ -732,10 +935,16 @@ async function loadAll() {
       }),
       api.getStats().then((st) => (stats.value = st)),
       api.getLogs(logFilter.value).then((lg) => (logs.value = lg)),
+      api.getHealth().then((h) => {
+        gatewayHealth.value = { online: h.status === 'ok', storage: h.storage_backend || 'memory' }
+      }).catch(() => {
+        gatewayHealth.value = { online: false, storage: 'memory' }
+      }),
       loadPlugins(),
     ])
+    initialLoaded.value = true
   } catch (e: unknown) {
-    showToast(`后端连接失败：${e instanceof Error ? e.message : String(e)}`)
+    showToast(`后端连接失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   } finally {
     loading.value = false
   }
@@ -1590,6 +1799,7 @@ function logoutAdmin() {
 
 onMounted(async () => {
   applyTheme(theme.value)
+  window.addEventListener('keydown', handleGlobalKeydown)
   onUnauthorized(() => {
     isAuthenticated.value = false
     adminUser.value = ''
@@ -1608,6 +1818,10 @@ onMounted(async () => {
     authChecking.value = false
   }
 })
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown)
+})
 </script>
 
 <template>
@@ -1615,11 +1829,11 @@ onMounted(async () => {
   <div v-if="authChecking" class="og-page min-h-screen flex items-center justify-center text-xs og-muted">
     正在校验控制台会话...
   </div>
-  <div v-else-if="authEnabled && !isAuthenticated" class="og-page min-h-screen flex items-center justify-center p-4">
-    <div class="og-card border rounded-2xl w-full max-w-sm p-6 space-y-5 shadow-lg text-xs">
+  <div v-else-if="authEnabled && !isAuthenticated" class="og-login-bg min-h-screen flex items-center justify-center p-4">
+    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-sm p-6 space-y-5 shadow-xl text-xs">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2.5">
-          <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-sm">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center font-bold text-sm shadow-sm">
             OG
           </div>
           <div>
@@ -1644,13 +1858,23 @@ onMounted(async () => {
         </div>
         <div>
           <label class="block og-muted mb-1">登录密码</label>
-          <input
-            v-model="loginForm.password"
-            type="password"
-            autocomplete="current-password"
-            placeholder="请输入密码"
-            class="og-input w-full border rounded-lg px-3 py-2"
-          />
+          <div class="relative">
+            <input
+              v-model="loginForm.password"
+              :type="showLoginPassword ? 'text' : 'password'"
+              autocomplete="current-password"
+              placeholder="请输入密码"
+              class="og-input w-full border rounded-lg pl-3 pr-10 py-2"
+            />
+            <button
+              type="button"
+              @click="showLoginPassword = !showLoginPassword"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 og-muted hover:opacity-80 cursor-pointer text-[11px]"
+              :title="showLoginPassword ? '隐藏密码' : '显示密码'"
+            >
+              {{ showLoginPassword ? '隐藏' : '显示' }}
+            </button>
+          </div>
         </div>
         <div v-if="loginError" class="og-badge-danger px-3 py-2 rounded-lg">
           {{ loginError }}
@@ -1658,102 +1882,170 @@ onMounted(async () => {
         <button
           type="submit"
           :disabled="loginLoading"
-          class="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer"
+          class="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer transition"
         >
           {{ loginLoading ? '登录中...' : '登录控制台' }}
         </button>
       </form>
 
-      <div class="og-surface border rounded-lg px-3 py-2 og-muted flex items-center justify-between">
-        <span>本地默认账号</span>
-        <span class="font-mono">admin / omnigate123</span>
+      <div class="og-surface border rounded-lg px-3 py-2 og-muted flex items-center justify-between gap-2">
+        <span>默认：<span class="font-mono">admin / omnigate123</span></span>
+        <button
+          type="button"
+          @click="loginForm.username = 'admin'; loginForm.password = 'omnigate123'"
+          class="font-medium hover:underline cursor-pointer shrink-0"
+          style="color: var(--og-accent-text)"
+        >
+          一键填入
+        </button>
       </div>
     </div>
   </div>
 
   <div v-else class="og-page min-h-screen flex flex-col lg:flex-row">
-    <!-- Sidebar -->
-    <aside class="og-sidebar lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col">
-      <div class="px-4 py-4 border-b og-border flex items-center justify-between gap-2">
+    <!-- Sticky Sidebar -->
+    <aside class="og-sidebar lg:w-64 lg:sticky lg:top-0 lg:h-screen shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col">
+      <div class="px-4 py-3.5 border-b og-border flex items-center justify-between gap-2">
         <div class="flex items-center gap-2.5 min-w-0">
-          <div class="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-sm shrink-0">
+          <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-xs">
             OG
           </div>
           <div class="min-w-0">
             <div class="font-semibold text-sm truncate">OmniGate</div>
-            <div class="text-xs og-muted truncate">插件化 AI 代理网关</div>
+            <div class="text-[11px] og-muted truncate">插件化 AI 代理网关</div>
           </div>
         </div>
         <button
           @click="toggleTheme"
-          class="og-btn-ghost px-2.5 py-1 rounded-lg border text-xs font-medium shrink-0 cursor-pointer"
+          class="og-btn-ghost px-2 py-1 rounded-lg border text-xs font-medium shrink-0 cursor-pointer"
+          :title="theme === 'light' ? '切换暗色主题' : '切换亮色主题'"
         >
-          {{ theme === 'light' ? '🌙 暗色' : '☀️ 亮色' }}
+          {{ theme === 'light' ? '🌙' : '☀️' }}
         </button>
       </div>
 
-      <nav class="p-2.5 flex lg:flex-col gap-1.5 overflow-x-auto whitespace-nowrap text-xs">
+      <!-- Quick Command Search Launcher (Ctrl+K) -->
+      <div class="hidden lg:block px-3 pt-3">
+        <button
+          @click="showCommandPalette = true; commandQuery = ''"
+          class="og-surface hover:opacity-90 border w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs og-muted cursor-pointer transition"
+        >
+          <span class="flex items-center gap-1.5">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <span>快捷跳转...</span>
+          </span>
+          <kbd class="og-card border px-1.5 py-0.5 rounded font-mono text-[10px]">Ctrl K</kbd>
+        </button>
+      </div>
+
+      <nav class="p-2.5 flex lg:flex-col gap-1 overflow-x-auto whitespace-nowrap text-xs flex-1 lg:overflow-y-auto">
+        <div class="hidden lg:block px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">模型接入</div>
         <button
           @click="activeTab = 'providers'"
           :class="activeTab === 'providers' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
         >
-          <span>供应商管理</span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ providers.length }}</span>
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+            <span>供应商管理</span>
+          </span>
+          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ providers.length }}</span>
         </button>
         <button
           @click="activeTab = 'models'; modelPageMode = 'list'"
           :class="activeTab === 'models' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
         >
-          <span>模型管理</span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ managedModels.length }}</span>
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 18 9 5 9-5"/></svg>
+            <span>模型管理</span>
+          </span>
+          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ managedModels.length }}</span>
         </button>
+
+        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">网关治理</div>
         <button
           @click="activeTab = 'plugins'"
           :class="activeTab === 'plugins' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
         >
-          <span>策略中心</span>
-          <span class="og-surface px-1.5 py-0.5 rounded font-mono">{{ enabledPluginCount }}/{{ plugins.length }}</span>
-        </button>
-        <button
-          @click="activeTab = 'tester'"
-          :class="activeTab === 'tester' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span>在线调试</span>
-          <span class="og-badge-success px-1.5 py-0.5 rounded">实时</span>
-        </button>
-        <button
-          @click="activeTab = 'overview'"
-          :class="activeTab === 'overview' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
-          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
-        >
-          <span>监控大盘</span>
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V7l-8-4Z"/></svg>
+            <span>策略中心</span>
+          </span>
+          <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ enabledPluginCount }}/{{ plugins.length }}</span>
         </button>
         <button
           @click="activeTab = 'keys'"
           :class="activeTab === 'keys' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
         >
-          <span>应用管理</span>
-          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ keys.length }}</span>
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2m-3 0h3v3m-5 2 2 2"/></svg>
+            <span>应用管理</span>
+          </span>
+          <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ keys.length }}</span>
+        </button>
+        <button
+          @click="activeTab = 'tester'"
+          :class="activeTab === 'tester' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
+        >
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m8 9 3 3-3 3"/><path d="M13 15h4"/><rect x="3" y="4" width="18" height="16" rx="2"/></svg>
+            <span>在线调试</span>
+          </span>
+          <span class="og-badge-success px-1.5 py-0.5 rounded">实时</span>
+        </button>
+
+        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">观测与审计</div>
+        <button
+          @click="activeTab = 'overview'"
+          :class="activeTab === 'overview' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
+        >
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>
+            <span>监控大盘</span>
+          </span>
         </button>
         <button
           @click="activeTab = 'logs'"
           :class="activeTab === 'logs' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
         >
-          <span>审计日志</span>
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+            <span>审计日志</span>
+          </span>
         </button>
       </nav>
 
-      <div class="hidden lg:block mt-auto p-3.5 border-t og-border space-y-2 text-xs">
-        <div class="og-muted">OpenAI 兼容统一入口</div>
-        <div class="og-code p-2 rounded border font-mono break-all">{{ gatewayOrigin }}/v1</div>
-        <button @click="loadAll" class="og-btn-ghost w-full py-1.5 rounded border font-medium cursor-pointer">
-          刷新全部数据
+      <div class="hidden lg:block mt-auto p-3 border-t og-border space-y-2 text-xs">
+        <div class="flex items-center justify-between">
+          <span class="inline-flex items-center gap-1.5 og-muted">
+            <span class="w-2 h-2 rounded-full" :class="gatewayHealth.online ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'" />
+            <span>{{ gatewayHealth.online ? '网关在线' : '连接异常' }}</span>
+          </span>
+          <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">
+            {{ gatewayHealth.storage === 'redis' ? 'Redis' : '内存模式' }}
+          </span>
+        </div>
+        <button
+          @click="copyTextWithToast(`${gatewayOrigin}/v1`, 'OpenAI 入口地址')"
+          title="点击复制 OpenAI 兼容入口"
+          class="og-code w-full text-left p-2 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-1.5 hover:opacity-85 cursor-pointer"
+        >
+          <span class="truncate">{{ gatewayOrigin }}/v1</span>
+          <span class="og-muted shrink-0">复制</span>
+        </button>
+        <button
+          @click="loadAll"
+          :disabled="loading"
+          class="og-btn-ghost w-full py-1.5 rounded-lg border font-medium flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
+        >
+          <svg :class="loading ? 'animate-spin' : ''" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>{{ loading ? '同步中...' : '刷新全部数据' }}</span>
         </button>
         <div v-if="authEnabled && adminUser" class="pt-1.5 border-t og-border flex items-center justify-between gap-2">
           <span class="og-muted truncate">管理员 · <span class="font-mono">{{ adminUser }}</span></span>
@@ -1764,15 +2056,40 @@ onMounted(async () => {
 
     <!-- Main -->
     <main class="flex-1 min-w-0 p-4 lg:p-6 space-y-5">
+      <!-- Semantic Toast Notification -->
       <div
         v-if="toast"
-        class="fixed top-4 right-4 z-50 px-4 py-2.5 rounded-lg bg-indigo-600 text-white text-xs font-medium shadow-lg max-w-md"
+        :class="
+          toast.tone === 'error'
+            ? 'og-badge-danger'
+            : toast.tone === 'warn'
+              ? 'og-badge-warn'
+              : toast.tone === 'success'
+                ? 'og-badge-success'
+                : 'og-badge-accent'
+        "
+        class="og-toast fixed top-4 right-4 z-50 px-3.5 py-2.5 rounded-xl text-xs font-medium shadow-lg max-w-md flex items-center gap-2.5 backdrop-blur-sm"
       >
-        {{ toast }}
+        <span class="text-sm leading-none shrink-0">
+          {{ toast.tone === 'error' ? '✕' : toast.tone === 'warn' ? '!' : toast.tone === 'success' ? '✓' : 'i' }}
+        </span>
+        <span class="leading-relaxed">{{ toast.message }}</span>
+        <button @click="dismissToast" class="opacity-65 hover:opacity-100 ml-1 cursor-pointer shrink-0">✕</button>
+      </div>
+
+      <!-- Initial Loading Skeleton -->
+      <div v-if="!initialLoaded && loading" class="space-y-4">
+        <div class="og-skeleton h-7 w-40 rounded-lg" />
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div class="og-skeleton h-28 rounded-xl" />
+          <div class="og-skeleton h-28 rounded-xl" />
+          <div class="og-skeleton h-28 rounded-xl" />
+        </div>
+        <div class="og-skeleton h-64 rounded-xl" />
       </div>
 
       <!-- ==================== TAB 1: PROVIDERS (ONLY PROVIDERS + FAILOVER KEYS) ==================== -->
-      <section v-if="activeTab === 'providers'" class="space-y-4">
+      <section v-if="initialLoaded && activeTab === 'providers'" class="space-y-4">
         <div class="flex items-center justify-between gap-3">
           <h1 class="text-lg font-semibold">供应商管理</h1>
           <button
@@ -1784,14 +2101,22 @@ onMounted(async () => {
         </div>
 
         <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
-          <!-- Left: Provider List -->
+          <!-- Left: Provider List with Search -->
           <div class="xl:col-span-4 space-y-2.5 text-xs">
+            <input
+              v-model="providerSearchQuery"
+              placeholder="搜索供应商名称 / 协议..."
+              class="og-input w-full border rounded-lg px-3 py-2"
+            />
+            <div v-if="!filteredProviders.length" class="og-card border rounded-xl py-8 text-center og-muted">
+              未找到匹配的供应商
+            </div>
             <div
-              v-for="p in providers"
+              v-for="p in filteredProviders"
               :key="p.id"
               @click="selectedProviderId = p.id"
-              :style="selectedProvider?.id === p.id ? 'border-color: var(--og-accent)' : ''"
-              :class="[selectedProvider?.id === p.id ? 'og-nav-active' : 'og-card', p.enabled ? '' : 'opacity-65']"
+              :style="selectedProvider?.id === p.id ? 'border-color: var(--og-accent); box-shadow: inset 3px 0 0 var(--og-accent)' : ''"
+              :class="[selectedProvider?.id === p.id ? 'og-nav-active' : 'og-card hover:opacity-95', p.enabled ? '' : 'opacity-65']"
               class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition shadow-xs"
             >
               <div class="flex items-start justify-between gap-2">
@@ -1806,9 +2131,9 @@ onMounted(async () => {
                   {{ !p.enabled ? '已停用' : p.ready ? '已就绪' : '缺 Key' }}
                 </span>
               </div>
-              <div class="flex items-center justify-between font-mono og-muted">
-                <span>{{ p.api_keys.length }} 个 API Key（{{ p.ready_key_count }} 可用）</span>
-                <span>已配 {{ p.model_count }} 个模型</span>
+              <div class="flex items-center justify-between font-mono og-muted og-tabular">
+                <span>{{ p.api_keys.length }} 个 Key（{{ p.ready_key_count }} 可用）</span>
+                <span>{{ p.model_count }} 模型 · {{ p.avg_ttft_ms }}ms</span>
               </div>
             </div>
           </div>
@@ -1817,7 +2142,7 @@ onMounted(async () => {
           <div v-if="selectedProvider" class="xl:col-span-8 space-y-4 text-xs">
             <div class="og-card border rounded-xl p-4 space-y-3 shadow-xs">
               <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="min-w-0">
+                <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-2 flex-wrap">
                     <h2 class="text-base font-semibold">{{ selectedProvider.name }}</h2>
                     <span class="og-surface border px-2 py-0.5 rounded font-mono">{{ selectedProvider.adapter_type }}</span>
@@ -1827,9 +2152,18 @@ onMounted(async () => {
                     >
                       {{ !selectedProvider.enabled ? '已停用' : selectedProvider.ready ? '已就绪' : '缺少有效 API Key' }}
                     </span>
+                    <span class="og-surface border px-2 py-0.5 rounded-full font-mono og-muted og-tabular">
+                      延迟 ~{{ selectedProvider.avg_ttft_ms }} ms
+                    </span>
                   </div>
-                  <div class="og-code mt-2 px-2.5 py-1.5 rounded border font-mono break-all">
-                    {{ selectedProvider.base_url }}
+                  <div class="og-code mt-2 px-2.5 py-1.5 rounded-lg border font-mono flex items-center justify-between gap-2">
+                    <span class="break-all">{{ selectedProvider.base_url }}</span>
+                    <button
+                      @click="copyTextWithToast(selectedProvider.base_url, 'Base URL')"
+                      class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] shrink-0 cursor-pointer"
+                    >
+                      复制
+                    </button>
                   </div>
                 </div>
 
@@ -1931,10 +2265,25 @@ onMounted(async () => {
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                v-for="st in [
+                  { id: 'all' as const, label: '全部' },
+                  { id: 'routable' as const, label: '仅就绪' },
+                  { id: 'issue' as const, label: '异常/停用' },
+                ]"
+                :key="st.id"
+                @click="modelStatusFilter = st.id"
+                :class="modelStatusFilter === st.id ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-2.5 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                {{ st.label }}
+              </button>
+            </div>
             <input
               v-model="modelSearchQuery"
               placeholder="搜索模型名 / 供应商..."
-              class="og-input border rounded-lg px-3 py-1.5 w-48"
+              class="og-input border rounded-lg px-3 py-1.5 w-44"
             />
             <select v-model="modelFilterProviderId" class="og-input border rounded-lg px-3 py-1.5 cursor-pointer">
               <option value="all">全部供应商 ({{ managedModels.length }})</option>
@@ -1942,6 +2291,13 @@ onMounted(async () => {
                 {{ p.name }} ({{ p.model_count }})
               </option>
             </select>
+            <button
+              v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all'"
+              @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
+            >
+              重置
+            </button>
             <button
               @click="openCreateModel()"
               class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
@@ -1971,6 +2327,13 @@ onMounted(async () => {
                   style="color: var(--og-accent-text)"
                 >
                   {{ m.model_name }}
+                </button>
+                <button
+                  @click="copyTextWithToast(m.model_name, `模型名 ${m.model_name}`)"
+                  title="复制对外模型名"
+                  class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] og-muted cursor-pointer"
+                >
+                  复制
                 </button>
                 <span
                   v-if="m.upstream_model !== m.model_name"
@@ -2071,7 +2434,7 @@ onMounted(async () => {
                   </span>
                 </div>
 
-                <div class="og-surface border rounded-lg px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
+                <div class="og-surface border rounded-lg px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono og-tabular">
                   <span><span class="og-muted">输入</span> <strong>¥{{ m.price_in_per_1m }}</strong></span>
                   <span><span class="og-muted">输出</span> <strong>¥{{ m.price_out_per_1m }}</strong></span>
                   <span><span class="og-muted">缓存</span> <strong>¥{{ m.price_cache_hit_per_1m }}</strong></span>
@@ -2484,6 +2847,26 @@ onMounted(async () => {
             </button>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              v-model="pluginSearchQuery"
+              placeholder="搜索策略名称 / 描述..."
+              class="og-input border rounded-lg px-3 py-1.5 w-44"
+            />
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                v-for="pst in [
+                  { id: 'all' as const, label: '全部' },
+                  { id: 'enabled' as const, label: '已启用' },
+                  { id: 'disabled' as const, label: '已停用' },
+                ]"
+                :key="pst.id"
+                @click="pluginStatusFilter = pst.id"
+                :class="pluginStatusFilter === pst.id ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-2.5 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                {{ pst.label }}
+              </button>
+            </div>
             <select v-model="pluginScope" @change="loadPlugins" class="og-input border rounded-lg px-3 py-1.5 cursor-pointer">
               <option value="global">全局默认</option>
               <option v-for="k in keys" :key="k.id" :value="`app:${k.id}`">
@@ -2837,7 +3220,30 @@ onMounted(async () => {
                 </div>
 
                 <div class="space-y-1">
-                  <div class="og-muted">智能体接收示例 (OpenAI 兼容格式)</div>
+                  <div class="flex items-center justify-between">
+                    <span class="og-muted">智能体接收示例 (OpenAI 兼容格式)</span>
+                    <button
+                      @click="
+                        copyTextWithToast(
+                          JSON.stringify(
+                            {
+                              error: {
+                                code: String(configFormDraft.custom_error_code || '').trim() || selectedPlugin.default_error_code,
+                                message: String(configFormDraft.custom_error_message || '').trim() || selectedPlugin.default_error_message,
+                                source: 'gateway',
+                              },
+                            },
+                            null,
+                            2
+                          ),
+                          '异常示例 JSON'
+                        )
+                      "
+                      class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                    >
+                      复制 JSON
+                    </button>
+                  </div>
                   <pre class="og-code border rounded-lg p-2.5 font-mono overflow-x-auto leading-relaxed">{{
                     JSON.stringify(
                       {
@@ -2928,9 +3334,11 @@ onMounted(async () => {
               v-else
               @click="sendPlayground"
               :disabled="testerLoading"
-              class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer"
+              title="快捷键 Ctrl + Enter 发送"
+              class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer inline-flex items-center gap-1.5"
             >
-              {{ testerLoading ? '请求中...' : '发送' }}
+              <span>{{ testerLoading ? '请求中...' : '发送' }}</span>
+              <span v-if="!testerLoading" class="text-[10px] opacity-75 hidden sm:inline">Ctrl+↵</span>
             </button>
           </div>
         </div>
@@ -2992,6 +3400,15 @@ onMounted(async () => {
                 <div
                   v-for="(msg, idx) in testerMessages"
                   :key="idx"
+                  :style="{
+                    borderLeftWidth: '3px',
+                    borderLeftColor:
+                      msg.role === 'system'
+                        ? 'var(--og-muted)'
+                        : msg.role === 'assistant'
+                          ? '#10b981'
+                          : 'var(--og-accent)',
+                  }"
                   class="og-surface border rounded-xl p-2.5 space-y-2"
                 >
                   <div class="flex items-center justify-between gap-2">
@@ -3160,11 +3577,18 @@ onMounted(async () => {
                 <span v-if="testerResult?.fallback_triggered" class="og-badge-warn px-2 py-0.5 rounded-full">已触发兜底</span>
               </div>
 
-              <div v-if="testerResult" class="flex flex-wrap items-center gap-2.5 font-mono og-muted">
-                <span>TTFT {{ testerResult.ttft_ms }}ms</span>
-                <span>总 {{ testerResult.total_ms }}ms</span>
-                <span>{{ testerResult.prompt_tokens + testerResult.completion_tokens }} tok</span>
-                <span>¥{{ testerResult.cost_cny.toFixed(6) }}</span>
+              <div v-if="testerResult" class="flex flex-wrap items-center gap-1.5 font-mono og-tabular">
+                <span class="og-surface border px-2 py-0.5 rounded-md">TTFT {{ testerResult.ttft_ms }}ms</span>
+                <span class="og-surface border px-2 py-0.5 rounded-md">总 {{ testerResult.total_ms }}ms</span>
+                <span class="og-surface border px-2 py-0.5 rounded-md">{{ testerResult.prompt_tokens + testerResult.completion_tokens }} tok</span>
+                <span class="og-badge-accent px-2 py-0.5 rounded-md">¥{{ testerResult.cost_cny.toFixed(6) }}</span>
+                <button
+                  @click="clearTesterResponse"
+                  title="清空响应区"
+                  class="og-btn-ghost px-2 py-0.5 rounded-md border cursor-pointer"
+                >
+                  清空
+                </button>
               </div>
             </div>
 
@@ -3187,13 +3611,22 @@ onMounted(async () => {
                   {{ rt.label }}
                 </button>
               </div>
-              <button
-                v-if="testerRespTab === 'raw' && testerRawResponseText"
-                @click="copyTextWithToast(testerRawResponseText, '原始响应')"
-                class="og-btn-ghost px-2.5 py-1 mb-1 rounded border cursor-pointer shrink-0"
-              >
-                复制
-              </button>
+              <div class="flex items-center gap-1.5 mb-1 shrink-0">
+                <button
+                  v-if="testerRespTab === 'preview' && (testerStreamText || testerResult?.content)"
+                  @click="copyTextWithToast(testerStreamText || testerResult?.content || '', '回复正文')"
+                  class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer"
+                >
+                  复制正文
+                </button>
+                <button
+                  v-if="testerRespTab === 'raw' && testerRawResponseText"
+                  @click="copyTextWithToast(testerRawResponseText, '原始响应')"
+                  class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer"
+                >
+                  复制
+                </button>
+              </div>
             </div>
 
             <!-- Response Tab 1: Preview -->
@@ -3313,31 +3746,44 @@ onMounted(async () => {
       <section v-if="activeTab === 'overview'" class="space-y-4">
         <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
         <div v-if="stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div class="og-card border rounded-xl p-4 shadow-xs">
-            <div class="og-muted">累计请求总数</div>
-            <div class="text-2xl font-bold font-mono mt-1">{{ stats.total_requests }}</div>
-            <div class="mt-1" style="color: var(--og-success-text)">成功率 {{ stats.success_rate }}%（备 Key 兜底 {{ stats.fallback_count }} 次）</div>
+          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="og-muted font-medium">累计请求总数</span>
+              <span class="og-badge-accent w-7 h-7 rounded-lg flex items-center justify-center text-xs">↗</span>
+            </div>
+            <div class="text-2xl font-bold font-mono og-tabular">{{ stats.total_requests }}</div>
+            <div style="color: var(--og-success-text)">成功率 {{ stats.success_rate }}%（兜底 {{ stats.fallback_count }} 次）</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs">
-            <div class="og-muted">平均首字延迟（TTFT）</div>
-            <div class="text-2xl font-bold font-mono mt-1">{{ stats.avg_ttft_ms }} ms</div>
+          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="og-muted font-medium">平均首字延迟 (TTFT)</span>
+              <span class="og-badge-accent w-7 h-7 rounded-lg flex items-center justify-center text-xs">⚡</span>
+            </div>
+            <div class="text-2xl font-bold font-mono og-tabular">{{ stats.avg_ttft_ms }} ms</div>
+            <div class="og-muted">成功请求平均响应</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs">
-            <div class="og-muted">缓存命中率</div>
-            <div class="text-2xl font-bold font-mono mt-1" style="color: var(--og-success-text)">{{ stats.cache_hit_rate }}%</div>
-            <div class="og-muted mt-1">命中 {{ stats.cache_hits }} 次</div>
+          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="og-muted font-medium">缓存命中率</span>
+              <span class="og-badge-success w-7 h-7 rounded-lg flex items-center justify-center text-xs">◎</span>
+            </div>
+            <div class="text-2xl font-bold font-mono og-tabular" style="color: var(--og-success-text)">{{ stats.cache_hit_rate }}%</div>
+            <div class="og-muted">命中 {{ stats.cache_hits }} 次（节省成本）</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs">
-            <div class="og-muted">累计消耗金额</div>
-            <div class="text-2xl font-bold font-mono mt-1">¥{{ stats.total_cost_cny.toFixed(6) }}</div>
-            <div class="mt-1" style="color: var(--og-warn-text)">脱敏 {{ stats.pii_count }} · 拦截 {{ stats.blocked_count }}</div>
+          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="og-muted font-medium">累计消耗金额</span>
+              <span class="og-badge-warn w-7 h-7 rounded-lg flex items-center justify-center text-xs">¥</span>
+            </div>
+            <div class="text-2xl font-bold font-mono og-tabular">¥{{ stats.total_cost_cny.toFixed(6) }}</div>
+            <div style="color: var(--og-warn-text)">脱敏 {{ stats.pii_count }} · 拦截 {{ stats.blocked_count }}</div>
           </div>
         </div>
         <!-- Visual Analytics Charts -->
         <div v-if="stats" class="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
-          <!-- Left: Request Volume + Avg TTFT Trend Chart -->
-          <div class="lg:col-span-7 og-card border rounded-xl p-4 space-y-3 shadow-xs">
-            <div class="flex items-center justify-between gap-2">
+          <!-- Left: Request Volume + Avg TTFT Trend Chart with Interactive Floating Tooltip -->
+          <div class="lg:col-span-7 og-card border rounded-xl p-4 space-y-3 shadow-xs relative">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-semibold">请求量与首字延迟趋势（按小时）</span>
               <div class="flex items-center gap-3 og-muted">
                 <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-indigo-500 inline-block" />请求数</span>
@@ -3346,12 +3792,37 @@ onMounted(async () => {
               </div>
             </div>
             <div v-if="!stats.timeseries?.length" class="og-muted py-12 text-center">暂无时段统计数据</div>
-            <div v-else class="space-y-2">
+            <div v-else class="relative space-y-2" @mouseleave="hoveredChartIdx = null">
+              <!-- Floating Tooltip -->
+              <div
+                v-if="hoveredChartIdx !== null && stats.timeseries[hoveredChartIdx]"
+                class="og-card border rounded-lg px-3 py-2 shadow-lg font-mono text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none"
+              >
+                <span class="font-semibold">{{ stats.timeseries[hoveredChartIdx].label }}</span>
+                <span style="color: var(--og-accent-text)">请求 {{ stats.timeseries[hoveredChartIdx].requests }}</span>
+                <span v-if="stats.timeseries[hoveredChartIdx].errors > 0" style="color: var(--og-danger-text)">异常 {{ stats.timeseries[hoveredChartIdx].errors }}</span>
+                <span style="color: var(--og-success-text)">TTFT {{ stats.timeseries[hoveredChartIdx].avg_ttft_ms }}ms</span>
+                <span class="og-muted">¥{{ stats.timeseries[hoveredChartIdx].cost_cny.toFixed(6) }}</span>
+              </div>
               <svg viewBox="0 0 520 156" class="w-full h-44 overflow-visible">
                 <!-- Horizontal grid lines -->
                 <line v-for="gy in [20, 60, 100, 140]" :key="gy" x1="0" :y1="gy" x2="520" :y2="gy" stroke="var(--og-border)" stroke-dasharray="3 3" />
                 <!-- Bars per bucket -->
-                <g v-for="(pt, idx) in stats.timeseries" :key="pt.label">
+                <g
+                  v-for="(pt, idx) in stats.timeseries"
+                  :key="pt.label"
+                  class="cursor-pointer"
+                  @mouseenter="hoveredChartIdx = idx"
+                >
+                  <!-- Invisible full-column hover target -->
+                  <rect
+                    :x="(520 / stats.timeseries.length) * idx"
+                    y="10"
+                    :width="520 / stats.timeseries.length"
+                    height="136"
+                    :fill="hoveredChartIdx === idx ? 'var(--og-accent-soft)' : 'transparent'"
+                    rx="4"
+                  />
                   <rect
                     :x="(520 / stats.timeseries.length) * idx + (520 / stats.timeseries.length) * 0.22"
                     :y="140 - Math.max(4, (pt.requests / statsMaxReq) * 116)"
@@ -3359,10 +3830,8 @@ onMounted(async () => {
                     :height="Math.max(4, (pt.requests / statsMaxReq) * 116)"
                     rx="4"
                     fill="#6366f1"
-                    fill-opacity="0.82"
-                  >
-                    <title>{{ pt.label }} · 请求 {{ pt.requests }} 次（异常 {{ pt.errors }}）· 平均 TTFT {{ pt.avg_ttft_ms }}ms · ¥{{ pt.cost_cny.toFixed(6) }}</title>
-                  </rect>
+                    :fill-opacity="hoveredChartIdx === idx ? '1' : '0.8'"
+                  />
                   <rect
                     v-if="pt.errors > 0"
                     :x="(520 / stats.timeseries.length) * idx + (520 / stats.timeseries.length) * 0.22"
@@ -3376,7 +3845,8 @@ onMounted(async () => {
                     :x="(520 / stats.timeseries.length) * idx + (520 / stats.timeseries.length) / 2"
                     y="153"
                     text-anchor="middle"
-                    fill="var(--og-muted)"
+                    :fill="hoveredChartIdx === idx ? 'var(--og-accent-text)' : 'var(--og-muted)'"
+                    :font-weight="hoveredChartIdx === idx ? '600' : '400'"
                     font-size="9"
                     font-family="monospace"
                   >
@@ -3392,17 +3862,17 @@ onMounted(async () => {
                   stroke-width="2"
                   stroke-linecap="round"
                   stroke-linejoin="round"
+                  class="pointer-events-none"
                 />
                 <circle
                   v-for="(pt, idx) in stats.timeseries"
                   :key="'c-' + pt.label"
                   :cx="(520 / stats.timeseries.length) * idx + (520 / stats.timeseries.length) / 2"
                   :cy="140 - 14 - (pt.avg_ttft_ms / statsMaxTtft) * 112"
-                  r="3.2"
+                  :r="hoveredChartIdx === idx ? '4.8' : '3.2'"
                   fill="#10b981"
-                >
-                  <title>{{ pt.label }} 平均 TTFT: {{ pt.avg_ttft_ms }}ms</title>
-                </circle>
+                  class="pointer-events-none"
+                />
               </svg>
             </div>
           </div>
@@ -3445,7 +3915,11 @@ onMounted(async () => {
                 <span class="og-muted">¥{{ k.used_cny.toFixed(5) }} / ¥{{ k.budget_cny }}</span>
               </div>
               <div class="og-surface w-full h-2 rounded-full overflow-hidden">
-                <div class="h-full bg-indigo-500" :style="{ width: Math.min(100, (k.used_cny / k.budget_cny) * 100) + '%' }" />
+                <div
+                  :class="budgetBarColor(k.used_cny, k.budget_cny)"
+                  class="h-full transition-all"
+                  :style="{ width: Math.min(100, (k.used_cny / k.budget_cny) * 100) + '%' }"
+                />
               </div>
             </div>
           </div>
@@ -3454,11 +3928,23 @@ onMounted(async () => {
 
       <!-- ==================== TAB 6: APPLICATIONS ==================== -->
       <section v-if="activeTab === 'keys'" class="space-y-4">
-        <div class="flex items-center justify-between">
-          <h1 class="text-lg font-semibold">应用管理</h1>
-          <button @click="openCreateKeyModal" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer">
-            + 新增应用
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5">
+            <h1 class="text-lg font-semibold">应用管理</h1>
+            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
+              {{ filteredKeys.length }} 个应用
+            </span>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <input
+              v-model="appSearchQuery"
+              placeholder="搜索应用名称 / Key 尾号..."
+              class="og-input border rounded-lg px-3 py-1.5 w-48"
+            />
+            <button @click="openCreateKeyModal" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+              + 新增应用
+            </button>
+          </div>
         </div>
         <div class="og-card border rounded-xl overflow-hidden text-xs shadow-xs">
           <div class="overflow-x-auto">
@@ -3473,7 +3959,10 @@ onMounted(async () => {
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
-                <tr v-for="k in keys" :key="k.id" class="og-row-hover">
+                <tr v-if="!filteredKeys.length">
+                  <td colspan="5" class="px-4 py-8 text-center og-muted">未找到匹配的应用</td>
+                </tr>
+                <tr v-for="k in filteredKeys" :key="k.id" class="og-row-hover">
                   <td class="px-4 py-3">
                     <div class="font-medium">{{ k.name }}</div>
                     <div class="font-mono og-muted">{{ k.key_masked }}</div>
@@ -3503,6 +3992,9 @@ onMounted(async () => {
                   <td class="px-4 py-3 space-x-1.5 whitespace-nowrap">
                     <button @click="openAppGrantsDrawer(k)" class="og-badge-accent px-2.5 py-1 rounded font-medium cursor-pointer">
                       模型授权
+                    </button>
+                    <button @click="jumpToTestApp(k.id)" class="og-badge-success px-2.5 py-1 rounded font-medium cursor-pointer">
+                      调试
                     </button>
                     <button @click="openEditKeyModal(k)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
                       编辑
@@ -3707,23 +4199,35 @@ onMounted(async () => {
       <!-- ==================== TAB 7: LOGS ==================== -->
       <section v-if="activeTab === 'logs'" class="space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h1 class="text-lg font-semibold">全量代理审计日志</h1>
-          <div class="flex flex-wrap gap-1.5 text-xs">
-            <button
-              v-for="f in [
-                { id: 'all', label: '全部' },
-                { id: 'cache', label: '命中缓存' },
-                { id: 'fallback', label: '触发兜底' },
-                { id: 'pii', label: '隐私脱敏' },
-                { id: 'blocked', label: '安全拦截' },
-              ]"
-              :key="f.id"
-              @click="changeLogFilter(f.id)"
-              :class="logFilter === f.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
-              class="px-2.5 py-1 rounded border cursor-pointer"
-            >
-              {{ f.label }}
-            </button>
+          <div class="flex items-center gap-2.5">
+            <h1 class="text-lg font-semibold">全量代理审计日志</h1>
+            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
+              {{ filteredLogs.length }} 条
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              v-model="logSearchQuery"
+              placeholder="搜索 Request ID / 模型 / 供应商 / 摘要..."
+              class="og-input border rounded-lg px-3 py-1.5 w-60"
+            />
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="f in [
+                  { id: 'all', label: '全部' },
+                  { id: 'cache', label: '命中缓存' },
+                  { id: 'fallback', label: '触发兜底' },
+                  { id: 'pii', label: '隐私脱敏' },
+                  { id: 'blocked', label: '安全拦截' },
+                ]"
+                :key="f.id"
+                @click="changeLogFilter(f.id)"
+                :class="logFilter === f.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
+                class="px-2.5 py-1.5 rounded-lg border cursor-pointer"
+              >
+                {{ f.label }}
+              </button>
+            </div>
           </div>
         </div>
         <div class="og-card border rounded-xl overflow-hidden text-xs shadow-xs">
@@ -3731,7 +4235,7 @@ onMounted(async () => {
             <table class="w-full text-left">
               <thead class="og-surface og-muted border-b og-border">
                 <tr>
-                  <th class="px-4 py-2.5 font-medium">Request ID</th>
+                  <th class="px-4 py-2.5 font-medium">时间 / Request ID</th>
                   <th class="px-4 py-2.5 font-medium">调用应用 Key</th>
                   <th class="px-4 py-2.5 font-medium">模型 → 命中供应商 [Key]</th>
                   <th class="px-4 py-2.5 font-medium">状态 / 标签</th>
@@ -3741,17 +4245,20 @@ onMounted(async () => {
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
-                <tr v-if="!logs.length">
-                  <td colspan="7" class="px-4 py-8 text-center og-muted">暂无日志</td>
+                <tr v-if="!filteredLogs.length">
+                  <td colspan="7" class="px-4 py-8 text-center og-muted">暂无匹配的审计日志</td>
                 </tr>
                 <tr
-                  v-for="row in logs"
+                  v-for="row in filteredLogs"
                   :key="row.id"
                   @click="selectedAuditLog = row"
                   class="og-row-hover cursor-pointer"
                 >
-                  <td class="px-4 py-2.5 font-mono og-muted">{{ row.request_id }}</td>
-                  <td class="px-4 py-2.5 font-mono">{{ row.key_value }}</td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">
+                    <div>{{ formatLogTime(row.created_at) }}</div>
+                    <div class="text-[11px] og-muted">{{ row.request_id }}</div>
+                  </td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap">{{ row.key_value }}</td>
                   <td class="px-4 py-2.5">
                     <span class="font-mono font-medium" style="color: var(--og-accent-text)">{{ row.logical_model }}</span>
                     <span class="og-muted mx-1">→</span>
@@ -3760,14 +4267,14 @@ onMounted(async () => {
                       {{ row.provider_key_label }}
                     </span>
                   </td>
-                  <td class="px-4 py-2.5 space-x-1 font-mono">
+                  <td class="px-4 py-2.5 space-x-1 font-mono whitespace-nowrap">
                     <span :class="row.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded">
                       {{ row.status_code }}
                     </span>
                     <span v-for="t in row.tags" :key="t" class="og-badge-accent px-1.5 py-0.5 rounded">{{ t }}</span>
                   </td>
-                  <td class="px-4 py-2.5 font-mono">{{ row.ttft_ms }}ms / {{ row.total_ms }}ms</td>
-                  <td class="px-4 py-2.5 font-mono">{{ row.prompt_tokens + row.completion_tokens }} tok · ¥{{ row.cost_cny.toFixed(6) }}</td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.ttft_ms }}ms / {{ row.total_ms }}ms</td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.prompt_tokens + row.completion_tokens }} tok · ¥{{ row.cost_cny.toFixed(6) }}</td>
                   <td class="px-4 py-2.5 whitespace-nowrap">
                     <button
                       @click.stop="selectedAuditLog = row"
@@ -3799,7 +4306,17 @@ onMounted(async () => {
                 </span>
                 <span v-for="t in selectedAuditLog.tags" :key="t" class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ t }}</span>
               </div>
-              <div class="font-mono og-muted">{{ selectedAuditLog.request_id }} · {{ selectedAuditLog.created_at || '-' }}</div>
+              <div class="flex items-center gap-2 font-mono og-muted flex-wrap">
+                <span>{{ selectedAuditLog.request_id }}</span>
+                <span>·</span>
+                <span>{{ formatLogTime(selectedAuditLog.created_at) }}</span>
+                <button
+                  @click="copyTextWithToast(selectedAuditLog.request_id, 'Request ID')"
+                  class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                >
+                  复制 ID
+                </button>
+              </div>
             </div>
             <button @click="selectedAuditLog = null" class="og-muted hover:opacity-75 text-sm px-1 cursor-pointer">✕</button>
           </div>
@@ -3878,18 +4395,60 @@ onMounted(async () => {
             </div>
           </div>
 
-          <div class="p-4 border-t og-border flex justify-end shrink-0">
+          <div class="p-4 border-t og-border flex items-center justify-between gap-2 shrink-0">
+            <button
+              @click="copyTextWithToast(JSON.stringify(selectedAuditLog, null, 2), '完整审计日志 JSON')"
+              class="og-badge-accent px-3 py-2 rounded-lg font-medium cursor-pointer"
+            >
+              复制完整 JSON
+            </button>
             <button @click="selectedAuditLog = null" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
-              关闭
+              关闭 (Esc)
             </button>
           </div>
         </div>
       </div>
     </main>
 
+    <!-- ==================== MODAL: COMMAND PALETTE (Ctrl+K) ==================== -->
+    <div
+      v-if="showCommandPalette"
+      @click.self="showCommandPalette = false"
+      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-black/45 backdrop-blur-[1px] p-4 text-xs"
+    >
+      <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+        <div class="p-3 border-b og-border flex items-center gap-2">
+          <svg class="w-4 h-4 og-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input
+            v-model="commandQuery"
+            autofocus
+            placeholder="输入页面、供应商、模型或操作名快速跳转..."
+            class="w-full bg-transparent focus:outline-none text-sm"
+            @keydown.enter="commandPaletteItems[0] && executeCommandItem(commandPaletteItems[0])"
+          />
+          <kbd class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">ESC</kbd>
+        </div>
+        <div class="max-h-80 overflow-y-auto p-2 space-y-1">
+          <div v-if="!commandPaletteItems.length" class="og-muted py-8 text-center">无匹配项</div>
+          <button
+            v-for="item in commandPaletteItems"
+            :key="item.id"
+            @click="executeCommandItem(item)"
+            class="w-full px-3 py-2 rounded-lg og-row-hover flex items-center justify-between gap-2 text-left cursor-pointer"
+          >
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted shrink-0">{{ item.group }}</span>
+              <span class="font-medium truncate">{{ item.label }}</span>
+            </div>
+            <span class="font-mono og-muted text-[11px] truncate max-w-[180px]">{{ item.hint }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- ==================== MODAL: PROVIDER ==================== -->
-    <div v-if="showProviderModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs overflow-y-auto">
-      <div class="og-card border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl my-auto">
+    <div v-if="showProviderModal" @click.self="showProviderModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs overflow-y-auto">
+      <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl my-auto">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingProviderId ? '编辑供应商' : '新增供应商' }}</h3>
           <button @click="showProviderModal = false" class="og-muted cursor-pointer">✕</button>
@@ -3974,8 +4533,8 @@ onMounted(async () => {
     </div>
 
     <!-- ==================== MODAL: PROVIDER API KEY ==================== -->
-    <div v-if="showProvKeyModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
-      <div class="og-card border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+    <div v-if="showProvKeyModal" @click.self="showProvKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingProvKeyId ? '编辑 API Key' : '添加 API Key' }}</h3>
           <button @click="showProvKeyModal = false" class="og-muted cursor-pointer">✕</button>
@@ -4006,8 +4565,8 @@ onMounted(async () => {
     </div>
 
     <!-- ==================== MODAL: APPLICATION ==================== -->
-    <div v-if="showKeyModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
-      <div class="og-card border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+    <div v-if="showKeyModal" @click.self="showKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingKeyId ? '编辑应用' : '新增应用' }}</h3>
           <button @click="showKeyModal = false" class="og-muted cursor-pointer">✕</button>
@@ -4033,7 +4592,7 @@ onMounted(async () => {
 
     <!-- ==================== MODAL: ONE-TIME APP KEY REVEAL ==================== -->
     <div v-if="oneTimeSecretModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
-      <div class="og-card border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+      <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">请保存应用 App Key</h3>
           <span class="og-badge-warn px-2 py-0.5 rounded">仅展示一次</span>
