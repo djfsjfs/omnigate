@@ -798,6 +798,90 @@ function toggleRoleButtonPerm(btnNode: MenuTreeNode, parentMenu: MenuTreeNode) {
   }
 }
 
+// Compact Role Permission Matrix Search, Filter & Collapse
+const rolePermSearch = ref('')
+const rolePermFilterMode = ref<'all' | 'checked'>('all')
+const collapsedPermDirIds = ref<number[]>([])
+
+function togglePermDirCollapse(dirId: number) {
+  const idx = collapsedPermDirIds.value.indexOf(dirId)
+  if (idx >= 0) collapsedPermDirIds.value.splice(idx, 1)
+  else collapsedPermDirIds.value.push(dirId)
+}
+
+function expandAllPermDirs() {
+  collapsedPermDirIds.value = []
+}
+
+function collapseAllPermDirs() {
+  collapsedPermDirIds.value = permissionTree.value.map((d) => d.id)
+}
+
+const allPermissionTreeCodes = computed<string[]>(() => {
+  const out: string[] = []
+  for (const dir of permissionTree.value) {
+    out.push(...collectNodePermCodes(dir))
+  }
+  return Array.from(new Set(out))
+})
+
+function selectAllRolePerms() {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  roleDraft.value.permissions = [...allPermissionTreeCodes.value]
+}
+
+function clearAllRolePerms() {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  roleDraft.value.permissions = []
+}
+
+function countDirPerms(dir: MenuTreeNode): { selected: number; total: number } {
+  const codes = collectNodePermCodes(dir)
+  const selected = codes.filter((c) => roleDraft.value.permissions.includes(c)).length
+  return { selected, total: codes.length }
+}
+
+const filteredPermissionTree = computed<{ dir: MenuTreeNode; menus: MenuTreeNode[]; collapsed: boolean }[]>(() => {
+  const q = rolePermSearch.value.trim().toLowerCase()
+  const onlyChecked = rolePermFilterMode.value === 'checked'
+  const out: { dir: MenuTreeNode; menus: MenuTreeNode[]; collapsed: boolean }[] = []
+
+  const textMatches = (n: MenuTreeNode) =>
+    !q ||
+    n.name.toLowerCase().includes(q) ||
+    (n.perm_code || '').toLowerCase().includes(q) ||
+    (n.description || '').toLowerCase().includes(q)
+
+  for (const dir of permissionTree.value) {
+    const rawMenus = dir.node_type === 'directory' ? dir.children || [] : [dir]
+    const dirMatched = textMatches(dir)
+    const matchedMenus: MenuTreeNode[] = []
+
+    for (const m of rawMenus) {
+      const mChecked = Boolean(m.perm_code && roleDraft.value.permissions.includes(m.perm_code))
+      const rawBtns = m.children || []
+      const visibleBtns = rawBtns.filter((b) => {
+        const bChecked = Boolean(b.perm_code && roleDraft.value.permissions.includes(b.perm_code))
+        if (onlyChecked && !bChecked) return false
+        return dirMatched || textMatches(m) || textMatches(b)
+      })
+      const menuSelfMatches = (!onlyChecked || mChecked) && (dirMatched || textMatches(m))
+      if (menuSelfMatches || visibleBtns.length > 0) {
+        matchedMenus.push({
+          ...m,
+          children: q || onlyChecked ? visibleBtns : rawBtns,
+        })
+      }
+    }
+
+    if (matchedMenus.length > 0) {
+      const collapsed = !q && !onlyChecked && collapsedPermDirIds.value.includes(dir.id)
+      out.push({ dir, menus: matchedMenus, collapsed })
+    }
+  }
+  return out
+})
+
 // User Drawer (Create / Edit Member + Assign Apps)
 const showUserDrawer = ref(false)
 const editingUserId = ref<number | null>(null)
@@ -6698,42 +6782,45 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- SUB-TAB 2: ROLES & PERMISSION MATRIX -->
+        <!-- SUB-TAB 2: ROLES & COMPACT SCROLLABLE PERMISSION MATRIX -->
         <div v-else-if="rbacSubTab === 'roles' && can('rbac:manage')" class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-          <!-- Left Role List -->
-          <div class="xl:col-span-4 space-y-2.5">
+          <!-- Left Sticky Role List -->
+          <div class="xl:col-span-3 xl:sticky xl:top-6 space-y-2">
             <div
               v-for="r in rolesList"
               :key="r.id"
               @click="selectRoleForEdit(r)"
               :class="selectedRoleId === r.id ? 'og-card-selected' : 'og-card og-row-hover'"
-              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition"
+              class="cursor-pointer border rounded-xl p-3 space-y-1.5 transition"
             >
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
-                  <div class="font-semibold text-sm truncate">{{ r.name }}</div>
-                  <div class="font-mono og-muted">{{ r.code }}</div>
+                  <div class="font-semibold text-[13px] truncate">{{ r.name }}</div>
+                  <div class="font-mono text-[11px] og-muted truncate">{{ r.code }}</div>
                 </div>
-                <span :class="r.is_system ? 'og-surface og-muted border' : 'og-badge-accent'" class="px-2 py-0.5 rounded-full shrink-0">
-                  {{ r.is_system ? '系统预置' : '自定义' }}
+                <span :class="r.is_system ? 'og-surface og-muted border' : 'og-badge-accent'" class="px-1.5 py-0.5 rounded text-[10px] shrink-0">
+                  {{ r.is_system ? '内置' : '自定义' }}
                 </span>
               </div>
-              <div class="og-muted line-clamp-2">{{ r.description }}</div>
-              <div class="flex items-center justify-between font-mono og-muted pt-1 border-t og-border">
-                <span>{{ r.data_scope === 'all' ? '全平台数据' : '仅个人/指定应用' }}</span>
-                <span>{{ r.permissions.length }} 项权限 · {{ r.member_count }} 人</span>
+              <div class="og-muted text-[11px] line-clamp-2 leading-relaxed">{{ r.description }}</div>
+              <div class="flex items-center justify-between font-mono text-[11px] og-muted pt-1.5 border-t og-border og-tabular">
+                <span>{{ r.data_scope === 'all' ? '全平台' : '个人/指定应用' }}</span>
+                <span>{{ r.permissions.length }} 项 · {{ r.member_count }} 人</span>
               </div>
             </div>
           </div>
 
-          <!-- Right Permission Matrix Editor -->
-          <div class="xl:col-span-8 og-card border rounded-xl p-5 space-y-5 shadow-xs">
-            <div class="flex flex-wrap items-start justify-between gap-3 pb-3 border-b og-border">
-              <div>
-                <h2 class="font-semibold text-base">
+          <!-- Right Compact Scrollable Role & Permission Matrix Editor -->
+          <div class="xl:col-span-9 og-card border rounded-xl overflow-hidden flex flex-col">
+            <!-- Top Fixed Role Header -->
+            <div class="px-5 py-3.5 border-b og-border flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2 min-w-0">
+                <h2 class="font-semibold text-sm truncate">
                   {{ selectedRoleId === 'new' ? '新建自定义角色' : `编辑角色 · ${roleDraft.name}` }}
                 </h2>
-                <div class="og-muted mt-0.5">勾选该角色拥有的功能权限点与数据访问范围，保存后立即对关联成员生效。</div>
+                <span v-if="selectedRoleObj?.code === 'super_admin'" class="og-badge-warn px-2 py-0.5 rounded text-[11px] shrink-0">
+                  超管默认锁定全量权限
+                </span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <button
@@ -6759,77 +6846,140 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Role Identity & Data Scope -->
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-              <div>
-                <label class="block og-muted mb-1">角色名称</label>
-                <input v-model="roleDraft.name" placeholder="财务对账专员" class="og-input w-full border rounded-lg px-3 py-2" />
+            <!-- Compact 1-Row Role Identity Form -->
+            <div class="px-5 py-3.5 border-b og-border grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div class="md:col-span-3">
+                <label class="block og-muted mb-1 text-[11px]">角色名称</label>
+                <input v-model="roleDraft.name" placeholder="财务对账专员" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
               </div>
-              <div>
-                <label class="block og-muted mb-1">角色标识 (code)</label>
+              <div class="md:col-span-2">
+                <label class="block og-muted mb-1 text-[11px]">角色标识</label>
                 <input
                   v-model="roleDraft.code"
                   :disabled="selectedRoleId !== 'new'"
                   placeholder="finance_auditor"
-                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono disabled:opacity-60"
                 />
               </div>
-              <div>
-                <label class="block og-muted mb-1">应用与日志数据范围</label>
+              <div class="md:col-span-3">
+                <label class="block og-muted mb-1 text-[11px]">应用与日志数据范围</label>
                 <select
                   v-model="roleDraft.data_scope"
                   :disabled="selectedRoleObj?.code === 'super_admin'"
-                  class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer disabled:opacity-60"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 cursor-pointer disabled:opacity-60"
                 >
-                  <option value="all">全部数据（查看全平台应用与日志）</option>
-                  <option value="own">仅个人名下及指定分配的应用</option>
+                  <option value="all">全平台数据</option>
+                  <option value="own">仅个人/指定应用</option>
                 </select>
               </div>
-            </div>
-            <div>
-              <label class="block og-muted mb-1">岗位职责说明</label>
-              <input v-model="roleDraft.description" placeholder="说明该角色适用的业务岗位..." class="og-input w-full border rounded-lg px-3 py-2" />
-            </div>
-
-            <!-- Dynamic Menu & Button Permission Tree Matrix -->
-            <div class="space-y-3">
-              <div class="flex items-center justify-between flex-wrap gap-2">
-                <span class="font-semibold text-sm">菜单与按钮权限树（已选 {{ roleDraft.permissions.length }} 项）</span>
-                <span v-if="selectedRoleObj?.code === 'super_admin'" class="og-badge-warn px-2 py-0.5 rounded">
-                  超级管理员默认锁定全量权限
-                </span>
-                <span v-else class="og-muted">动态同步「菜单与按钮」资源树：勾选按钮自动勾选所属菜单</span>
+              <div class="md:col-span-4">
+                <label class="block og-muted mb-1 text-[11px]">岗位职责说明</label>
+                <input v-model="roleDraft.description" placeholder="适用业务岗位说明..." class="og-input w-full border rounded-lg px-2.5 py-1.5" />
               </div>
+            </div>
 
-              <div v-for="dir in permissionTree" :key="dir.id" class="og-surface border rounded-xl p-3.5 space-y-2.5">
-                <div class="flex items-center justify-between pb-1.5 border-b og-border">
-                  <div class="flex items-center gap-2">
-                    <span class="font-semibold">{{ dir.name }}</span>
-                    <span class="og-card border px-1.5 py-0.5 rounded text-[10px] og-muted">
-                      {{ dir.node_type === 'directory' ? '目录' : '顶级菜单' }}
-                    </span>
-                    <span v-if="!dir.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
-                  </div>
+            <!-- Compact Permission Tree Toolbar (Search + Checked Filter + Expand/Collapse + Select All) -->
+            <div class="px-5 py-2.5 border-b og-border og-dir-row flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-semibold">菜单与按钮权限</span>
+                <span class="og-badge-accent px-2 py-0.5 rounded-full font-mono text-[11px] og-tabular">
+                  {{ roleDraft.permissions.length }} / {{ allPermissionTreeCodes.length }}
+                </span>
+                <div class="og-search-box w-48">
+                  <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <input
+                    v-model="rolePermSearch"
+                    placeholder="搜索菜单 / 按钮 / 权限码..."
+                    class="og-input border rounded-lg py-1 w-full"
+                  />
+                  <button v-if="rolePermSearch" @click="rolePermSearch = ''" class="og-search-clear" title="清空">✕</button>
+                </div>
+                <div class="flex p-0.5 rounded-lg og-card border">
                   <button
-                    v-if="selectedRoleObj?.code !== 'super_admin' && collectNodePermCodes(dir).length"
-                    @click="toggleRolePermDir(dir)"
-                    class="hover:underline cursor-pointer"
-                    style="color: var(--og-accent-text)"
+                    @click="rolePermFilterMode = 'all'"
+                    :class="rolePermFilterMode === 'all' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                    class="px-2 py-0.5 rounded cursor-pointer font-medium transition"
                   >
-                    {{ collectNodePermCodes(dir).every((c) => roleDraft.permissions.includes(c)) ? '取消全选' : '全选本目录' }}
+                    全部
+                  </button>
+                  <button
+                    @click="rolePermFilterMode = 'checked'"
+                    :class="rolePermFilterMode === 'checked' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                    class="px-2 py-0.5 rounded cursor-pointer font-medium transition"
+                  >
+                    仅看已选
                   </button>
                 </div>
+              </div>
 
-                <!-- Menus inside Directory (or standalone root menu) -->
-                <div class="space-y-2">
-                  <div
-                    v-for="m in dir.node_type === 'directory' ? dir.children : [dir]"
-                    :key="m.id"
-                    class="og-card border rounded-lg p-3 space-y-2"
-                  >
+              <div class="flex items-center gap-1">
+                <button @click="expandAllPermDirs" class="og-action-link og-muted hover:text-[var(--og-text)]">展开</button>
+                <button @click="collapseAllPermDirs" class="og-action-link og-muted hover:text-[var(--og-text)]">收起</button>
+                <template v-if="selectedRoleObj?.code !== 'super_admin'">
+                  <span class="og-muted opacity-35">|</span>
+                  <button @click="selectAllRolePerms" class="og-action-link" style="color: var(--og-accent-text)">全选</button>
+                  <button @click="clearAllRolePerms" class="og-action-link" style="color: var(--og-danger-text)">清空</button>
+                </template>
+              </div>
+            </div>
+
+            <!-- Independently Scrollable Compact Matrix Body (Scales cleanly to 100+ menus!) -->
+            <div class="max-h-[calc(100vh-20.5rem)] min-h-[280px] overflow-y-auto divide-y og-border">
+              <div v-if="!filteredPermissionTree.length" class="py-12 text-center og-muted">
+                未找到匹配的菜单或按钮权限
+              </div>
+
+              <div v-for="entry in filteredPermissionTree" :key="entry.dir.id">
+                <!-- Directory Collapsible Row -->
+                <div class="px-4 py-2 og-dir-row flex items-center justify-between gap-2 select-none">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <button
+                      @click="togglePermDirCollapse(entry.dir.id)"
+                      class="w-5 h-5 rounded flex items-center justify-center og-muted hover:bg-[var(--og-surface)] cursor-pointer shrink-0"
+                    >
+                      <svg
+                        :class="entry.collapsed ? '-rotate-90' : ''"
+                        class="w-3.5 h-3.5 transition-transform duration-150"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                      >
+                        <path d="m6 9 6 6 6-6" />
+                      </svg>
+                    </button>
                     <label
                       :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
-                      class="flex items-start gap-2.5"
+                      class="flex items-center gap-2 font-semibold"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="countDirPerms(entry.dir).total > 0 && countDirPerms(entry.dir).selected === countDirPerms(entry.dir).total"
+                        :indeterminate="countDirPerms(entry.dir).selected > 0 && countDirPerms(entry.dir).selected < countDirPerms(entry.dir).total"
+                        :disabled="selectedRoleObj?.code === 'super_admin'"
+                        @change="toggleRolePermDir(entry.dir)"
+                      />
+                      <span>{{ entry.dir.name }}</span>
+                    </label>
+                    <span v-if="!entry.dir.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
+                  </div>
+                  <span class="font-mono text-[11px] og-muted og-tabular">
+                    {{ countDirPerms(entry.dir).selected }} / {{ countDirPerms(entry.dir).total }}
+                  </span>
+                </div>
+
+                <!-- Compact Single-Line Menu Rows + Inline Horizontal Button Pills -->
+                <div v-if="!entry.collapsed" class="divide-y og-border">
+                  <div
+                    v-for="m in entry.menus"
+                    :key="m.id"
+                    class="px-4 py-2.5 flex flex-col md:flex-row md:items-center gap-2 md:gap-4 og-row-hover"
+                  >
+                    <!-- Left: Menu Access Checkbox -->
+                    <label
+                      :title="`${m.perm_code || m.code}${m.description ? ' — ' + m.description : ''}`"
+                      :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
+                      class="md:w-52 shrink-0 flex items-center gap-2 pl-5"
                     >
                       <input
                         v-if="m.perm_code"
@@ -6837,51 +6987,42 @@ onUnmounted(() => {
                         :checked="roleDraft.permissions.includes(m.perm_code)"
                         :disabled="selectedRoleObj?.code === 'super_admin'"
                         @change="toggleRoleMenuPerm(m)"
-                        class="mt-0.5 shrink-0"
+                        class="shrink-0"
                       />
-                      <div class="min-w-0 flex-1">
-                        <div class="flex items-center gap-1.5 flex-wrap">
-                          <span class="font-semibold">{{ m.name }}</span>
-                          <span
-                            :class="m.route_type === 'iframe' ? 'og-badge-accent' : m.route_type === 'external' ? 'og-badge-warn' : 'og-surface og-muted border'"
-                            class="px-1.5 py-0.5 rounded text-[10px]"
-                          >
-                            {{ m.route_type === 'iframe' ? '内嵌页' : m.route_type === 'external' ? '外链' : '内置菜单' }}
-                          </span>
-                          <span v-if="m.perm_code" class="font-mono text-[10px] og-muted">{{ m.perm_code }}</span>
-                          <span v-if="!m.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
-                        </div>
-                        <div v-if="m.description" class="og-muted text-[11px] mt-0.5">{{ m.description }}</div>
-                      </div>
+                      <span class="font-medium truncate">{{ m.name }}</span>
+                      <span
+                        v-if="m.route_type !== 'builtin'"
+                        :class="m.route_type === 'iframe' ? 'og-badge-accent' : 'og-badge-warn'"
+                        class="px-1 py-0.2 rounded text-[10px] shrink-0"
+                      >
+                        {{ m.route_type === 'iframe' ? '内嵌' : '外链' }}
+                      </span>
                     </label>
 
-                    <!-- Child Button Permissions under this Menu -->
-                    <div
-                      v-if="m.children && m.children.length"
-                      class="pl-5 pt-2 border-t og-border grid grid-cols-1 md:grid-cols-2 gap-2"
-                    >
-                      <label
-                        v-for="btn in m.children"
-                        :key="btn.id"
-                        :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
-                        class="og-surface border rounded-lg px-2.5 py-2 flex items-start gap-2"
-                      >
-                        <input
-                          type="checkbox"
-                          :checked="roleDraft.permissions.includes(btn.perm_code)"
-                          :disabled="selectedRoleObj?.code === 'super_admin'"
-                          @change="toggleRoleButtonPerm(btn, m)"
-                          class="mt-0.5 shrink-0"
-                        />
-                        <div class="min-w-0">
-                          <div class="flex items-center gap-1.5 flex-wrap">
-                            <span class="og-badge-success px-1 py-0.5 rounded text-[10px]">按钮</span>
-                            <span class="font-medium">{{ btn.name }}</span>
-                            <span class="font-mono text-[10px] og-muted">{{ btn.perm_code }}</span>
-                          </div>
-                          <div v-if="btn.description" class="og-muted text-[11px] mt-0.5 leading-relaxed">{{ btn.description }}</div>
-                        </div>
-                      </label>
+                    <!-- Right: Inline Button Permission Checkboxes -->
+                    <div class="flex-1 flex flex-wrap items-center gap-1.5 pl-5 md:pl-0">
+                      <template v-if="m.children && m.children.length">
+                        <label
+                          v-for="btn in m.children"
+                          :key="btn.id"
+                          :title="`${btn.perm_code}${btn.description ? ' — ' + btn.description : ''}`"
+                          :class="[
+                            selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer hover:border-[var(--og-accent-border)]',
+                            roleDraft.permissions.includes(btn.perm_code) ? 'og-badge-accent' : 'og-surface og-muted border',
+                          ]"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            :checked="roleDraft.permissions.includes(btn.perm_code)"
+                            :disabled="selectedRoleObj?.code === 'super_admin'"
+                            @change="toggleRoleButtonPerm(btn, m)"
+                            class="shrink-0"
+                          />
+                          <span class="font-medium">{{ btn.name }}</span>
+                        </label>
+                      </template>
+                      <span v-else class="og-muted opacity-45 text-[11px]">仅页面访问权限</span>
                     </div>
                   </div>
                 </div>
