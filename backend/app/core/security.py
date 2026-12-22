@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import ipaddress
@@ -12,8 +13,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, Header, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.rbac import ALL_PERMISSION_CODES, PERMISSION_LABEL_MAP, expand_permissions
+from app.db.database import get_db
+from app.db.models import AdminAuditLog, AdminUser, Role, VirtualKey
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -184,26 +190,198 @@ def verify_admin_credentials(username: str, password: str) -> bool:
     return u_ok and p_ok
 
 
-async def require_admin_auth(
+@dataclass
+class AuthPrincipal:
+    user_id: int | None
+    username: str
+    display_name: str
+    role_code: str
+    role_name: str
+    data_scope: str  # "all" | "own"
+    permissions: list[str] = field(default_factory=list)
+    allowed_app_ids: list[int] = field(default_factory=list)
+    is_super_admin: bool = False
+    is_env_root: bool = False
+
+    def has_perm(self, perm: str) -> bool:
+        if self.is_super_admin or "*" in self.permissions:
+            return True
+        return perm in self.permissions
+
+    def can_access_app(self, vk: VirtualKey) -> bool:
+        if self.is_super_admin or self.data_scope == "all":
+            return True
+        if self.user_id is not None and vk.owner_user_id == self.user_id:
+            return True
+        return vk.id in self.allowed_app_ids
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "user_id": self.user_id,
+            "user": self.username,
+            "display_name": self.display_name or self.username,
+            "role": self.role_code,
+            "role_name": self.role_name,
+            "data_scope": self.data_scope,
+            "permissions": self.permissions,
+            "allowed_app_ids": self.allowed_app_ids,
+            "is_super_admin": self.is_super_admin,
+            "is_env_root": self.is_env_root,
+        }
+
+
+async def resolve_principal_from_username(
+    username: str,
+    fallback_role: str,
+    db: AsyncSession,
+    *,
+    is_env_root: bool = False,
+) -> AuthPrincipal:
+    db_user = (await db.execute(select(AdminUser).where(AdminUser.username == username))).scalar_one_or_none()
+    role_code = db_user.role if db_user is not None else fallback_role
+    display_name = (db_user.display_name or db_user.username) if db_user is not None else username
+    user_id = db_user.id if db_user is not None else None
+
+    if db_user is not None and not db_user.active:
+        raise HTTPException(status_code=403, detail="当前账号已被停用，请联系超级管理员")
+
+    allowed_app_ids: list[int] = []
+    if db_user is not None:
+        try:
+            raw_ids = json.loads(db_user.allowed_app_ids_json or "[]")
+            if isinstance(raw_ids, list):
+                allowed_app_ids = [int(x) for x in raw_ids if str(x).isdigit()]
+        except Exception:
+            allowed_app_ids = []
+
+    role_row = (await db.execute(select(Role).where(Role.code == role_code))).scalar_one_or_none()
+    if role_code in {"super_admin", "admin"}:
+        return AuthPrincipal(
+            user_id=user_id,
+            username=username,
+            display_name=display_name,
+            role_code="super_admin",
+            role_name=role_row.name if role_row else "超级管理员",
+            data_scope="all",
+            permissions=list(ALL_PERMISSION_CODES),
+            allowed_app_ids=allowed_app_ids,
+            is_super_admin=True,
+            is_env_root=is_env_root and db_user is None,
+        )
+
+    if role_row is not None:
+        try:
+            raw_perms = json.loads(role_row.permissions_json or "[]")
+        except Exception:
+            raw_perms = []
+        perms = expand_permissions(raw_perms if isinstance(raw_perms, list) else [])
+        return AuthPrincipal(
+            user_id=user_id,
+            username=username,
+            display_name=display_name,
+            role_code=role_row.code,
+            role_name=role_row.name,
+            data_scope=role_row.data_scope or "all",
+            permissions=perms,
+            allowed_app_ids=allowed_app_ids,
+            is_super_admin="*" in raw_perms,
+            is_env_root=False,
+        )
+
+    return AuthPrincipal(
+        user_id=user_id,
+        username=username,
+        display_name=display_name,
+        role_code=role_code,
+        role_name=role_code,
+        data_scope="own",
+        permissions=[],
+        allowed_app_ids=allowed_app_ids,
+        is_super_admin=False,
+        is_env_root=False,
+    )
+
+
+async def get_current_principal(
     request: Request,
     authorization: str | None = Header(default=None),
-) -> dict[str, Any]:
+    db: AsyncSession = Depends(get_db),
+) -> AuthPrincipal:
     if not settings.omnigate_admin_auth_enabled:
-        return {"sub": settings.omnigate_admin_user, "role": "super_admin", "auth_enabled": False}
+        return AuthPrincipal(
+            user_id=None,
+            username=settings.omnigate_admin_user,
+            display_name=settings.omnigate_admin_user,
+            role_code="super_admin",
+            role_name="超级管理员",
+            data_scope="all",
+            permissions=list(ALL_PERMISSION_CODES),
+            allowed_app_ids=[],
+            is_super_admin=True,
+            is_env_root=True,
+        )
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="需要管理员登录后才能访问控制台接口")
     token = authorization[7:].strip()
     payload = verify_admin_token(token)
-    role = str(payload.get("role") or "super_admin")
-    if role == "auditor" and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-        raise HTTPException(status_code=403, detail="权限不足：只读审计员角色仅允许查看与导出，无法修改配置")
-    return payload
+    username = str(payload.get("sub") or "")
+    token_role = str(payload.get("role") or "super_admin")
+    is_env_root = username == settings.omnigate_admin_user
+    principal = await resolve_principal_from_username(username, token_role, db, is_env_root=is_env_root)
+    request.state.principal = principal
+    return principal
 
 
-async def require_super_admin(user: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
-    if settings.omnigate_admin_auth_enabled and str(user.get("role") or "") not in {"super_admin", "admin"}:
+async def require_admin_auth(
+    principal: AuthPrincipal = Depends(get_current_principal),
+) -> AuthPrincipal:
+    return principal
+
+
+def require_perm(perm: str):
+    async def _dep(principal: AuthPrincipal = Depends(get_current_principal)) -> AuthPrincipal:
+        if not principal.has_perm(perm):
+            label = PERMISSION_LABEL_MAP.get(perm, perm)
+            raise HTTPException(
+                status_code=403,
+                detail=f"权限不足：角色「{principal.role_name}」缺少「{label}」({perm}) 权限",
+            )
+        return principal
+
+    return _dep
+
+
+async def require_super_admin(principal: AuthPrincipal = Depends(get_current_principal)) -> AuthPrincipal:
+    if settings.omnigate_admin_auth_enabled and not principal.is_super_admin:
         raise HTTPException(status_code=403, detail="权限不足：该操作仅限超级管理员执行")
-    return user
+    return principal
+
+
+async def record_admin_audit(
+    db: AsyncSession,
+    principal: AuthPrincipal | None,
+    *,
+    action: str,
+    resource_type: str,
+    resource_name: str = "",
+    detail: str = "",
+    request: Request | None = None,
+) -> None:
+    actor = principal.username if principal else "system"
+    role = principal.role_code if principal else "system"
+    ip = request.client.host if (request and request.client) else ""
+    db.add(
+        AdminAuditLog(
+            actor_username=actor,
+            actor_role=role,
+            action=action,
+            resource_type=resource_type,
+            resource_name=resource_name[:160],
+            detail=detail[:512],
+            client_ip=ip[:64],
+        )
+    )
+    await db.commit()
 
 
 # ==================== App Key Masking & Hashing ====================

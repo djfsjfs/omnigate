@@ -6,12 +6,14 @@ import {
   getAuthHeaders,
   onUnauthorized,
   setAdminToken,
+  type AdminAuditLogItem,
   type AdminUserItem,
   type AlertWebhookItem,
   type AuditLogItem,
   type ExternalPluginFileItem,
   type ManagedModelItem,
   type ModelSummaryItem,
+  type PermissionGroup,
   type PlaygroundMessage,
   type PlaygroundResult,
   type PluginItem,
@@ -19,12 +21,13 @@ import {
   type ProviderApiKeyItem,
   type ProviderItem,
   type ProviderPreset,
+  type RoleItem,
   type ScheduleRule,
   type StatsData,
   type VirtualKeyItem,
 } from './api/client'
 
-type TabId = 'providers' | 'models' | 'plugins' | 'prompts' | 'tester' | 'overview' | 'keys' | 'logs'
+type TabId = 'providers' | 'models' | 'plugins' | 'prompts' | 'tester' | 'overview' | 'keys' | 'logs' | 'rbac'
 
 const theme = ref<'light' | 'dark'>(
   (localStorage.getItem('omnigate_theme') as 'light' | 'dark') || 'light'
@@ -40,7 +43,7 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
-const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs']
+const VALID_TABS: TabId[] = ['providers', 'models', 'plugins', 'prompts', 'tester', 'overview', 'keys', 'logs', 'rbac']
 
 function readTabFromHash(): TabId {
   if (typeof window === 'undefined') return 'providers'
@@ -84,6 +87,7 @@ const TAB_TITLE_MAP: Record<TabId, string> = {
   overview: '监控大盘',
   keys: '应用管理',
   logs: '审计日志',
+  rbac: '权限中心',
 }
 watch(
   activeTab,
@@ -103,57 +107,280 @@ function handleHashChange() {
   }
 }
 
-// Admin JWT Authentication state
+// Admin JWT Authentication & Fine-Grained RBAC Principal state
 const authChecking = ref(true)
 const authEnabled = ref(true)
 const isAuthenticated = ref(false)
 const adminUser = ref('')
+const adminDisplayName = ref('')
 const adminRole = ref('super_admin')
+const adminRoleName = ref('超级管理员')
+const adminDataScope = ref<'all' | 'own'>('all')
+const adminPermissions = ref<string[]>([])
+const adminIsSuper = ref(true)
+const adminIsEnvRoot = ref(true)
 const loginForm = ref({ username: 'admin', password: '' })
 const loginLoading = ref(false)
 const loginError = ref('')
 
-const isSuperAdmin = computed(() => !authEnabled.value || adminRole.value === 'super_admin' || adminRole.value === 'admin')
-const ROLE_LABEL_MAP: Record<string, string> = {
-  super_admin: '超管',
-  admin: '超管',
-  developer: '开发者',
-  auditor: '只读审计',
+const isSuperAdmin = computed(() => !authEnabled.value || adminIsSuper.value || adminRole.value === 'super_admin')
+function can(perm: string): boolean {
+  if (!authEnabled.value || isSuperAdmin.value) return true
+  return adminPermissions.value.includes(perm) || adminPermissions.value.includes('*')
 }
 
-// RBAC Users Modal
-const adminUsers = ref<AdminUserItem[]>([])
-const showUsersModal = ref(false)
-const newUserForm = ref({ username: '', password: '', role: 'auditor' as 'super_admin' | 'developer' | 'auditor' })
+function applyPrincipalState(st: {
+  user?: string | null
+  display_name?: string
+  role?: string | null
+  role_name?: string
+  data_scope?: 'all' | 'own'
+  permissions?: string[]
+  is_super_admin?: boolean
+  is_env_root?: boolean
+}) {
+  adminUser.value = st.user || ''
+  adminDisplayName.value = st.display_name || st.user || ''
+  adminRole.value = st.role || 'super_admin'
+  adminRoleName.value = st.role_name || st.role || '超级管理员'
+  adminDataScope.value = st.data_scope || 'all'
+  adminPermissions.value = Array.isArray(st.permissions) ? st.permissions : []
+  adminIsSuper.value = Boolean(st.is_super_admin)
+  adminIsEnvRoot.value = Boolean(st.is_env_root)
+}
 
-async function openUsersModal() {
-  showUsersModal.value = true
-  try {
-    adminUsers.value = await api.getUsers()
-  } catch (e: unknown) {
-    showToast(`加载成员列表失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+function ensurePermittedActiveTab() {
+  const tabPermMap: Record<TabId, () => boolean> = {
+    providers: () => can('providers:read'),
+    models: () => can('models:read'),
+    plugins: () => can('plugins:read'),
+    prompts: () => can('prompts:read'),
+    tester: () => can('tester:use'),
+    overview: () => can('overview:read'),
+    keys: () => can('apps:read'),
+    logs: () => can('logs:read'),
+    rbac: () => can('rbac:manage') || can('admin_audit:read'),
+  }
+  if (!tabPermMap[activeTab.value]()) {
+    const firstAllowed = VALID_TABS.find((t) => tabPermMap[t]())
+    if (firstAllowed) activeTab.value = firstAllowed
   }
 }
 
-async function createRbacUser() {
-  if (!newUserForm.value.username.trim() || newUserForm.value.password.length < 6) {
-    showToast('请输入用户名与至少 6 位密码', 'warn')
+// Change Own Password Modal
+const showChangePwdModal = ref(false)
+const changePwdForm = ref({ old_password: '', new_password: '', confirm_password: '' })
+
+async function submitChangePassword() {
+  if (changePwdForm.value.new_password.length < 6) {
+    showToast('新密码长度不能少于 6 位', 'warn')
+    return
+  }
+  if (changePwdForm.value.new_password !== changePwdForm.value.confirm_password) {
+    showToast('两次输入的新密码不一致', 'warn')
     return
   }
   try {
-    await api.createUser({ ...newUserForm.value })
-    newUserForm.value = { username: '', password: '', role: 'auditor' }
-    adminUsers.value = await api.getUsers()
-    showToast('已创建控制台成员')
+    await api.changePassword(changePwdForm.value.old_password, changePwdForm.value.new_password)
+    showChangePwdModal.value = false
+    changePwdForm.value = { old_password: '', new_password: '', confirm_password: '' }
+    showToast('密码已修改，下次登录生效')
   } catch (e: unknown) {
-    showToast(`创建失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+    showToast(`修改失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+// ==================== PERMISSION CENTER (RBAC: USERS + ROLES + ADMIN AUDIT) ====================
+const rbacSubTab = ref<'users' | 'roles' | 'audit'>('users')
+const permissionCatalog = ref<PermissionGroup[]>([])
+const rolesList = ref<RoleItem[]>([])
+const adminUsers = ref<AdminUserItem[]>([])
+const adminAuditLogs = ref<AdminAuditLogItem[]>([])
+const adminAuditFilter = ref('all')
+
+// User Drawer (Create / Edit Member + Assign Apps)
+const showUserDrawer = ref(false)
+const editingUserId = ref<number | null>(null)
+const userForm = ref({
+  username: '',
+  display_name: '',
+  password: '',
+  role: 'developer',
+  allowed_app_ids: [] as number[],
+  active: true,
+})
+const selectedUserFormRole = computed(() => rolesList.value.find((r) => r.code === userForm.value.role) || null)
+
+// Role Editor (Selected Role Matrix or New Custom Role)
+const selectedRoleId = ref<number | 'new' | null>(null)
+const roleDraft = ref({
+  code: '',
+  name: '',
+  description: '',
+  data_scope: 'all' as 'all' | 'own',
+  permissions: [] as string[],
+})
+const selectedRoleObj = computed(() =>
+  typeof selectedRoleId.value === 'number' ? rolesList.value.find((r) => r.id === selectedRoleId.value) || null : null
+)
+
+function selectRoleForEdit(r: RoleItem) {
+  selectedRoleId.value = r.id
+  roleDraft.value = {
+    code: r.code,
+    name: r.name,
+    description: r.description,
+    data_scope: r.data_scope,
+    permissions: [...r.permissions],
+  }
+}
+
+function startNewCustomRole(cloneFrom?: RoleItem) {
+  selectedRoleId.value = 'new'
+  roleDraft.value = {
+    code: cloneFrom ? `${cloneFrom.code}_custom` : 'custom_role',
+    name: cloneFrom ? `${cloneFrom.name}（副本）` : '自定义岗位角色',
+    description: cloneFrom ? cloneFrom.description : '按需组合细粒度权限点与数据范围',
+    data_scope: cloneFrom ? cloneFrom.data_scope : 'all',
+    permissions: cloneFrom ? [...cloneFrom.permissions] : ['overview:read', 'logs:read'],
+  }
+}
+
+function toggleRolePerm(code: string) {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  const idx = roleDraft.value.permissions.indexOf(code)
+  if (idx >= 0) roleDraft.value.permissions.splice(idx, 1)
+  else roleDraft.value.permissions.push(code)
+}
+
+function toggleRolePermGroup(grp: PermissionGroup) {
+  if (selectedRoleObj.value?.code === 'super_admin') return
+  const codes = grp.items.map((x) => x.code)
+  const allOn = codes.every((c) => roleDraft.value.permissions.includes(c))
+  if (allOn) {
+    roleDraft.value.permissions = roleDraft.value.permissions.filter((c) => !codes.includes(c))
+  } else {
+    for (const c of codes) {
+      if (!roleDraft.value.permissions.includes(c)) roleDraft.value.permissions.push(c)
+    }
+  }
+}
+
+async function saveRoleMatrix() {
+  if (!roleDraft.value.name.trim()) {
+    showToast('请填写角色名称', 'warn')
+    return
+  }
+  try {
+    if (selectedRoleId.value === 'new') {
+      const created = await api.createRole({
+        code: roleDraft.value.code.trim(),
+        name: roleDraft.value.name.trim(),
+        description: roleDraft.value.description.trim(),
+        data_scope: roleDraft.value.data_scope,
+        permissions: roleDraft.value.permissions,
+      })
+      await loadRbacData()
+      selectRoleForEdit(created)
+      showToast(`已创建自定义角色：${created.name}`)
+    } else if (typeof selectedRoleId.value === 'number') {
+      const updated = await api.updateRole(selectedRoleId.value, {
+        name: roleDraft.value.name.trim(),
+        description: roleDraft.value.description.trim(),
+        data_scope: roleDraft.value.data_scope,
+        permissions: roleDraft.value.permissions,
+      })
+      await loadRbacData()
+      selectRoleForEdit(updated)
+      showToast(`已保存角色「${updated.name}」权限矩阵（即时生效）`)
+    }
+  } catch (e: unknown) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function removeCustomRole(r: RoleItem) {
+  if (!window.confirm(`确定删除自定义角色「${r.name}」吗？`)) return
+  try {
+    await api.deleteRole(r.id)
+    await loadRbacData()
+    showToast(`已删除角色：${r.name}`, 'warn')
+  } catch (e: unknown) {
+    showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+function openCreateUserDrawer() {
+  editingUserId.value = null
+  userForm.value = {
+    username: '',
+    display_name: '',
+    password: '',
+    role: rolesList.value.find((r) => r.code === 'developer')?.code || rolesList.value[0]?.code || 'developer',
+    allowed_app_ids: [],
+    active: true,
+  }
+  showUserDrawer.value = true
+}
+
+function openEditUserDrawer(u: AdminUserItem) {
+  editingUserId.value = u.id
+  userForm.value = {
+    username: u.username,
+    display_name: u.display_name,
+    password: '',
+    role: u.role,
+    allowed_app_ids: [...(u.allowed_app_ids || [])],
+    active: u.active,
+  }
+  showUserDrawer.value = true
+}
+
+function toggleUserAllowedApp(appId: number) {
+  const idx = userForm.value.allowed_app_ids.indexOf(appId)
+  if (idx >= 0) userForm.value.allowed_app_ids.splice(idx, 1)
+  else userForm.value.allowed_app_ids.push(appId)
+}
+
+async function saveRbacUser() {
+  if (editingUserId.value === null) {
+    if (!userForm.value.username.trim() || userForm.value.password.length < 6) {
+      showToast('请输入用户名与至少 6 位初始密码', 'warn')
+      return
+    }
+  }
+  try {
+    if (editingUserId.value === null) {
+      await api.createUser({
+        username: userForm.value.username.trim(),
+        display_name: userForm.value.display_name.trim() || userForm.value.username.trim(),
+        password: userForm.value.password,
+        role: userForm.value.role,
+        allowed_app_ids: userForm.value.allowed_app_ids,
+      })
+      showToast(`已创建成员：${userForm.value.username}`)
+    } else {
+      const payload: Partial<{ display_name: string; password: string; role: string; allowed_app_ids: number[]; active: boolean }> = {
+        display_name: userForm.value.display_name.trim(),
+        role: userForm.value.role,
+        allowed_app_ids: userForm.value.allowed_app_ids,
+        active: userForm.value.active,
+      }
+      if (userForm.value.password.trim()) payload.password = userForm.value.password
+      await api.updateUser(editingUserId.value, payload)
+      showToast(`已更新成员「${userForm.value.username}」配置`)
+    }
+    showUserDrawer.value = false
+    await loadRbacData()
+  } catch (e: unknown) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
 }
 
 async function toggleRbacUserActive(u: AdminUserItem) {
   try {
     await api.updateUser(u.id, { active: !u.active })
-    adminUsers.value = await api.getUsers()
+    await loadRbacData()
   } catch (e: unknown) {
     showToast(`操作失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
@@ -163,11 +390,41 @@ async function removeRbacUser(u: AdminUserItem) {
   if (!window.confirm(`确定删除成员「${u.username}」吗？`)) return
   try {
     await api.deleteUser(u.id)
-    adminUsers.value = await api.getUsers()
+    await loadRbacData()
     showToast(`已删除成员：${u.username}`, 'warn')
   } catch (e: unknown) {
     showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
+}
+
+async function loadAdminAuditLogs() {
+  if (!can('admin_audit:read')) return
+  adminAuditLogs.value = await api.getAdminAuditLogs(adminAuditFilter.value)
+}
+
+async function loadRbacData() {
+  const tasks: Promise<unknown>[] = [
+    api.getPermissionCatalog().then((c) => (permissionCatalog.value = c)).catch(() => {}),
+  ]
+  if (can('rbac:manage')) {
+    tasks.push(
+      api.getRoles().then((rs) => {
+        rolesList.value = rs
+        if (rs.length && selectedRoleId.value === null) {
+          selectRoleForEdit(rs[0])
+        } else if (typeof selectedRoleId.value === 'number') {
+          const cur = rs.find((x) => x.id === selectedRoleId.value)
+          if (cur) selectRoleForEdit(cur)
+          else if (rs.length) selectRoleForEdit(rs[0])
+        }
+      }),
+      api.getUsers().then((us) => (adminUsers.value = us))
+    )
+  }
+  if (can('admin_audit:read')) {
+    tasks.push(loadAdminAuditLogs())
+  }
+  await Promise.all(tasks)
 }
 
 // External Plugin Browser IDE Modal
@@ -1285,7 +1542,8 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showKeyModal.value) { showKeyModal.value = false; return }
     if (showAlertModal.value) { showAlertModal.value = false; return }
     if (showPromptModal.value) { showPromptModal.value = false; return }
-    if (showUsersModal.value) { showUsersModal.value = false; return }
+    if (showUserDrawer.value) { showUserDrawer.value = false; return }
+    if (showChangePwdModal.value) { showChangePwdModal.value = false; return }
     if (showPluginIdeModal.value) { showPluginIdeModal.value = false; return }
     if (showProvKeyModal.value) { showProvKeyModal.value = false; return }
     if (showProviderModal.value) { showProviderModal.value = false; return }
@@ -1535,25 +1793,46 @@ async function loadProvidersAndModels() {
 async function loadAll() {
   loading.value = true
   try {
-    await Promise.all([
-      loadProvidersAndModels(),
-      api.getKeys().then((ks) => {
-        keys.value = ks
-        if (ks.length && !ks.some((k) => k.id === testerAppId.value)) {
-          testerAppId.value = (ks.find((k) => k.active) || ks[0]).id
-        }
-      }),
-      api.getStats().then((st) => (stats.value = st)),
-      api.getLogs(logFilter.value).then((lg) => (logs.value = lg)),
-      api.getAlerts().then((al) => (alerts.value = al)),
-      api.getPrompts().then((pt) => (promptTemplates.value = pt)),
+    ensurePermittedActiveTab()
+    const tasks: Promise<unknown>[] = [
       api.getHealth().then((h) => {
         gatewayHealth.value = { online: h.status === 'ok', storage: h.storage_backend || 'memory' }
       }).catch(() => {
         gatewayHealth.value = { online: false, storage: 'memory' }
       }),
-      loadPlugins(),
-    ])
+    ]
+    if (can('providers:read') || can('models:read') || can('tester:use')) {
+      tasks.push(loadProvidersAndModels().catch(() => {}))
+    }
+    if (can('apps:read') || can('tester:use') || can('rbac:manage')) {
+      tasks.push(
+        api.getKeys().then((ks) => {
+          keys.value = ks
+          if (ks.length && !ks.some((k) => k.id === testerAppId.value)) {
+            testerAppId.value = (ks.find((k) => k.active) || ks[0]).id
+          }
+        }).catch(() => {})
+      )
+    }
+    if (can('overview:read')) {
+      tasks.push(
+        api.getStats().then((st) => (stats.value = st)).catch(() => {}),
+        api.getAlerts().then((al) => (alerts.value = al)).catch(() => {})
+      )
+    }
+    if (can('logs:read')) {
+      tasks.push(api.getLogs(logFilter.value).then((lg) => (logs.value = lg)).catch(() => {}))
+    }
+    if (can('prompts:read')) {
+      tasks.push(api.getPrompts().then((pt) => (promptTemplates.value = pt)).catch(() => {}))
+    }
+    if (can('plugins:read')) {
+      tasks.push(loadPlugins().catch(() => {}))
+    }
+    if (can('rbac:manage') || can('admin_audit:read')) {
+      tasks.push(loadRbacData().catch(() => {}))
+    }
+    await Promise.all(tasks)
     initialLoaded.value = true
   } catch (e: unknown) {
     showToast(`后端连接失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -2392,10 +2671,10 @@ async function submitAdminLogin() {
   try {
     const res = await api.login(loginForm.value.username.trim(), loginForm.value.password)
     setAdminToken(res.access_token)
-    adminUser.value = res.user
-    adminRole.value = res.role || 'super_admin'
+    applyPrincipalState(res)
     isAuthenticated.value = true
     loginForm.value.password = ''
+    ensurePermittedActiveTab()
     await loadAll()
   } catch (e: unknown) {
     loginError.value = e instanceof Error ? e.message : '登录失败'
@@ -2422,9 +2701,9 @@ onMounted(async () => {
     const st = await api.getAuthStatus()
     authEnabled.value = st.auth_enabled
     isAuthenticated.value = st.authenticated
-    adminUser.value = st.user || ''
-    adminRole.value = st.role || 'super_admin'
+    applyPrincipalState(st)
     if (st.authenticated) {
+      ensurePermittedActiveTab()
       await loadAll()
     }
   } catch {
@@ -2555,8 +2834,9 @@ onUnmounted(() => {
       </div>
 
       <nav class="p-2.5 flex lg:flex-col gap-1 overflow-x-auto whitespace-nowrap text-xs flex-1 lg:overflow-y-auto">
-        <div class="hidden lg:block px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">模型接入</div>
+        <div v-if="can('providers:read') || can('models:read')" class="hidden lg:block px-2.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">模型接入</div>
         <button
+          v-if="can('providers:read')"
           @click="activeTab = 'providers'"
           :class="activeTab === 'providers' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2568,6 +2848,7 @@ onUnmounted(() => {
           <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ providers.length }}</span>
         </button>
         <button
+          v-if="can('models:read')"
           @click="activeTab = 'models'; modelPageMode = 'list'"
           :class="activeTab === 'models' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2579,8 +2860,9 @@ onUnmounted(() => {
           <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ managedModels.length }}</span>
         </button>
 
-        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">网关治理</div>
+        <div v-if="can('plugins:read') || can('prompts:read') || can('apps:read') || can('tester:use')" class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">网关治理</div>
         <button
+          v-if="can('plugins:read')"
           @click="activeTab = 'plugins'"
           :class="activeTab === 'plugins' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2592,6 +2874,7 @@ onUnmounted(() => {
           <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ enabledPluginCount }}/{{ plugins.length }}</span>
         </button>
         <button
+          v-if="can('prompts:read')"
           @click="activeTab = 'prompts'"
           :class="activeTab === 'prompts' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2603,6 +2886,7 @@ onUnmounted(() => {
           <span class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ promptTemplates.length }}</span>
         </button>
         <button
+          v-if="can('apps:read')"
           @click="activeTab = 'keys'"
           :class="activeTab === 'keys' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2614,6 +2898,7 @@ onUnmounted(() => {
           <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono og-tabular">{{ keys.length }}</span>
         </button>
         <button
+          v-if="can('tester:use')"
           @click="activeTab = 'tester'"
           :class="activeTab === 'tester' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2625,8 +2910,9 @@ onUnmounted(() => {
           <span class="og-badge-success px-1.5 py-0.5 rounded">实时</span>
         </button>
 
-        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">观测与审计</div>
+        <div class="hidden lg:block px-2.5 pt-3 pb-0.5 text-[10px] font-semibold uppercase tracking-wider og-muted">观测与权限</div>
         <button
+          v-if="can('overview:read')"
           @click="activeTab = 'overview'"
           :class="activeTab === 'overview' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2637,6 +2923,7 @@ onUnmounted(() => {
           </span>
         </button>
         <button
+          v-if="can('logs:read')"
           @click="activeTab = 'logs'"
           :class="activeTab === 'logs' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
           class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
@@ -2645,6 +2932,18 @@ onUnmounted(() => {
             <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
             <span>审计日志</span>
           </span>
+        </button>
+        <button
+          v-if="can('rbac:manage') || can('admin_audit:read')"
+          @click="activeTab = 'rbac'; loadRbacData()"
+          :class="activeTab === 'rbac' ? 'og-nav-active' : 'og-muted og-row-hover border-transparent'"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border font-medium text-left cursor-pointer"
+        >
+          <span class="flex items-center gap-2">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span>权限中心</span>
+          </span>
+          <span v-if="rolesList.length" class="og-surface px-1.5 py-0.5 rounded font-mono og-tabular">{{ rolesList.length }}</span>
         </button>
       </nav>
 
@@ -2675,12 +2974,15 @@ onUnmounted(() => {
           <span>{{ loading ? '同步中...' : '刷新全部数据' }}</span>
         </button>
         <div v-if="authEnabled && adminUser" class="pt-1.5 border-t og-border flex items-center justify-between gap-1.5">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="og-muted truncate font-mono">{{ adminUser }}</span>
-            <span class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] shrink-0">{{ ROLE_LABEL_MAP[adminRole] || adminRole }}</span>
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="truncate font-medium">{{ adminDisplayName || adminUser }}</span>
+              <span class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] shrink-0">{{ adminRoleName }}</span>
+            </div>
+            <div v-if="adminDataScope === 'own'" class="text-[10px] og-muted mt-0.5">数据范围：仅个人/指定应用</div>
           </div>
           <div class="flex items-center gap-1 shrink-0">
-            <button v-if="isSuperAdmin" @click="openUsersModal" class="og-btn-ghost px-1.5 py-0.5 rounded border cursor-pointer">成员</button>
+            <button v-if="!adminIsEnvRoot" @click="showChangePwdModal = true" class="og-btn-ghost px-1.5 py-0.5 rounded border cursor-pointer">改密</button>
             <button @click="logoutAdmin" class="og-btn-ghost px-1.5 py-0.5 rounded border cursor-pointer">退出</button>
           </div>
         </div>
@@ -3506,13 +3808,13 @@ onUnmounted(() => {
                 {{ k.name }} ({{ k.key_masked }})
               </option>
             </select>
-            <button v-if="isSuperAdmin" @click="openPluginIdeModal" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
+            <button v-if="can('plugins:ide')" @click="openPluginIdeModal" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
               🧩 插件源码编辑
             </button>
-            <button @click="reloadExternalPlugins" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
+            <button v-if="can('plugins:write')" @click="reloadExternalPlugins" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
               热重载扩展插件
             </button>
-            <button @click="clearCache" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">清空缓存</button>
+            <button v-if="can('plugins:write')" @click="clearCache" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">清空缓存</button>
             <button @click="activeTab = 'tester'" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
               在线调试 →
             </button>
@@ -4611,6 +4913,7 @@ onUnmounted(() => {
           <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button
+              v-if="can('billing:export')"
               @click="downloadBillingCsv(30)"
               class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer"
             >
@@ -5152,6 +5455,7 @@ onUnmounted(() => {
               class="og-input border rounded-lg px-3 py-1.5 w-60"
             />
             <button
+              v-if="can('billing:export')"
               @click="downloadBillingCsv(30)"
               class="og-badge-success px-2.5 py-1.5 rounded-lg font-medium cursor-pointer"
             >
@@ -5354,6 +5658,413 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+
+      <!-- ==================== TAB 8: PERMISSION CENTER (FULL RBAC + DATA SCOPE + ADMIN AUDIT) ==================== -->
+      <section v-if="activeTab === 'rbac'" class="space-y-4 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <h1 class="text-lg font-semibold">权限中心</h1>
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                v-if="can('rbac:manage')"
+                @click="rbacSubTab = 'users'"
+                :class="rbacSubTab === 'users' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                成员管理 ({{ adminUsers.length }})
+              </button>
+              <button
+                v-if="can('rbac:manage')"
+                @click="rbacSubTab = 'roles'"
+                :class="rbacSubTab === 'roles' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                角色与权限矩阵 ({{ rolesList.length }})
+              </button>
+              <button
+                v-if="can('admin_audit:read')"
+                @click="rbacSubTab = 'audit'; loadAdminAuditLogs()"
+                :class="rbacSubTab === 'audit' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                管理操作审计
+              </button>
+            </div>
+          </div>
+
+          <button
+            v-if="rbacSubTab === 'users' && can('rbac:manage')"
+            @click="openCreateUserDrawer"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+          >
+            + 新增成员
+          </button>
+          <button
+            v-else-if="rbacSubTab === 'roles' && can('rbac:manage')"
+            @click="startNewCustomRole()"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+          >
+            + 新建自定义角色
+          </button>
+        </div>
+
+        <!-- SUB-TAB 1: MEMBERS -->
+        <div v-if="rbacSubTab === 'users' && can('rbac:manage')" class="og-card border rounded-xl overflow-hidden shadow-xs">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left">
+              <thead class="og-surface og-muted border-b og-border">
+                <tr>
+                  <th class="px-4 py-2.5 font-medium">成员 / 账号</th>
+                  <th class="px-4 py-2.5 font-medium">绑定角色</th>
+                  <th class="px-4 py-2.5 font-medium">数据范围</th>
+                  <th class="px-4 py-2.5 font-medium">最近登录</th>
+                  <th class="px-4 py-2.5 font-medium">状态</th>
+                  <th class="px-4 py-2.5 font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y og-border">
+                <tr v-if="!adminUsers.length">
+                  <td colspan="6" class="px-4 py-10 text-center og-muted">
+                    暂无独立成员账号（当前使用环境变量根超管登录，点击右上角「+ 新增成员」即可分配不同岗位角色）
+                  </td>
+                </tr>
+                <tr v-for="u in adminUsers" :key="u.id" class="og-row-hover">
+                  <td class="px-4 py-3">
+                    <div class="font-semibold">{{ u.display_name }}</div>
+                    <div class="font-mono og-muted">{{ u.username }}</div>
+                  </td>
+                  <td class="px-4 py-3">
+                    <span class="og-badge-accent px-2 py-0.5 rounded font-medium">{{ u.role_name }}</span>
+                    <span class="font-mono og-muted ml-1.5">{{ u.role }}</span>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    <span :class="u.data_scope === 'all' ? 'og-badge-success' : 'og-badge-warn'" class="px-2 py-0.5 rounded">
+                      {{ u.data_scope === 'all' ? '全平台数据' : `个人 + ${u.allowed_app_ids.length} 个指定应用` }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 font-mono og-muted og-tabular">{{ formatLogTime(u.last_login_at) }}</td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    <span :class="u.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">
+                      {{ u.active ? '启用' : '已停用' }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 space-x-1.5 whitespace-nowrap">
+                    <button @click="openEditUserDrawer(u)" class="og-badge-accent px-2.5 py-1 rounded font-medium cursor-pointer">
+                      配置角色/应用
+                    </button>
+                    <button @click="toggleRbacUserActive(u)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
+                      {{ u.active ? '停用' : '启用' }}
+                    </button>
+                    <button @click="removeRbacUser(u)" class="og-badge-danger px-2.5 py-1 rounded cursor-pointer">删除</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 2: ROLES & PERMISSION MATRIX -->
+        <div v-else-if="rbacSubTab === 'roles' && can('rbac:manage')" class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <!-- Left Role List -->
+          <div class="xl:col-span-4 space-y-2.5">
+            <div
+              v-for="r in rolesList"
+              :key="r.id"
+              @click="selectRoleForEdit(r)"
+              :style="selectedRoleId === r.id ? 'border-color: var(--og-accent); box-shadow: inset 3px 0 0 var(--og-accent)' : ''"
+              :class="selectedRoleId === r.id ? 'og-nav-active' : 'og-card'"
+              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition shadow-xs"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="font-semibold text-sm truncate">{{ r.name }}</div>
+                  <div class="font-mono og-muted">{{ r.code }}</div>
+                </div>
+                <span :class="r.is_system ? 'og-surface og-muted border' : 'og-badge-accent'" class="px-2 py-0.5 rounded-full shrink-0">
+                  {{ r.is_system ? '系统预置' : '自定义' }}
+                </span>
+              </div>
+              <div class="og-muted line-clamp-2">{{ r.description }}</div>
+              <div class="flex items-center justify-between font-mono og-muted pt-1 border-t og-border">
+                <span>{{ r.data_scope === 'all' ? '全平台数据' : '仅个人/指定应用' }}</span>
+                <span>{{ r.permissions.length }} 项权限 · {{ r.member_count }} 人</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Permission Matrix Editor -->
+          <div class="xl:col-span-8 og-card border rounded-xl p-5 space-y-5 shadow-xs">
+            <div class="flex flex-wrap items-start justify-between gap-3 pb-3 border-b og-border">
+              <div>
+                <h2 class="font-semibold text-base">
+                  {{ selectedRoleId === 'new' ? '新建自定义角色' : `编辑角色 · ${roleDraft.name}` }}
+                </h2>
+                <div class="og-muted mt-0.5">勾选该角色拥有的功能权限点与数据访问范围，保存后立即对关联成员生效。</div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="selectedRoleObj"
+                  @click="startNewCustomRole(selectedRoleObj)"
+                  class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer"
+                >
+                  克隆角色
+                </button>
+                <button
+                  v-if="selectedRoleObj && !selectedRoleObj.is_system"
+                  @click="removeCustomRole(selectedRoleObj)"
+                  class="og-badge-danger px-3 py-1.5 rounded-lg cursor-pointer"
+                >
+                  删除
+                </button>
+                <button
+                  @click="saveRoleMatrix"
+                  class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                >
+                  保存角色权限
+                </button>
+              </div>
+            </div>
+
+            <!-- Role Identity & Data Scope -->
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+              <div>
+                <label class="block og-muted mb-1">角色名称</label>
+                <input v-model="roleDraft.name" placeholder="财务对账专员" class="og-input w-full border rounded-lg px-3 py-2" />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">角色标识 (code)</label>
+                <input
+                  v-model="roleDraft.code"
+                  :disabled="selectedRoleId !== 'new'"
+                  placeholder="finance_auditor"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">应用与日志数据范围</label>
+                <select
+                  v-model="roleDraft.data_scope"
+                  :disabled="selectedRoleObj?.code === 'super_admin'"
+                  class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer disabled:opacity-60"
+                >
+                  <option value="all">全部数据（查看全平台应用与日志）</option>
+                  <option value="own">仅个人名下及指定分配的应用</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block og-muted mb-1">岗位职责说明</label>
+              <input v-model="roleDraft.description" placeholder="说明该角色适用的业务岗位..." class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+
+            <!-- Grouped Permission Checkboxes Matrix -->
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <span class="font-semibold text-sm">功能权限矩阵（已选 {{ roleDraft.permissions.length }} 项）</span>
+                <span v-if="selectedRoleObj?.code === 'super_admin'" class="og-badge-warn px-2 py-0.5 rounded">
+                  超级管理员默认锁定全量权限
+                </span>
+              </div>
+
+              <div v-for="grp in permissionCatalog" :key="grp.group" class="og-surface border rounded-xl p-3.5 space-y-2.5">
+                <div class="flex items-center justify-between pb-1.5 border-b og-border">
+                  <span class="font-semibold">{{ grp.group }}</span>
+                  <button
+                    v-if="selectedRoleObj?.code !== 'super_admin'"
+                    @click="toggleRolePermGroup(grp)"
+                    class="hover:underline cursor-pointer"
+                    style="color: var(--og-accent-text)"
+                  >
+                    {{ grp.items.every((i) => roleDraft.permissions.includes(i.code)) ? '取消全选' : '全选本组' }}
+                  </button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <label
+                    v-for="item in grp.items"
+                    :key="item.code"
+                    :class="selectedRoleObj?.code === 'super_admin' ? 'opacity-75' : 'cursor-pointer'"
+                    class="og-card border rounded-lg p-2.5 flex items-start gap-2.5"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="roleDraft.permissions.includes(item.code)"
+                      :disabled="selectedRoleObj?.code === 'super_admin'"
+                      @change="toggleRolePerm(item.code)"
+                      class="mt-0.5 shrink-0"
+                    />
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="font-medium">{{ item.label }}</span>
+                        <span class="font-mono text-[10px] og-muted">{{ item.code }}</span>
+                      </div>
+                      <div class="og-muted text-[11px] mt-0.5 leading-relaxed">{{ item.description }}</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 3: ADMIN OPERATION AUDIT LOGS -->
+        <div v-else-if="rbacSubTab === 'audit' && can('admin_audit:read')" class="space-y-3">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-for="rt in [
+                { id: 'all', label: '全部操作' },
+                { id: 'user', label: '成员管理' },
+                { id: 'role', label: '角色权限' },
+                { id: 'provider', label: '供应商' },
+                { id: 'model', label: '模型配置' },
+                { id: 'plugin', label: '策略插件' },
+                { id: 'app', label: '应用授权' },
+                { id: 'auth', label: '登录认证' },
+              ]"
+              :key="rt.id"
+              @click="adminAuditFilter = rt.id; loadAdminAuditLogs()"
+              :class="adminAuditFilter === rt.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
+              class="px-2.5 py-1 rounded-lg border cursor-pointer"
+            >
+              {{ rt.label }}
+            </button>
+          </div>
+          <div class="og-card border rounded-xl overflow-hidden shadow-xs">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left">
+                <thead class="og-surface og-muted border-b og-border">
+                  <tr>
+                    <th class="px-4 py-2.5 font-medium">时间</th>
+                    <th class="px-4 py-2.5 font-medium">操作人 / 角色</th>
+                    <th class="px-4 py-2.5 font-medium">动作</th>
+                    <th class="px-4 py-2.5 font-medium">操作对象</th>
+                    <th class="px-4 py-2.5 font-medium">变更明细</th>
+                    <th class="px-4 py-2.5 font-medium">来源 IP</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y og-border">
+                  <tr v-if="!adminAuditLogs.length">
+                    <td colspan="6" class="px-4 py-8 text-center og-muted">暂无管理操作审计记录</td>
+                  </tr>
+                  <tr v-for="al in adminAuditLogs" :key="al.id" class="og-row-hover">
+                    <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ formatLogTime(al.created_at) }}</td>
+                    <td class="px-4 py-2.5 whitespace-nowrap">
+                      <span class="font-mono font-medium">{{ al.actor_username }}</span>
+                      <span class="og-surface border px-1.5 py-0.5 rounded font-mono ml-1.5 text-[10px]">{{ al.actor_role }}</span>
+                    </td>
+                    <td class="px-4 py-2.5 whitespace-nowrap">
+                      <span class="og-badge-accent px-2 py-0.5 rounded font-mono">{{ al.action }}</span>
+                    </td>
+                    <td class="px-4 py-2.5 font-medium">{{ al.resource_name || al.resource_type }}</td>
+                    <td class="px-4 py-2.5 og-muted">{{ al.detail || '-' }}</td>
+                    <td class="px-4 py-2.5 font-mono og-muted whitespace-nowrap">{{ al.client_ip || '-' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SLIDE-OVER DRAWER: CREATE / EDIT RBAC MEMBER ==================== -->
+      <div
+        v-if="showUserDrawer"
+        @click.self="showUserDrawer = false"
+        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+      >
+        <div class="og-drawer-panel og-card w-full max-w-md h-full border-l shadow-2xl flex flex-col">
+          <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
+            <h3 class="font-semibold text-sm">{{ editingUserId ? `编辑成员 · ${userForm.username}` : '新增控制台成员' }}</h3>
+            <button @click="showUserDrawer = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+          </div>
+          <div class="p-5 overflow-y-auto flex-1 space-y-4">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block og-muted mb-1">登录账号</label>
+                <input
+                  v-model="userForm.username"
+                  :disabled="editingUserId !== null"
+                  placeholder="zhangsan"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">显示姓名</label>
+                <input v-model="userForm.display_name" placeholder="张三（订单组）" class="og-input w-full border rounded-lg px-3 py-2" />
+              </div>
+            </div>
+            <div>
+              <label class="block og-muted mb-1">{{ editingUserId ? '重置密码（留空表示不修改）' : '初始密码（≥6 位）' }}</label>
+              <input v-model="userForm.password" type="password" placeholder="••••••" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">绑定岗位角色</label>
+              <select v-model="userForm.role" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option v-for="r in rolesList" :key="r.code" :value="r.code">
+                  {{ r.name }} ({{ r.data_scope === 'all' ? '全平台数据' : '仅个人/指定应用' }})
+                </option>
+              </select>
+            </div>
+
+            <!-- App Data Scope Assignment (shown when selected role uses 'own' data scope) -->
+            <div v-if="selectedUserFormRole?.data_scope === 'own'" class="og-surface border rounded-xl p-3.5 space-y-2.5">
+              <div>
+                <div class="font-semibold">分配可管理的业务应用</div>
+                <div class="og-muted mt-0.5">该成员除自己新建的应用外，还可查看/调试/授权以下勾选的应用及其日志：</div>
+              </div>
+              <div class="space-y-1.5 max-h-48 overflow-y-auto">
+                <label v-for="k in keys" :key="k.id" class="og-card border rounded-lg px-3 py-2 flex items-center justify-between gap-2 cursor-pointer">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <input type="checkbox" :checked="userForm.allowed_app_ids.includes(k.id)" @change="toggleUserAllowedApp(k.id)" />
+                    <span class="font-medium truncate">{{ k.name }}</span>
+                  </div>
+                  <span class="font-mono og-muted text-[11px] shrink-0">{{ k.key_masked }}</span>
+                </label>
+              </div>
+            </div>
+
+            <label v-if="editingUserId !== null" class="flex items-center gap-2 cursor-pointer">
+              <input v-model="userForm.active" type="checkbox" />
+              <span>账号启用状态</span>
+            </label>
+          </div>
+          <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
+            <button @click="showUserDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
+            <button @click="saveRbacUser" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+              保存成员
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== MODAL: CHANGE OWN PASSWORD ==================== -->
+      <div v-if="showChangePwdModal" @click.self="showChangePwdModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+        <div class="og-card og-modal-panel border rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="font-semibold text-sm">修改登录密码</h3>
+            <button @click="showChangePwdModal = false" class="og-muted cursor-pointer">✕</button>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="block og-muted mb-1">原密码</label>
+              <input v-model="changePwdForm.old_password" type="password" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">新密码（≥6 位）</label>
+              <input v-model="changePwdForm.new_password" type="password" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">确认新密码</label>
+              <input v-model="changePwdForm.confirm_password" type="password" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button @click="showChangePwdModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
+            <button @click="submitChangePassword" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+              确认修改
+            </button>
+          </div>
+        </div>
+      </div>
     </main>
 
     <!-- ==================== MODAL: COMMAND PALETTE (Ctrl+K) ==================== -->
@@ -5532,63 +6243,6 @@ onUnmounted(() => {
           <button @click="saveApplicationKey" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
             {{ editingKeyId ? '保存修改' : '创建并生成 Key' }}
           </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- ==================== MODAL: RBAC ADMIN USERS ==================== -->
-    <div v-if="showUsersModal" @click.self="showUsersModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
-      <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl">
-        <div class="flex items-center justify-between">
-          <div>
-            <h3 class="font-semibold text-sm">控制台成员与角色权限 (RBAC)</h3>
-            <div class="og-muted mt-0.5">只读审计员仅可查看与导出账单；开发者可管理模型/策略；超管拥有全部权限。</div>
-          </div>
-          <button @click="showUsersModal = false" class="og-muted cursor-pointer">✕</button>
-        </div>
-
-        <div class="og-surface border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-          <input v-model="newUserForm.username" placeholder="新成员账号" class="sm:col-span-4 og-input border rounded-lg px-2.5 py-1.5" />
-          <input v-model="newUserForm.password" type="password" placeholder="密码 (≥6位)" class="sm:col-span-3 og-input border rounded-lg px-2.5 py-1.5" />
-          <select v-model="newUserForm.role" class="sm:col-span-3 og-input border rounded-lg px-2.5 py-1.5 cursor-pointer">
-            <option value="auditor">只读审计员</option>
-            <option value="developer">业务开发者</option>
-            <option value="super_admin">超级管理员</option>
-          </select>
-          <button @click="createRbacUser" class="sm:col-span-2 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
-            添加
-          </button>
-        </div>
-
-        <div class="border og-border rounded-xl overflow-hidden">
-          <table class="w-full text-left">
-            <thead class="og-surface og-muted border-b og-border">
-              <tr>
-                <th class="px-3 py-2 font-medium">用户名</th>
-                <th class="px-3 py-2 font-medium">角色</th>
-                <th class="px-3 py-2 font-medium">状态</th>
-                <th class="px-3 py-2 font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y og-border">
-              <tr v-if="!adminUsers.length">
-                <td colspan="4" class="px-3 py-5 text-center og-muted">暂无额外成员（当前使用环境变量超级管理员）</td>
-              </tr>
-              <tr v-for="u in adminUsers" :key="u.id" class="og-row-hover">
-                <td class="px-3 py-2 font-mono font-medium">{{ u.username }}</td>
-                <td class="px-3 py-2">
-                  <span class="og-badge-accent px-2 py-0.5 rounded">{{ ROLE_LABEL_MAP[u.role] || u.role }}</span>
-                </td>
-                <td class="px-3 py-2">
-                  <span :class="u.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">{{ u.active ? '启用' : '停用' }}</span>
-                </td>
-                <td class="px-3 py-2 space-x-1.5 whitespace-nowrap">
-                  <button @click="toggleRbacUserActive(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">{{ u.active ? '停用' : '启用' }}</button>
-                  <button @click="removeRbacUser(u)" class="og-badge-danger px-2 py-0.5 rounded cursor-pointer">删除</button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       </div>
     </div>

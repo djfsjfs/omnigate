@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import json
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import AppModelGrant, KeyPluginOverride, Provider, ProviderApiKey, ProviderModel, VirtualKey
+from app.core.rbac import DEFAULT_SYSTEM_ROLES
+from app.db.models import (
+    AppModelGrant,
+    KeyPluginOverride,
+    Provider,
+    ProviderApiKey,
+    ProviderModel,
+    Role,
+    VirtualKey,
+)
 
 
 async def seed_initial_data(db: AsyncSession) -> None:
@@ -265,5 +276,20 @@ async def seed_initial_data(db: AsyncSession) -> None:
                 enabled=True,
             )
         )
+
+    # Idempotently seed built-in RBAC system roles (never overwrites user edits)
+    existing_role_codes = set((await db.execute(select(Role.code))).scalars().all())
+    for rdef in DEFAULT_SYSTEM_ROLES:
+        if rdef["code"] not in existing_role_codes:
+            db.add(
+                Role(
+                    code=rdef["code"],
+                    name=rdef["name"],
+                    description=rdef["description"],
+                    is_system=bool(rdef["is_system"]),
+                    data_scope=rdef["data_scope"],
+                    permissions_json=json.dumps(rdef["permissions"], ensure_ascii=False),
+                )
+            )
 
     await db.commit()

@@ -24,15 +24,22 @@ from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
 from app.core.providers import breaker_key_for_api_key, provider_registry
+from app.core.rbac import ALL_PERMISSION_CODES, PERMISSION_GROUPS, expand_permissions
 from app.core.security import (
+    AuthPrincipal,
     create_admin_token,
     decrypt_secret,
     encrypt_secret,
+    get_current_principal,
     hash_password,
     is_encrypted_secret,
     login_rate_limiter,
+    mask_app_key,
+    record_admin_audit,
     require_admin_auth,
+    require_perm,
     require_super_admin,
+    resolve_principal_from_username,
     validate_upstream_base_url,
     verify_admin_credentials,
     verify_admin_token,
@@ -40,6 +47,7 @@ from app.core.security import (
 )
 from app.db.database import get_db
 from app.db.models import (
+    AdminAuditLog,
     AdminUser,
     AlertWebhook,
     AppModelGrant,
@@ -50,6 +58,7 @@ from app.db.models import (
     Provider,
     ProviderApiKey,
     ProviderModel,
+    Role,
     VirtualKey,
 )
 from app.plugins import rate_limit_plugin, response_cache_plugin, semantic_cache_plugin
@@ -76,22 +85,44 @@ class AdminLoginRequest(BaseModel):
     password: str
 
 
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
 @auth_router.get("/status")
-async def auth_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+async def auth_status(
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     if not settings.omnigate_admin_auth_enabled:
-        return {"auth_enabled": False, "authenticated": True, "user": settings.omnigate_admin_user, "role": "super_admin"}
+        return {
+            "auth_enabled": False,
+            "authenticated": True,
+            "user": settings.omnigate_admin_user,
+            "display_name": settings.omnigate_admin_user,
+            "role": "super_admin",
+            "role_name": "超级管理员",
+            "data_scope": "all",
+            "permissions": list(ALL_PERMISSION_CODES),
+            "allowed_app_ids": [],
+            "is_super_admin": True,
+            "is_env_root": True,
+        }
     if authorization and authorization.lower().startswith("bearer "):
         try:
             payload = verify_admin_token(authorization[7:].strip())
-            return {
-                "auth_enabled": True,
-                "authenticated": True,
-                "user": payload.get("sub"),
-                "role": payload.get("role") or "super_admin",
-            }
+            uname = str(payload.get("sub") or "")
+            p = await resolve_principal_from_username(
+                uname,
+                str(payload.get("role") or "super_admin"),
+                db,
+                is_env_root=(uname == settings.omnigate_admin_user),
+            )
+            return {"auth_enabled": True, "authenticated": True, **p.to_dict()}
         except HTTPException:
             pass
-    return {"auth_enabled": True, "authenticated": False, "user": None, "role": None}
+    return {"auth_enabled": True, "authenticated": False, "user": None, "role": None, "permissions": []}
 
 
 @auth_router.post("/login")
@@ -112,39 +143,82 @@ async def admin_login(
         )
 
     role: str | None = None
+    is_env_root = False
     db_user = (await db.execute(select(AdminUser).where(AdminUser.username == uname))).scalar_one_or_none()
     if db_user is not None:
         if not db_user.active:
             raise HTTPException(status_code=403, detail="该账号已被停用，请联系超级管理员")
         if verify_password(body.password, db_user.password_hash):
             role = db_user.role
+            db_user.last_login_at = datetime.now(timezone.utc)
+            await db.commit()
     elif verify_admin_credentials(uname, body.password):
         role = "super_admin"
+        is_env_root = True
 
     if role is None:
         login_rate_limiter.record_failure(rate_key)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     login_rate_limiter.clear(rate_key)
-    token, expires_in = create_admin_token(uname, role=role)
+    principal = await resolve_principal_from_username(uname, role, db, is_env_root=is_env_root)
+    token, expires_in = create_admin_token(uname, role=principal.role_code)
+    await record_admin_audit(
+        db,
+        principal,
+        action="auth.login",
+        resource_type="auth",
+        resource_name=uname,
+        detail=f"角色 {principal.role_name} 登录控制台",
+        request=request,
+    )
     return {
         "access_token": token,
         "token_type": "bearer",
         "expires_in": expires_in,
-        "user": uname,
-        "role": role,
+        **principal.to_dict(),
     }
 
 
 @auth_router.get("/me")
-async def admin_me(user: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
-    return {"user": user.get("sub"), "role": user.get("role", "super_admin")}
+async def admin_me(principal: AuthPrincipal = Depends(get_current_principal)) -> dict[str, Any]:
+    return principal.to_dict()
+
+
+@auth_router.post("/change-password")
+async def change_own_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if len(body.new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位")
+    if principal.is_env_root:
+        raise HTTPException(status_code=400, detail="环境变量根超管密码请通过 OMNIGATE_ADMIN_PASSWORD 修改，或创建独立超管成员账号")
+    u = await db.get(AdminUser, principal.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="当前用户不存在")
+    if not verify_password(body.old_password, u.password_hash):
+        raise HTTPException(status_code=400, detail="原密码不正确")
+    u.password_hash = hash_password(body.new_password)
+    await db.commit()
+    await record_admin_audit(
+        db,
+        principal,
+        action="auth.change_password",
+        resource_type="user",
+        resource_name=u.username,
+        detail="用户自助修改登录密码",
+        request=request,
+    )
+    return {"ok": True}
 
 
 # ==================== PLUGINS ====================
 
 
-@router.get("/plugins")
+@router.get("/plugins", dependencies=[Depends(require_perm("plugins:read"))])
 async def list_plugins(
     scope: str = Query(default="global"),
     db: AsyncSession = Depends(get_db),
@@ -184,10 +258,12 @@ async def list_plugins(
     ]
 
 
-@router.patch("/plugins/{plugin_name}")
+@router.patch("/plugins/{plugin_name}", dependencies=[Depends(require_perm("plugins:write"))])
 async def update_plugin(
     plugin_name: str,
     body: PluginUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     row = await db.get(PluginConfig, plugin_name)
@@ -205,10 +281,19 @@ async def update_plugin(
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await record_admin_audit(
+        db,
+        principal,
+        action="plugin.update",
+        resource_type="plugin",
+        resource_name=plugin_name,
+        detail=f"enabled={row.enabled}, priority={row.priority}",
+        request=request,
+    )
     return {"ok": True, "name": plugin_name}
 
 
-@router.put("/plugins/{plugin_name}/override")
+@router.put("/plugins/{plugin_name}/override", dependencies=[Depends(require_perm("plugins:write"))])
 async def set_plugin_override(
     plugin_name: str,
     body: PluginOverrideRequest,
@@ -249,14 +334,14 @@ async def set_plugin_override(
     return {"ok": True, "plugin_name": plugin_name, "key_value": body.key_value, "enabled": body.enabled}
 
 
-@router.post("/plugins/cache/clear")
+@router.post("/plugins/cache/clear", dependencies=[Depends(require_perm("plugins:write"))])
 async def clear_response_cache() -> dict[str, Any]:
     await response_cache_plugin.clear_async()
     semantic_cache_plugin.clear()
     return {"ok": True}
 
 
-@router.post("/plugins/reload")
+@router.post("/plugins/reload", dependencies=[Depends(require_perm("plugins:write"))])
 async def reload_external_plugins(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     result = load_external_plugins()
     await plugin_manager.sync_from_db(db)
@@ -338,12 +423,12 @@ async def _load_provider_full(db: AsyncSession, provider_id: int) -> Provider:
     return p
 
 
-@router.get("/providers/presets")
+@router.get("/providers/presets", dependencies=[Depends(require_perm("providers:read"))])
 async def list_provider_presets() -> list[dict[str, Any]]:
     return provider_registry.list_presets()
 
 
-@router.get("/providers")
+@router.get("/providers", dependencies=[Depends(require_perm("providers:read"))])
 async def list_providers(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     result = await db.execute(
         select(Provider)
@@ -353,8 +438,13 @@ async def list_providers(db: AsyncSession = Depends(get_db)) -> list[dict[str, A
     return [_provider_to_dict(p) for p in result.scalars().all()]
 
 
-@router.post("/providers")
-async def create_provider(body: ProviderCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.post("/providers", dependencies=[Depends(require_perm("providers:write"))])
+async def create_provider(
+    body: ProviderCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     adapter = provider_registry.get(body.adapter_type)
     base_url = validate_upstream_base_url(body.base_url.strip() or adapter.preset.default_base_url, body.adapter_type)
 
@@ -393,10 +483,13 @@ async def create_provider(body: ProviderCreateRequest, db: AsyncSession = Depend
         await db.rollback()
         raise HTTPException(status_code=409, detail="同一供应商下存在重复的 API Key 标签") from exc
 
+    await record_admin_audit(
+        db, principal, action="provider.create", resource_type="provider", resource_name=p.name, detail=p.adapter_type, request=request
+    )
     return _provider_to_dict(await _load_provider_full(db, p.id))
 
 
-@router.patch("/providers/{provider_id}")
+@router.patch("/providers/{provider_id}", dependencies=[Depends(require_perm("providers:write"))])
 async def update_provider(
     provider_id: int,
     body: ProviderUpdateRequest,
@@ -419,17 +512,26 @@ async def update_provider(
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.delete("/providers/{provider_id}")
-async def delete_provider(provider_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.delete("/providers/{provider_id}", dependencies=[Depends(require_perm("providers:write"))])
+async def delete_provider(
+    provider_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     p = await db.get(Provider, provider_id)
     if p is None:
         raise HTTPException(status_code=404, detail="供应商不存在")
+    pname = p.name
     await db.delete(p)
     await db.commit()
+    await record_admin_audit(
+        db, principal, action="provider.delete", resource_type="provider", resource_name=pname, request=request
+    )
     return {"ok": True, "deleted_id": provider_id}
 
 
-@router.post("/providers/{provider_id}/test")
+@router.post("/providers/{provider_id}/test", dependencies=[Depends(require_perm("providers:write"))])
 async def test_provider_connection(
     provider_id: int,
     key_id: int | None = Query(default=None),
@@ -452,7 +554,7 @@ async def test_provider_connection(
     }
 
 
-@router.post("/providers/{provider_id}/keys")
+@router.post("/providers/{provider_id}/keys", dependencies=[Depends(require_perm("providers:write"))])
 async def add_provider_key(
     provider_id: int,
     body: ProviderApiKeyInput,
@@ -475,7 +577,7 @@ async def add_provider_key(
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.patch("/providers/{provider_id}/keys/{key_id}")
+@router.patch("/providers/{provider_id}/keys/{key_id}", dependencies=[Depends(require_perm("providers:write"))])
 async def update_provider_key(
     provider_id: int,
     key_id: int,
@@ -498,7 +600,7 @@ async def update_provider_key(
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.delete("/providers/{provider_id}/keys/{key_id}")
+@router.delete("/providers/{provider_id}/keys/{key_id}", dependencies=[Depends(require_perm("providers:write"))])
 async def delete_provider_key(
     provider_id: int,
     key_id: int,
@@ -512,7 +614,7 @@ async def delete_provider_key(
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.post("/providers/{provider_id}/keys/{key_id}/circuit")
+@router.post("/providers/{provider_id}/keys/{key_id}/circuit", dependencies=[Depends(require_perm("providers:write"))])
 async def toggle_provider_key_circuit(
     provider_id: int,
     key_id: int,
@@ -614,7 +716,7 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
     }
 
 
-@router.get("/models")
+@router.get("/models", dependencies=[Depends(require_perm("models:read"))])
 async def list_managed_models(
     provider_id: int | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
@@ -633,9 +735,11 @@ async def list_managed_models(
     return [_model_to_dict(m) for m in result.scalars().all()]
 
 
-@router.post("/models")
+@router.post("/models", dependencies=[Depends(require_perm("models:write"))])
 async def create_managed_model(
     body: ModelCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, body.provider_id)
@@ -677,6 +781,9 @@ async def create_managed_model(
         await db.rollback()
         raise HTTPException(status_code=409, detail=f"该供应商下已存在同名模型: {body.model_name}") from exc
 
+    await record_admin_audit(
+        db, principal, action="model.create", resource_type="model", resource_name=m.model_name, detail=f"provider_id={m.provider_id}", request=request
+    )
     result = await db.execute(
         select(ProviderModel)
         .options(
@@ -688,7 +795,7 @@ async def create_managed_model(
     return _model_to_dict(result.scalar_one())
 
 
-@router.patch("/models/{model_id}")
+@router.patch("/models/{model_id}", dependencies=[Depends(require_perm("models:write"))])
 async def update_managed_model(
     model_id: int,
     body: ModelUpdateRequest,
@@ -745,13 +852,22 @@ async def update_managed_model(
     return _model_to_dict(result.scalar_one())
 
 
-@router.delete("/models/{model_id}")
-async def delete_managed_model(model_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.delete("/models/{model_id}", dependencies=[Depends(require_perm("models:write"))])
+async def delete_managed_model(
+    model_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     m = await db.get(ProviderModel, model_id)
     if m is None:
         raise HTTPException(status_code=404, detail="模型不存在")
+    mname = m.model_name
     await db.delete(m)
     await db.commit()
+    await record_admin_audit(
+        db, principal, action="model.delete", resource_type="model", resource_name=mname, request=request
+    )
     return {"ok": True, "deleted_id": model_id}
 
 
@@ -843,6 +959,7 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         "budget_cny": k.budget_cny,
         "used_cny": round(k.used_cny, 6),
         "active": k.active,
+        "owner_user_id": k.owner_user_id,
         "created_at": k.created_at.isoformat() if k.created_at else None,
     }
     if include_plain:
@@ -865,17 +982,26 @@ async def _load_key_full(db: AsyncSession, key_id: int) -> VirtualKey:
 
 
 @router.get("/keys")
-async def list_keys(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+async def list_keys(
+    principal: AuthPrincipal = Depends(require_perm("apps:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
     result = await db.execute(
         select(VirtualKey)
         .options(selectinload(VirtualKey.model_grants))
         .order_by(desc(VirtualKey.id))
     )
-    return [_key_to_dict(k, include_plain=False) for k in result.scalars().all()]
+    items = [k for k in result.scalars().all() if principal.can_access_app(k)]
+    return [_key_to_dict(k, include_plain=False) for k in items]
 
 
 @router.post("/keys")
-async def create_key(body: VirtualKeyCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def create_key(
+    body: VirtualKeyCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     key_val = f"sk-omni-{secrets.token_hex(6)}"
     k = VirtualKey(
         key_value=key_val,
@@ -887,9 +1013,13 @@ async def create_key(body: VirtualKeyCreateRequest, db: AsyncSession = Depends(g
         budget_cny=body.budget_cny,
         used_cny=0.0,
         active=True,
+        owner_user_id=principal.user_id,
     )
     db.add(k)
     await db.commit()
+    await record_admin_audit(
+        db, principal, action="app.create", resource_type="app", resource_name=k.name, detail=f"budget=¥{k.budget_cny}", request=request
+    )
     return _key_to_dict(await _load_key_full(db, k.id), include_plain=True)
 
 
@@ -897,12 +1027,19 @@ async def create_key(body: VirtualKeyCreateRequest, db: AsyncSession = Depends(g
 async def update_key(
     key_id: int,
     body: VirtualKeyUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
     for field, val in body.model_dump(exclude_none=True).items():
         setattr(k, field, val)
     await db.commit()
+    await record_admin_audit(
+        db, principal, action="app.update", resource_type="app", resource_name=k.name, request=request
+    )
     return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
 
 
@@ -910,9 +1047,13 @@ async def update_key(
 async def update_app_grants(
     key_id: int,
     body: AppGrantsUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:grant")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许授权自己负责的应用")
     k.model_access_mode = body.model_access_mode
 
     # Replace grants atomically (deduplicated by logical model_name)
@@ -945,8 +1086,15 @@ async def update_app_grants(
 
 
 @router.post("/keys/{key_id}/rotate")
-async def rotate_key(key_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def rotate_key(
+    key_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许重置自己负责的应用 Key")
     old_val = k.key_value
     new_val = f"sk-omni-{secrets.token_hex(6)}"
     k.key_value = new_val
@@ -957,10 +1105,26 @@ async def rotate_key(key_id: int, db: AsyncSession = Depends(get_db)) -> dict[st
         ov.key_value = new_val
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await record_admin_audit(
+        db, principal, action="app.rotate_key", resource_type="app", resource_name=k.name, detail="重置应用 App Key", request=request
+    )
     return _key_to_dict(await _load_key_full(db, key_id), include_plain=True)
 
 
 # ==================== LOGS & STATS ====================
+
+
+async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> set[str] | None:
+    if principal.is_super_admin or principal.data_scope == "all":
+        return None
+    all_vks = (await db.execute(select(VirtualKey))).scalars().all()
+    allowed: set[str] = set()
+    for vk in all_vks:
+        if principal.can_access_app(vk):
+            allowed.add(vk.key_value)
+            allowed.add(mask_app_key(vk.key_value))
+            allowed.add(_mask_app_key(vk.key_value))
+    return allowed
 
 
 @router.get("/logs")
@@ -968,9 +1132,15 @@ async def list_logs(
     tag: str = Query(default="all"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    allowed_keys = await _visible_key_filters(db, principal)
+    if allowed_keys is not None and not allowed_keys:
+        return []
     stmt = select(AuditLog).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
+    if allowed_keys is not None:
+        stmt = stmt.where(AuditLog.key_value.in_(allowed_keys))
     if tag and tag != "all":
         stmt = stmt.where(AuditLog.tags.contains(tag))
     result = await db.execute(stmt)
@@ -997,7 +1167,7 @@ async def list_logs(
     ]
 
 
-@router.get("/stats")
+@router.get("/stats", dependencies=[Depends(require_perm("overview:read"))])
 async def get_stats(
     days: int | None = Query(default=None, ge=1, le=365),
     db: AsyncSession = Depends(get_db),
@@ -1147,13 +1317,13 @@ def _alert_to_dict(a: AlertWebhook) -> dict[str, Any]:
     }
 
 
-@router.get("/alerts")
+@router.get("/alerts", dependencies=[Depends(require_perm("overview:read"))])
 async def list_alerts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     rows = (await db.execute(select(AlertWebhook).order_by(desc(AlertWebhook.id)))).scalars().all()
     return [_alert_to_dict(a) for a in rows]
 
 
-@router.post("/alerts")
+@router.post("/alerts", dependencies=[Depends(require_perm("alerts:write"))])
 async def create_alert(body: AlertWebhookCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     if body.channel_type not in {"feishu", "dingtalk", "wecom", "generic"}:
         raise HTTPException(status_code=400, detail="不支持的告警通道类型")
@@ -1178,7 +1348,7 @@ async def create_alert(body: AlertWebhookCreateRequest, db: AsyncSession = Depen
     return _alert_to_dict(a)
 
 
-@router.patch("/alerts/{alert_id}")
+@router.patch("/alerts/{alert_id}", dependencies=[Depends(require_perm("alerts:write"))])
 async def update_alert(
     alert_id: int,
     body: AlertWebhookUpdateRequest,
@@ -1200,7 +1370,7 @@ async def update_alert(
     return _alert_to_dict(a)
 
 
-@router.delete("/alerts/{alert_id}")
+@router.delete("/alerts/{alert_id}", dependencies=[Depends(require_perm("alerts:write"))])
 async def delete_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
@@ -1211,7 +1381,7 @@ async def delete_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dic
     return {"ok": True, "deleted_id": alert_id}
 
 
-@router.post("/alerts/{alert_id}/test")
+@router.post("/alerts/{alert_id}/test", dependencies=[Depends(require_perm("alerts:write"))])
 async def test_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
@@ -1262,13 +1432,13 @@ def _prompt_to_dict(pt: PromptTemplate) -> dict[str, Any]:
     }
 
 
-@router.get("/prompts")
+@router.get("/prompts", dependencies=[Depends(require_perm("prompts:read"))])
 async def list_prompts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     rows = (await db.execute(select(PromptTemplate).order_by(desc(PromptTemplate.id)))).scalars().all()
     return [_prompt_to_dict(r) for r in rows]
 
 
-@router.post("/prompts")
+@router.post("/prompts", dependencies=[Depends(require_perm("prompts:write"))])
 async def create_prompt(body: PromptTemplateCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     if body.inject_mode not in {"prepend", "append", "replace"}:
         raise HTTPException(status_code=400, detail="不支持的注入模式")
@@ -1291,7 +1461,7 @@ async def create_prompt(body: PromptTemplateCreateRequest, db: AsyncSession = De
     return _prompt_to_dict(pt)
 
 
-@router.patch("/prompts/{prompt_id}")
+@router.patch("/prompts/{prompt_id}", dependencies=[Depends(require_perm("prompts:write"))])
 async def update_prompt(
     prompt_id: int,
     body: PromptTemplateUpdateRequest,
@@ -1317,7 +1487,7 @@ async def update_prompt(
     return _prompt_to_dict(pt)
 
 
-@router.delete("/prompts/{prompt_id}")
+@router.delete("/prompts/{prompt_id}", dependencies=[Depends(require_perm("prompts:write"))])
 async def delete_prompt(prompt_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     pt = await db.get(PromptTemplate, prompt_id)
     if pt is None:
@@ -1333,13 +1503,24 @@ async def delete_prompt(prompt_id: int, db: AsyncSession = Depends(get_db)) -> d
 @router.get("/billing/export")
 async def export_billing_csv(
     days: int | None = Query(default=30, ge=1, le=365),
+    principal: AuthPrincipal = Depends(require_perm("billing:export")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    allowed_keys = await _visible_key_filters(db, principal)
     since = (datetime.now(timezone.utc) - timedelta(days=days)) if days else None
     stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(5000)
-    if since is not None:
-        stmt = stmt.where(AuditLog.created_at >= since)
-    rows = (await db.execute(stmt)).scalars().all()
+    if allowed_keys is not None:
+        if not allowed_keys:
+            rows = []
+        else:
+            stmt = stmt.where(AuditLog.key_value.in_(allowed_keys))
+            if since is not None:
+                stmt = stmt.where(AuditLog.created_at >= since)
+            rows = (await db.execute(stmt)).scalars().all()
+    else:
+        if since is not None:
+            stmt = stmt.where(AuditLog.created_at >= since)
+        rows = (await db.execute(stmt)).scalars().all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -1388,50 +1569,229 @@ async def export_billing_csv(
     )
 
 
-# ==================== RBAC ADMIN USERS (SUPER_ADMIN ONLY) ====================
+# ==================== RBAC ROLES, PERMISSIONS & ADMIN USERS ====================
+
+_SAFE_ROLE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+
+
+class RoleCreateRequest(BaseModel):
+    code: str
+    name: str
+    description: str = ""
+    data_scope: str = "all"  # all | own
+    permissions: list[str] = []
+
+
+class RoleUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    data_scope: str | None = None
+    permissions: list[str] | None = None
+
+
+def _role_to_dict(r: Role, member_count: int = 0) -> dict[str, Any]:
+    try:
+        raw_perms = json.loads(r.permissions_json or "[]")
+    except Exception:
+        raw_perms = []
+    return {
+        "id": r.id,
+        "code": r.code,
+        "name": r.name,
+        "description": r.description,
+        "is_system": r.is_system,
+        "data_scope": r.data_scope or "all",
+        "permissions": list(ALL_PERMISSION_CODES) if "*" in raw_perms else expand_permissions(raw_perms),
+        "is_wildcard": "*" in raw_perms,
+        "member_count": member_count,
+        "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+@router.get("/rbac/permissions")
+async def list_permission_catalog() -> list[dict[str, Any]]:
+    return PERMISSION_GROUPS
+
+
+@router.get("/rbac/roles", dependencies=[Depends(require_perm("rbac:manage"))])
+async def list_roles(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    roles = (await db.execute(select(Role).order_by(desc(Role.is_system), Role.id))).scalars().all()
+    counts_rows = (
+        await db.execute(select(AdminUser.role, func.count(AdminUser.id)).group_by(AdminUser.role))
+    ).all()
+    count_map = {str(r[0]): int(r[1]) for r in counts_rows}
+    return [_role_to_dict(r, count_map.get(r.code, 0)) for r in roles]
+
+
+@router.post("/rbac/roles")
+async def create_role(
+    body: RoleCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    code = body.code.strip().lower()
+    if not _SAFE_ROLE_CODE_RE.match(code):
+        raise HTTPException(status_code=400, detail="角色标识仅支持小写字母开头，含小写字母/数字/下划线（2~41位）")
+    if body.data_scope not in {"all", "own"}:
+        raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
+    cleaned_perms = expand_permissions(body.permissions)
+    r = Role(
+        code=code,
+        name=body.name.strip() or code,
+        description=body.description.strip(),
+        is_system=False,
+        data_scope=body.data_scope,
+        permissions_json=json.dumps(cleaned_perms, ensure_ascii=False),
+    )
+    db.add(r)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=f"角色标识已存在: {code}") from exc
+    await db.refresh(r)
+    await record_admin_audit(
+        db,
+        principal,
+        action="role.create",
+        resource_type="role",
+        resource_name=f"{r.name} ({r.code})",
+        detail=f"data_scope={r.data_scope}, perms={len(cleaned_perms)}",
+        request=request,
+    )
+    return _role_to_dict(r, 0)
+
+
+@router.patch("/rbac/roles/{role_id}")
+async def update_role(
+    role_id: int,
+    body: RoleUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    r = await db.get(Role, role_id)
+    if r is None:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    if body.name is not None and body.name.strip():
+        r.name = body.name.strip()
+    if body.description is not None:
+        r.description = body.description.strip()
+    if r.code != "super_admin":
+        if body.data_scope is not None:
+            if body.data_scope not in {"all", "own"}:
+                raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
+            r.data_scope = body.data_scope
+        if body.permissions is not None:
+            cleaned_perms = expand_permissions(body.permissions)
+            r.permissions_json = json.dumps(cleaned_perms, ensure_ascii=False)
+    await db.commit()
+    await db.refresh(r)
+    cnt = (await db.scalar(select(func.count(AdminUser.id)).where(AdminUser.role == r.code))) or 0
+    await record_admin_audit(
+        db,
+        principal,
+        action="role.update",
+        resource_type="role",
+        resource_name=f"{r.name} ({r.code})",
+        detail=f"data_scope={r.data_scope}",
+        request=request,
+    )
+    return _role_to_dict(r, int(cnt))
+
+
+@router.delete("/rbac/roles/{role_id}")
+async def delete_role(
+    role_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    r = await db.get(Role, role_id)
+    if r is None:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    if r.is_system:
+        raise HTTPException(status_code=400, detail="系统预置角色不可删除")
+    bound_cnt = (await db.scalar(select(func.count(AdminUser.id)).where(AdminUser.role == r.code))) or 0
+    if bound_cnt > 0:
+        raise HTTPException(status_code=400, detail=f"该角色下仍有 {bound_cnt} 名成员，请先调整成员角色后再删除")
+    rlabel = f"{r.name} ({r.code})"
+    await db.delete(r)
+    await db.commit()
+    await record_admin_audit(
+        db, principal, action="role.delete", resource_type="role", resource_name=rlabel, request=request
+    )
+    return {"ok": True, "deleted_id": role_id}
 
 
 class AdminUserCreateRequest(BaseModel):
     username: str
+    display_name: str = ""
     password: str
-    role: str = "developer"  # super_admin | developer | auditor
+    role: str = "developer"
+    allowed_app_ids: list[int] = []
 
 
 class AdminUserUpdateRequest(BaseModel):
+    display_name: str | None = None
     password: str | None = None
     role: str | None = None
+    allowed_app_ids: list[int] | None = None
     active: bool | None = None
 
 
-def _admin_user_to_dict(u: AdminUser) -> dict[str, Any]:
+def _admin_user_to_dict(u: AdminUser, role_map: dict[str, Role] | None = None) -> dict[str, Any]:
+    try:
+        app_ids = json.loads(u.allowed_app_ids_json or "[]")
+        if not isinstance(app_ids, list):
+            app_ids = []
+    except Exception:
+        app_ids = []
+    r_obj = (role_map or {}).get(u.role)
     return {
         "id": u.id,
         "username": u.username,
+        "display_name": u.display_name or u.username,
         "role": u.role,
+        "role_name": r_obj.name if r_obj else u.role,
+        "data_scope": (r_obj.data_scope if r_obj else "all") or "all",
+        "allowed_app_ids": [int(x) for x in app_ids if str(x).isdigit()],
         "active": u.active,
+        "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
         "created_at": u.created_at.isoformat() if u.created_at else None,
     }
 
 
-@router.get("/users", dependencies=[Depends(require_super_admin)])
+@router.get("/users", dependencies=[Depends(require_perm("rbac:manage"))])
 async def list_admin_users(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     rows = (await db.execute(select(AdminUser).order_by(AdminUser.id))).scalars().all()
-    return [_admin_user_to_dict(u) for u in rows]
+    roles = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
+    return [_admin_user_to_dict(u, roles) for u in rows]
 
 
-@router.post("/users", dependencies=[Depends(require_super_admin)])
-async def create_admin_user(body: AdminUserCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.post("/users")
+async def create_admin_user(
+    body: AdminUserCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     uname = body.username.strip()
     if len(uname) < 2:
         raise HTTPException(status_code=400, detail="用户名长度不能少于 2 位")
     if len(body.password) < 6:
         raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
-    if body.role not in {"super_admin", "developer", "auditor"}:
-        raise HTTPException(status_code=400, detail="不支持的角色类型（可选 super_admin / developer / auditor）")
+    role_row = (await db.execute(select(Role).where(Role.code == body.role.strip()))).scalar_one_or_none()
+    if role_row is None:
+        raise HTTPException(status_code=400, detail=f"角色不存在: {body.role}")
     u = AdminUser(
         username=uname,
+        display_name=body.display_name.strip() or uname,
         password_hash=hash_password(body.password),
-        role=body.role,
+        role=role_row.code,
+        allowed_app_ids_json=json.dumps(sorted(set(body.allowed_app_ids))),
         active=True,
     )
     db.add(u)
@@ -1441,41 +1801,107 @@ async def create_admin_user(body: AdminUserCreateRequest, db: AsyncSession = Dep
         await db.rollback()
         raise HTTPException(status_code=409, detail=f"用户名已存在: {uname}") from exc
     await db.refresh(u)
-    return _admin_user_to_dict(u)
+    await record_admin_audit(
+        db,
+        principal,
+        action="user.create",
+        resource_type="user",
+        resource_name=u.username,
+        detail=f"role={role_row.name} ({role_row.code}), assigned_apps={len(body.allowed_app_ids)}",
+        request=request,
+    )
+    return _admin_user_to_dict(u, {role_row.code: role_row})
 
 
-@router.patch("/users/{user_id}", dependencies=[Depends(require_super_admin)])
+@router.patch("/users/{user_id}")
 async def update_admin_user(
     user_id: int,
     body: AdminUserUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     u = await db.get(AdminUser, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="成员不存在")
+    changes: list[str] = []
+    if body.display_name is not None:
+        u.display_name = body.display_name.strip() or u.username
     if body.role is not None:
-        if body.role not in {"super_admin", "developer", "auditor"}:
-            raise HTTPException(status_code=400, detail="不支持的角色类型")
-        u.role = body.role
+        role_row = (await db.execute(select(Role).where(Role.code == body.role.strip()))).scalar_one_or_none()
+        if role_row is None:
+            raise HTTPException(status_code=400, detail=f"角色不存在: {body.role}")
+        u.role = role_row.code
+        changes.append(f"role={role_row.code}")
+    if body.allowed_app_ids is not None:
+        u.allowed_app_ids_json = json.dumps(sorted(set(body.allowed_app_ids)))
+        changes.append(f"apps={len(body.allowed_app_ids)}")
     if body.active is not None:
         u.active = body.active
+        changes.append(f"active={body.active}")
     if body.password:
         if len(body.password) < 6:
             raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
         u.password_hash = hash_password(body.password)
+        changes.append("password_reset")
     await db.commit()
     await db.refresh(u)
-    return _admin_user_to_dict(u)
+    roles = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
+    await record_admin_audit(
+        db,
+        principal,
+        action="user.update",
+        resource_type="user",
+        resource_name=u.username,
+        detail=", ".join(changes) or "更新成员资料",
+        request=request,
+    )
+    return _admin_user_to_dict(u, roles)
 
 
-@router.delete("/users/{user_id}", dependencies=[Depends(require_super_admin)])
-async def delete_admin_user(user_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.delete("/users/{user_id}")
+async def delete_admin_user(
+    user_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     u = await db.get(AdminUser, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="成员不存在")
+    uname = u.username
     await db.delete(u)
     await db.commit()
+    await record_admin_audit(
+        db, principal, action="user.delete", resource_type="user", resource_name=uname, request=request
+    )
     return {"ok": True, "deleted_id": user_id}
+
+
+@router.get("/admin-audit-logs", dependencies=[Depends(require_perm("admin_audit:read"))])
+async def list_admin_audit_logs(
+    resource_type: str = Query(default="all"),
+    limit: int = Query(default=100, ge=1, le=300),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(limit)
+    if resource_type and resource_type != "all":
+        stmt = stmt.where(AdminAuditLog.resource_type == resource_type)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "actor_username": r.actor_username,
+            "actor_role": r.actor_role,
+            "action": r.action,
+            "resource_type": r.resource_type,
+            "resource_name": r.resource_name,
+            "detail": r.detail,
+            "client_ip": r.client_ip,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 # ==================== EXTERNAL PLUGIN SOURCE EDITOR (plugins_ext/*.py) ====================
@@ -1487,7 +1913,7 @@ class ExternalPluginSourceRequest(BaseModel):
     code: str
 
 
-@router.get("/plugins/external-files", dependencies=[Depends(require_super_admin)])
+@router.get("/plugins/external-files", dependencies=[Depends(require_perm("plugins:ide"))])
 async def list_external_plugin_files() -> list[dict[str, Any]]:
     target_dir = resolve_plugins_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1505,10 +1931,12 @@ async def list_external_plugin_files() -> list[dict[str, Any]]:
     return files
 
 
-@router.put("/plugins/external-files/{filename}", dependencies=[Depends(require_super_admin)])
+@router.put("/plugins/external-files/{filename}")
 async def save_external_plugin_file(
     filename: str,
     body: ExternalPluginSourceRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("plugins:ide")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
@@ -1525,12 +1953,17 @@ async def save_external_plugin_file(
 
     reload_res = load_external_plugins()
     await plugin_manager.sync_from_db(db)
+    await record_admin_audit(
+        db, principal, action="plugin_ide.save", resource_type="plugin", resource_name=filename, request=request
+    )
     return {"ok": True, "filename": filename, "reload": reload_res}
 
 
-@router.delete("/plugins/external-files/{filename}", dependencies=[Depends(require_super_admin)])
+@router.delete("/plugins/external-files/{filename}")
 async def delete_external_plugin_file(
     filename: str,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("plugins:ide")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
@@ -1542,4 +1975,7 @@ async def delete_external_plugin_file(
     target_file.unlink()
     reload_res = load_external_plugins()
     await plugin_manager.sync_from_db(db)
+    await record_admin_audit(
+        db, principal, action="plugin_ide.delete", resource_type="plugin", resource_name=filename, request=request
+    )
     return {"ok": True, "deleted": filename, "reload": reload_res}

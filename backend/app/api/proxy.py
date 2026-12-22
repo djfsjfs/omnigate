@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.errors import build_error_payload, build_openai_error_response
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
-from app.core.security import require_admin_auth
+from app.core.security import AuthPrincipal, require_perm
 from app.core.providers import provider_registry
 from app.core.upstream import (
     UpstreamError,
@@ -295,13 +295,17 @@ async def _build_playground_ctx(
     db: AsyncSession,
     *,
     stream: bool,
+    principal: AuthPrincipal | None = None,
 ) -> PluginContext:
     resolved_api_key = req.api_key
     if req.app_id is not None and not resolved_api_key:
+        from fastapi import HTTPException
         from app.db.models import VirtualKey
 
         vk = await db.get(VirtualKey, req.app_id)
         if vk is not None:
+            if principal is not None and not principal.can_access_app(vk):
+                raise HTTPException(status_code=403, detail="权限不足：当前角色数据范围不允许使用该应用发起调试")
             resolved_api_key = vk.key_value
 
     messages = (
@@ -356,12 +360,13 @@ def _playground_response_headers(ctx: PluginContext, content_type: str = "applic
     return headers
 
 
-@router.post("/api/playground/chat", dependencies=[Depends(require_admin_auth)])
+@router.post("/api/playground/chat")
 async def playground_chat(
     req: PlaygroundChatRequest,
+    principal: AuthPrincipal = Depends(require_perm("tester:use")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    ctx = await _build_playground_ctx(req, db, stream=False)
+    ctx = await _build_playground_ctx(req, db, stream=False, principal=principal)
     created_ts = int(time.time())
 
     try:
@@ -477,12 +482,13 @@ async def playground_chat(
     }
 
 
-@router.post("/api/playground/stream", dependencies=[Depends(require_admin_auth)])
+@router.post("/api/playground/stream")
 async def playground_stream(
     req: PlaygroundChatRequest,
+    principal: AuthPrincipal = Depends(require_perm("tester:use")),
     db: AsyncSession = Depends(get_db),
 ):
-    ctx = await _build_playground_ctx(req, db, stream=True)
+    ctx = await _build_playground_ctx(req, db, stream=True, principal=principal)
     created_ts = int(time.time())
 
     async def sse_gen() -> AsyncGenerator[str, None]:

@@ -211,11 +211,53 @@ export interface AuditLogItem {
   created_at: string | null
 }
 
+export interface PermissionItem {
+  code: string
+  label: string
+  description: string
+}
+
+export interface PermissionGroup {
+  group: string
+  items: PermissionItem[]
+}
+
+export interface RoleItem {
+  id: number
+  code: string
+  name: string
+  description: string
+  is_system: boolean
+  data_scope: 'all' | 'own'
+  permissions: string[]
+  is_wildcard: boolean
+  member_count: number
+  updated_at: string | null
+  created_at: string | null
+}
+
 export interface AdminUserItem {
   id: number
   username: string
-  role: 'super_admin' | 'developer' | 'auditor'
+  display_name: string
+  role: string
+  role_name: string
+  data_scope: 'all' | 'own'
+  allowed_app_ids: number[]
   active: boolean
+  last_login_at: string | null
+  created_at: string | null
+}
+
+export interface AdminAuditLogItem {
+  id: number
+  actor_username: string
+  actor_role: string
+  action: string
+  resource_type: string
+  resource_name: string
+  detail: string
+  client_ip: string
   created_at: string | null
 }
 
@@ -317,11 +359,39 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHealth: () => req<{ status: string; service: string; storage_backend?: string }>('/health'),
   getAuthStatus: () =>
-    req<{ auth_enabled: boolean; authenticated: boolean; user: string | null; role?: string | null }>('/api/auth/status'),
+    req<{
+      auth_enabled: boolean
+      authenticated: boolean
+      user: string | null
+      display_name?: string
+      role?: string | null
+      role_name?: string
+      data_scope?: 'all' | 'own'
+      permissions?: string[]
+      is_super_admin?: boolean
+      is_env_root?: boolean
+    }>('/api/auth/status'),
   login: (username: string, password: string) =>
-    req<{ access_token: string; token_type: string; expires_in: number; user: string; role?: string }>('/api/auth/login', {
+    req<{
+      access_token: string
+      token_type: string
+      expires_in: number
+      user: string
+      display_name?: string
+      role?: string
+      role_name?: string
+      data_scope?: 'all' | 'own'
+      permissions?: string[]
+      is_super_admin?: boolean
+      is_env_root?: boolean
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
+    }),
+  changePassword: (old_password: string, new_password: string) =>
+    req<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ old_password, new_password }),
     }),
   getPlugins: (scope = 'global') => req<PluginItem[]>(`/api/plugins?scope=${encodeURIComponent(scope)}`),
   updatePlugin: (
@@ -413,12 +483,27 @@ export const api = {
     req<PromptTemplateItem>(`/api/prompts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deletePrompt: (id: number) => req(`/api/prompts/${id}`, { method: 'DELETE' }),
 
+  getPermissionCatalog: () => req<PermissionGroup[]>('/api/rbac/permissions'),
+  getRoles: () => req<RoleItem[]>('/api/rbac/roles'),
+  createRole: (body: { code: string; name: string; description: string; data_scope: 'all' | 'own'; permissions: string[] }) =>
+    req<RoleItem>('/api/rbac/roles', { method: 'POST', body: JSON.stringify(body) }),
+  updateRole: (
+    id: number,
+    body: Partial<{ name: string; description: string; data_scope: 'all' | 'own'; permissions: string[] }>
+  ) => req<RoleItem>(`/api/rbac/roles/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteRole: (id: number) => req(`/api/rbac/roles/${id}`, { method: 'DELETE' }),
+
   getUsers: () => req<AdminUserItem[]>('/api/users'),
-  createUser: (body: { username: string; password: string; role: string }) =>
+  createUser: (body: { username: string; display_name?: string; password: string; role: string; allowed_app_ids?: number[] }) =>
     req<AdminUserItem>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
-  updateUser: (id: number, body: Partial<{ password: string; role: string; active: boolean }>) =>
-    req<AdminUserItem>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  updateUser: (
+    id: number,
+    body: Partial<{ display_name: string; password: string; role: string; allowed_app_ids: number[]; active: boolean }>
+  ) => req<AdminUserItem>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteUser: (id: number) => req(`/api/users/${id}`, { method: 'DELETE' }),
+
+  getAdminAuditLogs: (resourceType = 'all') =>
+    req<AdminAuditLogItem[]>(`/api/admin-audit-logs?resource_type=${encodeURIComponent(resourceType)}`),
 
   getExternalPluginFiles: () => req<ExternalPluginFileItem[]>('/api/plugins/external-files'),
   saveExternalPluginFile: (filename: string, code: string) =>

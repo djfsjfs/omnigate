@@ -127,6 +127,7 @@ class VirtualKey(Base):
     budget_cny: Mapped[float] = mapped_column(Float, default=50.0)
     used_cny: Mapped[float] = mapped_column(Float, default=0.0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     model_grants: Mapped[list["AppModelGrant"]] = relationship(
@@ -242,14 +243,49 @@ class PromptTemplate(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class Role(Base):
+    """自定义与系统预置角色（权限点矩阵 + 数据范围）"""
+
+    __tablename__ = "roles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(48), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
+    data_scope: Mapped[str] = mapped_column(String(16), default="all")  # all | own
+    permissions_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class AdminUser(Base):
-    """控制台多角色管理成员（super_admin | developer | auditor）"""
+    """控制台多角色管理成员（绑定角色 + 可选指定负责应用范围）"""
 
     __tablename__ = "admin_users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(80), default="")
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(24), default="developer")  # super_admin | developer | auditor
+    role: Mapped[str] = mapped_column(String(48), default="developer", index=True)  # references Role.code
+    allowed_app_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AdminAuditLog(Base):
+    """控制台管理操作审计日志（记录配置变更、角色权限修改与成员管理）"""
+
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    actor_username: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    actor_role: Mapped[str] = mapped_column(String(48), default="")
+    action: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    resource_type: Mapped[str] = mapped_column(String(48), index=True, nullable=False)
+    resource_name: Mapped[str] = mapped_column(String(160), default="")
+    detail: Mapped[str] = mapped_column(String(512), default="")
+    client_ip: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

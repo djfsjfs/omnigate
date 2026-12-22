@@ -1514,3 +1514,169 @@ async def test_cross_model_fallback_rbac_auditor_billing_csv_and_plugin_ide():
             assert (await client.delete(f"/api/users/{uid}", headers=admin_hdr)).status_code == 200
     finally:
         settings.omnigate_admin_auth_enabled = prev_auth
+
+
+@pytest.mark.asyncio
+async def test_rbac_custom_roles_data_scope_live_reload_and_admin_audit():
+    """Verify full RBAC: custom roles, permission matrix, live reload, own data_scope isolation, password change, and admin audit logs."""
+    from app.config import settings
+
+    prev_auth = settings.omnigate_admin_auth_enabled
+    settings.omnigate_admin_auth_enabled = True
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_admin = await client.post(
+                "/api/auth/login",
+                json={"username": settings.omnigate_admin_user, "password": settings.omnigate_admin_password},
+            )
+            assert r_admin.status_code == 200
+            admin_hdr = {"Authorization": f"Bearer {r_admin.json()['access_token']}"}
+
+            # 1. Permission catalog & 4 seeded system roles
+            r_perms = await client.get("/api/rbac/permissions", headers=admin_hdr)
+            assert r_perms.status_code == 200
+            assert len(r_perms.json()) == 5
+
+            r_roles = await client.get("/api/rbac/roles", headers=admin_hdr)
+            assert r_roles.status_code == 200
+            roles_by_code = {r["code"]: r for r in r_roles.json()}
+            for code in ("super_admin", "ops_engineer", "developer", "auditor"):
+                assert code in roles_by_code
+
+            # System role cannot be deleted
+            assert (await client.delete(f"/api/rbac/roles/{roles_by_code['auditor']['id']}", headers=admin_hdr)).status_code == 400
+
+            # 2. Custom role 'finance_only' + live permission reload
+            r_cr = await client.post(
+                "/api/rbac/roles",
+                headers=admin_hdr,
+                json={
+                    "code": "finance_only",
+                    "name": "财务对账专员",
+                    "description": "仅看大盘与导出账单",
+                    "data_scope": "all",
+                    "permissions": ["overview:read", "billing:export"],
+                },
+            )
+            assert r_cr.status_code == 200
+            fin_role_id = r_cr.json()["id"]
+
+            r_fin_u = await client.post(
+                "/api/users",
+                headers=admin_hdr,
+                json={
+                    "username": "fin_user",
+                    "display_name": "财务小李",
+                    "password": "fin_pass_123",
+                    "role": "finance_only",
+                },
+            )
+            assert r_fin_u.status_code == 200
+            fin_uid = r_fin_u.json()["id"]
+
+            # Role with bound members cannot be deleted
+            assert (await client.delete(f"/api/rbac/roles/{fin_role_id}", headers=admin_hdr)).status_code == 400
+
+            r_fin_login = await client.post(
+                "/api/auth/login", json={"username": "fin_user", "password": "fin_pass_123"}
+            )
+            assert r_fin_login.status_code == 200
+            fin_hdr = {"Authorization": f"Bearer {r_fin_login.json()['access_token']}"}
+
+            assert (await client.get("/api/stats", headers=fin_hdr)).status_code == 200
+            assert (await client.get("/api/billing/export?days=7", headers=fin_hdr)).status_code == 200
+            assert (await client.get("/api/providers", headers=fin_hdr)).status_code == 403
+            assert (await client.post("/api/keys", headers=fin_hdr, json={"name": "Blocked", "budget_cny": 1})).status_code == 403
+
+            # Live permission update on existing JWT without re-login!
+            r_upd_role = await client.patch(
+                f"/api/rbac/roles/{fin_role_id}",
+                headers=admin_hdr,
+                json={"permissions": ["overview:read", "billing:export", "providers:read"]},
+            )
+            assert r_upd_role.status_code == 200
+            assert (await client.get("/api/providers", headers=fin_hdr)).status_code == 200
+
+            # 3. Data Scope = 'own' isolation for 'developer' role
+            app_a = (await client.post("/api/keys", headers=admin_hdr, json={"name": "Scope App A", "budget_cny": 10})).json()
+            app_b = (await client.post("/api/keys", headers=admin_hdr, json={"name": "Scope App B", "budget_cny": 10})).json()
+
+            r_dev_u = await client.post(
+                "/api/users",
+                headers=admin_hdr,
+                json={
+                    "username": "dev_scope_user",
+                    "display_name": "研发小王",
+                    "password": "dev_pass_123",
+                    "role": "developer",
+                    "allowed_app_ids": [app_a["id"]],
+                },
+            )
+            assert r_dev_u.status_code == 200
+            dev_uid = r_dev_u.json()["id"]
+
+            r_dev_login = await client.post(
+                "/api/auth/login", json={"username": "dev_scope_user", "password": "dev_pass_123"}
+            )
+            assert r_dev_login.status_code == 200
+            assert r_dev_login.json()["data_scope"] == "own"
+            dev_hdr = {"Authorization": f"Bearer {r_dev_login.json()['access_token']}"}
+
+            visible_ids = {k["id"] for k in (await client.get("/api/keys", headers=dev_hdr)).json()}
+            assert app_a["id"] in visible_ids
+            assert app_b["id"] not in visible_ids
+
+            # Cannot mutate or debug unauthorized App B
+            assert (await client.patch(f"/api/keys/{app_b['id']}", headers=dev_hdr, json={"budget_cny": 99})).status_code == 403
+            assert (
+                await client.post(
+                    "/api/playground/chat",
+                    headers=dev_hdr,
+                    json={"app_id": app_b["id"], "model": "chat-fast", "prompt": "hi"},
+                )
+            ).status_code == 403
+            # Can debug assigned App A
+            assert (
+                await client.post(
+                    "/api/playground/chat",
+                    headers=dev_hdr,
+                    json={"app_id": app_a["id"], "model": "chat-fast", "prompt": "hi from allowed app"},
+                )
+            ).status_code == 200
+
+            # Creating own app automatically assigns owner_user_id and makes it visible
+            r_dev_own = await client.post(
+                "/api/keys", headers=dev_hdr, json={"name": "Dev Owned App", "budget_cny": 5}
+            )
+            assert r_dev_own.status_code == 200
+            own_app_id = r_dev_own.json()["id"]
+            assert r_dev_own.json()["owner_user_id"] == dev_uid
+            visible_after = {k["id"] for k in (await client.get("/api/keys", headers=dev_hdr)).json()}
+            assert own_app_id in visible_after and app_a["id"] in visible_after and app_b["id"] not in visible_after
+
+            # 4. Self-service password change
+            r_cp = await client.post(
+                "/api/auth/change-password",
+                headers=dev_hdr,
+                json={"old_password": "dev_pass_123", "new_password": "dev_new_pass_456"},
+            )
+            assert r_cp.status_code == 200
+            assert (
+                await client.post("/api/auth/login", json={"username": "dev_scope_user", "password": "dev_pass_123"})
+            ).status_code == 401
+            assert (
+                await client.post("/api/auth/login", json={"username": "dev_scope_user", "password": "dev_new_pass_456"})
+            ).status_code == 200
+
+            # 5. Admin operation audit logs captured all mutations
+            r_audit = await client.get("/api/admin-audit-logs?limit=50", headers=admin_hdr)
+            assert r_audit.status_code == 200
+            actions = {item["action"] for item in r_audit.json()}
+            assert {"role.create", "role.update", "user.create", "auth.change_password"}.issubset(actions)
+
+            # Cleanup
+            assert (await client.delete(f"/api/users/{fin_uid}", headers=admin_hdr)).status_code == 200
+            assert (await client.delete(f"/api/users/{dev_uid}", headers=admin_hdr)).status_code == 200
+            assert (await client.delete(f"/api/rbac/roles/{fin_role_id}", headers=admin_hdr)).status_code == 200
+    finally:
+        settings.omnigate_admin_auth_enabled = prev_auth

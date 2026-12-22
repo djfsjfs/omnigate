@@ -37,6 +37,21 @@ async def init_db() -> None:
                 await conn.execute(
                     text("ALTER TABLE virtual_keys ADD COLUMN model_access_mode VARCHAR(16) DEFAULT 'all'")
                 )
+            if "owner_user_id" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN owner_user_id INTEGER")
+                )
+
+            au_cols_res = await conn.execute(text("PRAGMA table_info(admin_users)"))
+            au_cols = {row[1] for row in au_cols_res.fetchall()}
+            if au_cols:
+                if "display_name" not in au_cols:
+                    await conn.execute(text("ALTER TABLE admin_users ADD COLUMN display_name VARCHAR(80) DEFAULT ''"))
+                if "allowed_app_ids_json" not in au_cols:
+                    await conn.execute(text("ALTER TABLE admin_users ADD COLUMN allowed_app_ids_json TEXT DEFAULT '[]'"))
+                if "last_login_at" not in au_cols:
+                    await conn.execute(text("ALTER TABLE admin_users ADD COLUMN last_login_at DATETIME"))
+
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS ix_audit_logs_status_created ON audit_logs (status_code, created_at)")
             )
