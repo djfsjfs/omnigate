@@ -3088,25 +3088,32 @@ onUnmounted(() => {
     正在校验控制台会话...
   </div>
   <div v-else-if="authEnabled && !isAuthenticated" class="og-login-bg min-h-screen flex items-center justify-center p-4">
-    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-sm p-6 space-y-5 shadow-xl text-xs">
+    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-[400px] overflow-hidden text-xs">
+      <div class="h-1 w-full bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-500" />
+      <div class="p-6 space-y-5">
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2.5">
-          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center font-bold text-sm shadow-sm">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center font-bold text-sm shadow-sm">
             OG
           </div>
           <div>
-            <div class="font-semibold text-base">OmniGate 控制台</div>
-            <div class="og-muted">插件化 AI 代理网关</div>
+            <div class="font-semibold text-base tracking-tight">OmniGate 控制台</div>
+            <div class="og-muted">插件化 AI 模型代理网关</div>
           </div>
         </div>
-        <button @click="toggleTheme" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
-          {{ theme === 'light' ? '🌙' : '☀️' }}
+        <button
+          @click="toggleTheme"
+          class="og-icon-btn border og-border"
+          :title="theme === 'light' ? '切换暗色主题' : '切换亮色主题'"
+        >
+          <svg v-if="theme === 'light'" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg v-else class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
       </div>
 
       <form @submit.prevent="submitAdminLogin" class="space-y-3.5">
         <div>
-          <label class="block og-muted mb-1">管理员账号</label>
+          <label class="block og-muted mb-1.5 font-medium">管理员账号</label>
           <input
             v-model="loginForm.username"
             autocomplete="username"
@@ -3115,22 +3122,23 @@ onUnmounted(() => {
           />
         </div>
         <div>
-          <label class="block og-muted mb-1">登录密码</label>
+          <label class="block og-muted mb-1.5 font-medium">登录密码</label>
           <div class="relative">
             <input
               v-model="loginForm.password"
               :type="showLoginPassword ? 'text' : 'password'"
               autocomplete="current-password"
               placeholder="请输入密码"
-              class="og-input w-full border rounded-lg pl-3 pr-10 py-2"
+              class="og-input w-full border rounded-lg pl-3 pr-9 py-2"
             />
             <button
               type="button"
               @click="showLoginPassword = !showLoginPassword"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 og-muted hover:opacity-80 cursor-pointer text-[11px]"
+              class="og-icon-btn absolute right-1 top-1/2 -translate-y-1/2"
               :title="showLoginPassword ? '隐藏密码' : '显示密码'"
             >
-              {{ showLoginPassword ? '隐藏' : '显示' }}
+              <svg v-if="!showLoginPassword" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg v-else class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
             </button>
           </div>
         </div>
@@ -3140,14 +3148,14 @@ onUnmounted(() => {
         <button
           type="submit"
           :disabled="loginLoading"
-          class="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium cursor-pointer transition"
+          class="og-btn-primary w-full py-2.5 rounded-lg disabled:opacity-50 font-medium cursor-pointer"
         >
           {{ loginLoading ? '登录中...' : '登录控制台' }}
         </button>
       </form>
 
-      <div class="og-surface border rounded-lg px-3 py-2 og-muted flex items-center justify-between gap-2">
-        <span>默认：<span class="font-mono">admin / omnigate123</span></span>
+      <div class="og-surface border rounded-xl px-3.5 py-2.5 og-muted flex items-center justify-between gap-2">
+        <span>默认账号：<span class="font-mono">admin / omnigate123</span></span>
         <button
           type="button"
           @click="loginForm.username = 'admin'; loginForm.password = 'omnigate123'"
@@ -3156,6 +3164,7 @@ onUnmounted(() => {
         >
           一键填入
         </button>
+      </div>
       </div>
     </div>
   </div>
@@ -3175,10 +3184,11 @@ onUnmounted(() => {
         </div>
         <button
           @click="toggleTheme"
-          class="og-btn-ghost px-2 py-1 rounded-lg border text-xs font-medium shrink-0 cursor-pointer"
+          class="og-icon-btn border og-border shrink-0"
           :title="theme === 'light' ? '切换暗色主题' : '切换亮色主题'"
         >
-          {{ theme === 'light' ? '🌙' : '☀️' }}
+          <svg v-if="theme === 'light'" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg v-else class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
       </div>
 
@@ -3279,26 +3289,42 @@ onUnmounted(() => {
     </aside>
 
     <!-- Main -->
-    <main class="flex-1 min-w-0 p-4 lg:p-6 space-y-5">
-      <!-- Semantic Toast Notification -->
+    <main class="flex-1 min-w-0 p-4 lg:p-6">
+      <div class="max-w-[1440px] mx-auto space-y-5">
+      <!-- Elevated Opaque Semantic Toast Notification -->
       <div
         v-if="toast"
-        :class="
-          toast.tone === 'error'
-            ? 'og-badge-danger'
-            : toast.tone === 'warn'
-              ? 'og-badge-warn'
-              : toast.tone === 'success'
-                ? 'og-badge-success'
-                : 'og-badge-accent'
-        "
-        class="og-toast fixed top-4 right-4 z-50 px-3.5 py-2.5 rounded-xl text-xs font-medium shadow-lg max-w-md flex items-center gap-2.5 backdrop-blur-sm"
+        :style="{
+          borderLeftWidth: '3px',
+          borderLeftColor:
+            toast.tone === 'error'
+              ? 'var(--og-danger-text)'
+              : toast.tone === 'warn'
+                ? 'var(--og-warn-text)'
+                : toast.tone === 'success'
+                  ? 'var(--og-success-text)'
+                  : 'var(--og-accent)',
+        }"
+        class="og-toast-card fixed top-4 right-4 z-50 pl-3 pr-2.5 py-2.5 rounded-xl text-xs font-medium max-w-md flex items-center gap-2.5"
       >
-        <span class="text-sm leading-none shrink-0">
+        <span
+          :class="
+            toast.tone === 'error'
+              ? 'og-badge-danger'
+              : toast.tone === 'warn'
+                ? 'og-badge-warn'
+                : toast.tone === 'success'
+                  ? 'og-badge-success'
+                  : 'og-badge-accent'
+          "
+          class="w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0"
+        >
           {{ toast.tone === 'error' ? '✕' : toast.tone === 'warn' ? '!' : toast.tone === 'success' ? '✓' : 'i' }}
         </span>
         <span class="leading-relaxed">{{ toast.message }}</span>
-        <button @click="dismissToast" class="opacity-65 hover:opacity-100 ml-1 cursor-pointer shrink-0">✕</button>
+        <button @click="dismissToast" class="og-icon-btn shrink-0">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
 
       <!-- Initial Loading Skeleton -->
@@ -3313,12 +3339,13 @@ onUnmounted(() => {
       </div>
 
       <!-- ==================== TAB 1: PROVIDERS (ONLY PROVIDERS + FAILOVER KEYS) ==================== -->
-      <section v-if="initialLoaded && activeTab === 'providers'" class="space-y-4">
+      <section v-if="initialLoaded && activeTab === 'providers'" class="og-section space-y-4">
         <div class="flex items-center justify-between gap-3">
-          <h1 class="text-lg font-semibold">供应商管理</h1>
+          <h1 class="text-lg font-semibold tracking-tight">供应商管理</h1>
           <button
+            v-if="can('providers:write')"
             @click="openCreateProvider('aliyun_dashscope')"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
           >
             + 新增供应商
           </button>
@@ -3327,11 +3354,15 @@ onUnmounted(() => {
         <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
           <!-- Left: Provider List with Search -->
           <div class="xl:col-span-4 space-y-2.5 text-xs">
-            <input
-              v-model="providerSearchQuery"
-              placeholder="搜索供应商名称 / 协议..."
-              class="og-input w-full border rounded-lg px-3 py-2"
-            />
+            <div class="og-search-box">
+              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                v-model="providerSearchQuery"
+                placeholder="搜索供应商名称 / 协议..."
+                class="og-input w-full border rounded-lg py-2"
+              />
+              <button v-if="providerSearchQuery" @click="providerSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+            </div>
             <div v-if="!filteredProviders.length" class="og-card border rounded-xl py-8 text-center og-muted">
               未找到匹配的供应商
             </div>
@@ -3339,9 +3370,8 @@ onUnmounted(() => {
               v-for="p in filteredProviders"
               :key="p.id"
               @click="selectedProviderId = p.id"
-              :style="selectedProvider?.id === p.id ? 'border-color: var(--og-accent); box-shadow: inset 3px 0 0 var(--og-accent)' : ''"
-              :class="[selectedProvider?.id === p.id ? 'og-nav-active' : 'og-card hover:opacity-95', p.enabled ? '' : 'opacity-65']"
-              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition shadow-xs"
+              :class="[selectedProvider?.id === p.id ? 'og-card-selected' : 'og-card og-row-hover', p.enabled ? '' : 'opacity-65']"
+              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition"
             >
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
@@ -3480,11 +3510,11 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== TAB 2: STANDALONE MODEL MANAGEMENT ==================== -->
-      <section v-if="activeTab === 'models' && modelPageMode === 'list'" class="space-y-4">
+      <section v-if="activeTab === 'models' && modelPageMode === 'list'" class="og-section space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2.5">
-            <h1 class="text-lg font-semibold">模型管理</h1>
-            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted">
+            <h1 class="text-lg font-semibold tracking-tight">模型管理</h1>
+            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
               {{ filteredModels.length }} 个模型 · {{ routableModelCount }} 就绪
             </span>
           </div>
@@ -3504,11 +3534,15 @@ onUnmounted(() => {
                 {{ st.label }}
               </button>
             </div>
-            <input
-              v-model="modelSearchQuery"
-              placeholder="搜索模型名 / 供应商..."
-              class="og-input border rounded-lg px-3 py-1.5 w-44"
-            />
+            <div class="og-search-box w-48">
+              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                v-model="modelSearchQuery"
+                placeholder="搜索模型名 / 供应商..."
+                class="og-input border rounded-lg py-1.5 w-full"
+              />
+              <button v-if="modelSearchQuery" @click="modelSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+            </div>
             <select v-model="modelFilterProviderId" class="og-input border rounded-lg px-3 py-1.5 cursor-pointer">
               <option value="all">全部供应商 ({{ managedModels.length }})</option>
               <option v-for="p in providers" :key="p.id" :value="p.id">
@@ -3523,8 +3557,9 @@ onUnmounted(() => {
               重置
             </button>
             <button
+              v-if="can('models:write')"
               @click="openCreateModel()"
-              class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+              class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
             >
               + 新增模型
             </button>
@@ -3720,7 +3755,7 @@ onUnmounted(() => {
           </div>
           <button
             @click="saveManagedModel"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
           >
             保存模型
           </button>
@@ -4056,11 +4091,11 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== TAB 3: POLICY CENTER (CARD WALL + DRAWER) ==================== -->
-      <section v-if="activeTab === 'plugins'" class="space-y-5">
+      <section v-if="activeTab === 'plugins'" class="og-section space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2.5 flex-wrap">
-            <h1 class="text-lg font-semibold">策略中心</h1>
-            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted">
+            <h1 class="text-lg font-semibold tracking-tight">策略中心</h1>
+            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
               已启用 {{ enabledPluginCount }} / {{ plugins.length }}
             </span>
             <button
@@ -4071,11 +4106,15 @@ onUnmounted(() => {
             </button>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <input
-              v-model="pluginSearchQuery"
-              placeholder="搜索策略名称 / 描述..."
-              class="og-input border rounded-lg px-3 py-1.5 w-44"
-            />
+            <div class="og-search-box w-48">
+              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                v-model="pluginSearchQuery"
+                placeholder="搜索策略名称 / 描述..."
+                class="og-input border rounded-lg py-1.5 w-full"
+              />
+              <button v-if="pluginSearchQuery" @click="pluginSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+            </div>
             <div class="flex p-0.5 rounded-lg og-surface border">
               <button
                 v-for="pst in [
@@ -4242,7 +4281,7 @@ onUnmounted(() => {
       <div
         v-if="showPluginDrawer && selectedPlugin"
         @click.self="showPluginDrawer = false"
-        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
       >
         <div class="og-drawer-panel og-card w-full max-w-md h-full border-l shadow-2xl flex flex-col">
           <!-- Drawer Header -->
@@ -4268,7 +4307,7 @@ onUnmounted(() => {
                   </div>
                 </div>
               </div>
-              <button @click="showPluginDrawer = false" class="og-muted hover:opacity-75 text-sm px-1 cursor-pointer">✕</button>
+              <button @click="showPluginDrawer = false" class="og-icon-btn">✕</button>
             </div>
             <p class="og-muted leading-relaxed">{{ selectedPlugin.description }}</p>
           </div>
@@ -4496,7 +4535,7 @@ onUnmounted(() => {
             </button>
             <button
               @click="savePluginConfig"
-              class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+              class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
             >
               保存配置
             </button>
@@ -4505,17 +4544,18 @@ onUnmounted(() => {
       </div>
 
       <!-- ==================== TAB 3B: PROMPT HUB ==================== -->
-      <section v-if="activeTab === 'prompts'" class="space-y-4 text-xs">
+      <section v-if="activeTab === 'prompts'" class="og-section space-y-4 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2.5">
-            <h1 class="text-lg font-semibold">Prompt 模板中心</h1>
+            <h1 class="text-lg font-semibold tracking-tight">Prompt 模板中心</h1>
             <span class="og-surface border px-2 py-0.5 rounded-full font-mono og-muted">
               {{ promptTemplates.length }} 个模板 · 优先级：应用 &gt; 模型 &gt; 全局
             </span>
           </div>
           <button
+            v-if="can('prompts:write')"
             @click="openCreatePromptModal"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
           >
             + 新增模板
           </button>
@@ -5197,9 +5237,9 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== TAB 5: OVERVIEW ==================== -->
-      <section v-if="activeTab === 'overview'" class="space-y-4">
+      <section v-if="activeTab === 'overview'" class="og-section space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h1 class="text-lg font-semibold">代理网关监控大盘</h1>
+          <h1 class="text-lg font-semibold tracking-tight">代理网关监控大盘</h1>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button
               v-if="can('billing:export')"
@@ -5223,44 +5263,52 @@ onUnmounted(() => {
             </a>
           </div>
         </div>
-        <div v-if="stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+        <div v-if="stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
+          <div class="og-kpi-card border rounded-xl p-4 space-y-1.5">
             <div class="flex items-center justify-between">
               <span class="og-muted font-medium">累计请求总数</span>
-              <span class="og-badge-accent w-7 h-7 rounded-lg flex items-center justify-center text-xs">↗</span>
+              <span class="og-badge-accent w-8 h-8 rounded-lg flex items-center justify-center">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+              </span>
             </div>
-            <div class="text-2xl font-bold font-mono og-tabular">{{ stats.total_requests }}</div>
+            <div class="text-2xl font-bold font-mono tracking-tight og-tabular">{{ stats.total_requests }}</div>
             <div style="color: var(--og-success-text)">成功率 {{ stats.success_rate }}%（兜底 {{ stats.fallback_count }} 次）</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+          <div class="og-kpi-card border rounded-xl p-4 space-y-1.5">
             <div class="flex items-center justify-between">
               <span class="og-muted font-medium">平均首字延迟 (TTFT)</span>
-              <span class="og-badge-accent w-7 h-7 rounded-lg flex items-center justify-center text-xs">⚡</span>
+              <span class="og-badge-accent w-8 h-8 rounded-lg flex items-center justify-center">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </span>
             </div>
-            <div class="text-2xl font-bold font-mono og-tabular">{{ stats.avg_ttft_ms }} ms</div>
+            <div class="text-2xl font-bold font-mono tracking-tight og-tabular">{{ stats.avg_ttft_ms }} ms</div>
             <div class="og-muted">成功请求平均响应</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+          <div class="og-kpi-card border rounded-xl p-4 space-y-1.5">
             <div class="flex items-center justify-between">
               <span class="og-muted font-medium">缓存命中率</span>
-              <span class="og-badge-success w-7 h-7 rounded-lg flex items-center justify-center text-xs">◎</span>
+              <span class="og-badge-success w-8 h-8 rounded-lg flex items-center justify-center">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+              </span>
             </div>
-            <div class="text-2xl font-bold font-mono og-tabular" style="color: var(--og-success-text)">{{ stats.cache_hit_rate }}%</div>
+            <div class="text-2xl font-bold font-mono tracking-tight og-tabular" style="color: var(--og-success-text)">{{ stats.cache_hit_rate }}%</div>
             <div class="og-muted">命中 {{ stats.cache_hits }} 次（节省成本）</div>
           </div>
-          <div class="og-card border rounded-xl p-4 shadow-xs space-y-1.5">
+          <div class="og-kpi-card border rounded-xl p-4 space-y-1.5">
             <div class="flex items-center justify-between">
               <span class="og-muted font-medium">累计消耗金额</span>
-              <span class="og-badge-warn w-7 h-7 rounded-lg flex items-center justify-center text-xs">¥</span>
+              <span class="og-badge-warn w-8 h-8 rounded-lg flex items-center justify-center">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9 8l3 4 3-4M8.5 13h7M8.5 16h7M12 12v6"/></svg>
+              </span>
             </div>
-            <div class="text-2xl font-bold font-mono og-tabular">¥{{ stats.total_cost_cny.toFixed(6) }}</div>
+            <div class="text-2xl font-bold font-mono tracking-tight og-tabular">¥{{ stats.total_cost_cny.toFixed(6) }}</div>
             <div style="color: var(--og-warn-text)">脱敏 {{ stats.pii_count }} · 拦截 {{ stats.blocked_count }}</div>
           </div>
         </div>
         <!-- Visual Analytics Charts -->
         <div v-if="stats" class="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
-          <!-- Left: Request Volume + Avg TTFT Trend Chart with Interactive Floating Tooltip -->
-          <div class="lg:col-span-7 og-card border rounded-xl p-4 space-y-3 shadow-xs relative">
+          <!-- Left: Request Volume + Avg TTFT Trend Chart with True Zero-Shift Floating Tooltip -->
+          <div class="lg:col-span-7 og-card border rounded-xl p-4 space-y-3 relative">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-semibold">请求量与首字延迟趋势（按小时）</span>
               <div class="flex items-center gap-3 og-muted">
@@ -5270,11 +5318,11 @@ onUnmounted(() => {
               </div>
             </div>
             <div v-if="!stats.timeseries?.length" class="og-muted py-12 text-center">暂无时段统计数据</div>
-            <div v-else class="relative space-y-2" @mouseleave="hoveredChartIdx = null">
-              <!-- Floating Tooltip -->
+            <div v-else class="relative pt-1" @mouseleave="hoveredChartIdx = null">
+              <!-- True Absolute Floating Tooltip (Zero Layout Shift!) -->
               <div
                 v-if="hoveredChartIdx !== null && stats.timeseries[hoveredChartIdx]"
-                class="og-card border rounded-lg px-3 py-2 shadow-lg font-mono text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none"
+                class="og-toast-card absolute top-0 right-0 z-10 rounded-lg px-3 py-1.5 font-mono text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 pointer-events-none"
               >
                 <span class="font-semibold">{{ stats.timeseries[hoveredChartIdx].label }}</span>
                 <span style="color: var(--og-accent-text)">请求 {{ stats.timeseries[hoveredChartIdx].requests }}</span>
@@ -5459,21 +5507,25 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== TAB 6: APPLICATIONS ==================== -->
-      <section v-if="activeTab === 'keys'" class="space-y-4">
+      <section v-if="activeTab === 'keys'" class="og-section space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2.5">
-            <h1 class="text-lg font-semibold">应用管理</h1>
+            <h1 class="text-lg font-semibold tracking-tight">应用管理</h1>
             <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
               {{ filteredKeys.length }} 个应用
             </span>
           </div>
           <div class="flex items-center gap-2 text-xs">
-            <input
-              v-model="appSearchQuery"
-              placeholder="搜索应用名称 / Key 尾号..."
-              class="og-input border rounded-lg px-3 py-1.5 w-48"
-            />
-            <button @click="openCreateKeyModal" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+            <div class="og-search-box w-52">
+              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                v-model="appSearchQuery"
+                placeholder="搜索应用名称 / Key 尾号..."
+                class="og-input border rounded-lg py-1.5 w-full"
+              />
+              <button v-if="appSearchQuery" @click="appSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+            </div>
+            <button v-if="can('apps:write')" @click="openCreateKeyModal" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">
               + 新增应用
             </button>
           </div>
@@ -5515,7 +5567,21 @@ onUnmounted(() => {
                       </span>
                     </button>
                   </td>
-                  <td class="px-4 py-3 font-mono whitespace-nowrap">¥{{ k.used_cny.toFixed(5) }} / ¥{{ k.budget_cny }}</td>
+                  <td class="px-4 py-3 whitespace-nowrap min-w-[170px]">
+                    <div class="flex items-center justify-between gap-2 font-mono text-[11px] og-tabular mb-1">
+                      <span>¥{{ k.used_cny.toFixed(4) }} / ¥{{ k.budget_cny }}</span>
+                      <span class="og-muted">
+                        {{ k.budget_cny > 0 ? Math.min(100, Math.round((k.used_cny / k.budget_cny) * 100)) : 0 }}%
+                      </span>
+                    </div>
+                    <div class="og-surface h-1.5 rounded-full overflow-hidden">
+                      <div
+                        :class="budgetBarColor(k.used_cny, k.budget_cny)"
+                        class="h-full rounded-full transition-all"
+                        :style="{ width: `${k.budget_cny > 0 ? Math.min(100, Math.max(k.used_cny > 0 ? 2 : 0, (k.used_cny / k.budget_cny) * 100)) : 0}%` }"
+                      />
+                    </div>
+                  </td>
                   <td class="px-4 py-3 font-mono whitespace-nowrap">
                     <span :class="k.active ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded">
                       {{ k.active ? '启用' : '已禁用' }}
@@ -5549,7 +5615,7 @@ onUnmounted(() => {
       <div
         v-if="showAppGrantsDrawer && grantingApp"
         @click.self="showAppGrantsDrawer = false"
-        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
       >
         <div class="og-drawer-panel og-card w-full max-w-lg h-full border-l shadow-2xl flex flex-col">
           <!-- Header -->
@@ -5561,7 +5627,7 @@ onUnmounted(() => {
                   {{ grantingApp.key_masked }} · 预算上限 ¥{{ grantingApp.budget_cny }}
                 </div>
               </div>
-              <button @click="showAppGrantsDrawer = false" class="og-muted hover:opacity-75 text-sm px-1 cursor-pointer">✕</button>
+              <button @click="showAppGrantsDrawer = false" class="og-icon-btn">✕</button>
             </div>
 
             <!-- Access Mode Switch -->
@@ -5719,7 +5785,7 @@ onUnmounted(() => {
               </button>
               <button
                 @click="saveAppGrants"
-                class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
               >
                 保存授权
               </button>
@@ -5729,20 +5795,24 @@ onUnmounted(() => {
       </div>
 
       <!-- ==================== TAB 7: LOGS ==================== -->
-      <section v-if="activeTab === 'logs'" class="space-y-4">
+      <section v-if="activeTab === 'logs'" class="og-section space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2.5">
-            <h1 class="text-lg font-semibold">全量代理审计日志</h1>
+            <h1 class="text-lg font-semibold tracking-tight">全量代理审计日志</h1>
             <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
               {{ filteredLogs.length }} 条
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <input
-              v-model="logSearchQuery"
-              placeholder="搜索 Request ID / 模型 / 供应商 / 摘要..."
-              class="og-input border rounded-lg px-3 py-1.5 w-60"
-            />
+            <div class="og-search-box w-64">
+              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                v-model="logSearchQuery"
+                placeholder="搜索 Request ID / 模型 / 供应商..."
+                class="og-input border rounded-lg py-1.5 w-full"
+              />
+              <button v-if="logSearchQuery" @click="logSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+            </div>
             <button
               v-if="can('billing:export')"
               @click="downloadBillingCsv(30)"
@@ -5833,7 +5903,7 @@ onUnmounted(() => {
       <div
         v-if="selectedAuditLog"
         @click.self="selectedAuditLog = null"
-        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
       >
         <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
           <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
@@ -5857,7 +5927,7 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
-            <button @click="selectedAuditLog = null" class="og-muted hover:opacity-75 text-sm px-1 cursor-pointer">✕</button>
+            <button @click="selectedAuditLog = null" class="og-icon-btn">✕</button>
           </div>
 
           <div class="p-5 overflow-y-auto flex-1 space-y-4">
@@ -5949,10 +6019,10 @@ onUnmounted(() => {
       </div>
 
       <!-- ==================== TAB 8: PERMISSION CENTER (FULL RBAC + DATA SCOPE + ADMIN AUDIT) ==================== -->
-      <section v-if="activeTab === 'rbac'" class="space-y-4 text-xs">
+      <section v-if="activeTab === 'rbac'" class="og-section space-y-4 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-3">
-            <h1 class="text-lg font-semibold">权限中心</h1>
+          <div class="flex items-center gap-3 flex-wrap">
+            <h1 class="text-lg font-semibold tracking-tight">权限中心</h1>
             <div class="flex p-0.5 rounded-lg og-surface border">
               <button
                 v-if="can('rbac:manage')"
@@ -5992,14 +6062,14 @@ onUnmounted(() => {
           <button
             v-if="rbacSubTab === 'users' && can('rbac:manage')"
             @click="openCreateUserDrawer"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
           >
             + 新增成员
           </button>
           <button
             v-else-if="rbacSubTab === 'roles' && can('rbac:manage')"
             @click="startNewCustomRole()"
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
           >
             + 新建自定义角色
           </button>
@@ -6012,7 +6082,7 @@ onUnmounted(() => {
             </button>
             <button
               @click="openCreateMenuDrawer('menu')"
-              class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+              class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
             >
               + 新增菜单 / 内嵌页
             </button>
@@ -6082,9 +6152,8 @@ onUnmounted(() => {
               v-for="r in rolesList"
               :key="r.id"
               @click="selectRoleForEdit(r)"
-              :style="selectedRoleId === r.id ? 'border-color: var(--og-accent); box-shadow: inset 3px 0 0 var(--og-accent)' : ''"
-              :class="selectedRoleId === r.id ? 'og-nav-active' : 'og-card'"
-              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition shadow-xs"
+              :class="selectedRoleId === r.id ? 'og-card-selected' : 'og-card og-row-hover'"
+              class="cursor-pointer border rounded-xl p-3.5 space-y-2 transition"
             >
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
@@ -6129,7 +6198,7 @@ onUnmounted(() => {
                 </button>
                 <button
                   @click="saveRoleMatrix"
-                  class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                  class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
                 >
                   保存角色权限
                 </button>
@@ -6445,32 +6514,33 @@ onUnmounted(() => {
       </section>
 
       <!-- ==================== DYNAMIC CUSTOM IFRAME WORKSPACE ==================== -->
-      <section v-if="activeCustomMenu" class="space-y-3 text-xs">
+      <section v-if="activeCustomMenu" class="og-section space-y-3 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2.5 min-w-0">
-            <h1 class="text-lg font-semibold truncate">{{ activeCustomMenu.name }}</h1>
+            <h1 class="text-lg font-semibold tracking-tight truncate">{{ activeCustomMenu.name }}</h1>
             <span class="og-badge-accent px-2 py-0.5 rounded font-mono shrink-0">内嵌页面</span>
             <span class="og-surface border px-2 py-0.5 rounded font-mono og-muted truncate max-w-md">{{ activeCustomMenu.external_url }}</span>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <button @click="iframeReloadTick++" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
-              刷新页面
+            <button @click="iframeReloadTick++" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>刷新页面</span>
             </button>
             <a
               :href="activeCustomMenu.external_url"
               target="_blank"
               rel="noopener noreferrer"
-              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium"
+              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium inline-flex items-center gap-1"
             >
-              新窗口打开 ↗
+              <span>新窗口打开 ↗</span>
             </a>
           </div>
         </div>
-        <div class="og-card border rounded-xl overflow-hidden shadow-xs">
+        <div class="og-card border rounded-2xl overflow-hidden">
           <iframe
             :key="`${activeCustomMenu.code}-${iframeReloadTick}`"
             :src="activeCustomMenu.external_url"
-            class="w-full h-[calc(100vh-10rem)] border-0 bg-white"
+            class="w-full h-[calc(100vh-9.5rem)] border-0 bg-white block"
             referrerpolicy="no-referrer"
           />
         </div>
@@ -6480,7 +6550,7 @@ onUnmounted(() => {
       <div
         v-if="showMenuDrawer"
         @click.self="showMenuDrawer = false"
-        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
       >
         <div class="og-drawer-panel og-card w-full max-w-lg h-full border-l shadow-2xl flex flex-col">
           <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
@@ -6495,7 +6565,7 @@ onUnmounted(() => {
                       : '新增动态菜单'
               }}
             </h3>
-            <button @click="showMenuDrawer = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+            <button @click="showMenuDrawer = false" class="og-icon-btn">✕</button>
           </div>
           <div class="p-5 overflow-y-auto flex-1 space-y-4">
             <!-- Quick Presets for New Menu -->
@@ -6633,7 +6703,7 @@ onUnmounted(() => {
           </div>
           <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
             <button @click="showMenuDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
-            <button @click="saveMenuNode" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+            <button @click="saveMenuNode" class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer">
               保存并实时生效
             </button>
           </div>
@@ -6644,12 +6714,12 @@ onUnmounted(() => {
       <div
         v-if="showUserDrawer"
         @click.self="showUserDrawer = false"
-        class="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px] text-xs"
+        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
       >
         <div class="og-drawer-panel og-card w-full max-w-md h-full border-l shadow-2xl flex flex-col">
           <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
             <h3 class="font-semibold text-sm">{{ editingUserId ? `编辑成员 · ${userForm.username}` : '新增控制台成员' }}</h3>
-            <button @click="showUserDrawer = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+            <button @click="showUserDrawer = false" class="og-icon-btn">✕</button>
           </div>
           <div class="p-5 overflow-y-auto flex-1 space-y-4">
             <div class="grid grid-cols-2 gap-3">
@@ -6704,7 +6774,7 @@ onUnmounted(() => {
           </div>
           <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
             <button @click="showUserDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
-            <button @click="saveRbacUser" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+            <button @click="saveRbacUser" class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer">
               保存成员
             </button>
           </div>
@@ -6712,11 +6782,11 @@ onUnmounted(() => {
       </div>
 
       <!-- ==================== MODAL: CHANGE OWN PASSWORD ==================== -->
-      <div v-if="showChangePwdModal" @click.self="showChangePwdModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+      <div v-if="showChangePwdModal" @click.self="showChangePwdModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
         <div class="og-card og-modal-panel border rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl">
           <div class="flex items-center justify-between">
             <h3 class="font-semibold text-sm">修改登录密码</h3>
-            <button @click="showChangePwdModal = false" class="og-muted cursor-pointer">✕</button>
+            <button @click="showChangePwdModal = false" class="og-icon-btn">✕</button>
           </div>
           <div class="space-y-3">
             <div>
@@ -6734,11 +6804,12 @@ onUnmounted(() => {
           </div>
           <div class="flex justify-end gap-2">
             <button @click="showChangePwdModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
-            <button @click="submitChangePassword" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+            <button @click="submitChangePassword" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">
               确认修改
             </button>
           </div>
         </div>
+      </div>
       </div>
     </main>
 
@@ -6746,7 +6817,7 @@ onUnmounted(() => {
     <div
       v-if="showCommandPalette"
       @click.self="showCommandPalette = false"
-      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-black/45 backdrop-blur-[1px] p-4 text-xs"
+      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
     >
       <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
         <div class="p-3 border-b og-border flex items-center gap-2">
@@ -6779,11 +6850,11 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== MODAL: PROVIDER ==================== -->
-    <div v-if="showProviderModal" @click.self="showProviderModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs overflow-y-auto">
+    <div v-if="showProviderModal" @click.self="showProviderModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto">
       <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl my-auto">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingProviderId ? '编辑供应商' : '新增供应商' }}</h3>
-          <button @click="showProviderModal = false" class="og-muted cursor-pointer">✕</button>
+          <button @click="showProviderModal = false" class="og-icon-btn">✕</button>
         </div>
 
         <div v-if="!editingProviderId" class="space-y-1.5">
@@ -6859,17 +6930,17 @@ onUnmounted(() => {
 
         <div class="flex justify-end gap-2 pt-1">
           <button @click="showProviderModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
-          <button @click="saveProvider" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">保存</button>
+          <button @click="saveProvider" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">保存</button>
         </div>
       </div>
     </div>
 
     <!-- ==================== MODAL: PROVIDER API KEY ==================== -->
-    <div v-if="showProvKeyModal" @click.self="showProvKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="showProvKeyModal" @click.self="showProvKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingProvKeyId ? '编辑 API Key' : '添加 API Key' }}</h3>
-          <button @click="showProvKeyModal = false" class="og-muted cursor-pointer">✕</button>
+          <button @click="showProvKeyModal = false" class="og-icon-btn">✕</button>
         </div>
         <div class="space-y-3">
           <div>
@@ -6897,11 +6968,11 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== MODAL: APPLICATION ==================== -->
-    <div v-if="showKeyModal" @click.self="showKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="showKeyModal" @click.self="showKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingKeyId ? '编辑应用' : '新增应用' }}</h3>
-          <button @click="showKeyModal = false" class="og-muted cursor-pointer">✕</button>
+          <button @click="showKeyModal = false" class="og-icon-btn">✕</button>
         </div>
         <div class="space-y-3">
           <div>
@@ -6915,7 +6986,7 @@ onUnmounted(() => {
         </div>
         <div class="flex justify-end gap-2">
           <button @click="showKeyModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
-          <button @click="saveApplicationKey" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">
+          <button @click="saveApplicationKey" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">
             {{ editingKeyId ? '保存修改' : '创建并生成 Key' }}
           </button>
         </div>
@@ -6923,14 +6994,14 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== MODAL: EXTERNAL PLUGIN SOURCE IDE ==================== -->
-    <div v-if="showPluginIdeModal" @click.self="showPluginIdeModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="showPluginIdeModal" @click.self="showPluginIdeModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full h-[80vh] flex flex-col overflow-hidden shadow-2xl">
         <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-2 shrink-0">
           <div>
             <h3 class="font-semibold text-sm">在线扩展插件编辑器（plugins_ext/*.py）</h3>
             <div class="og-muted">保存前自动执行 Python AST 语法预检并一键热重载至策略中心</div>
           </div>
-          <button @click="showPluginIdeModal = false" class="og-muted text-sm px-1 cursor-pointer">✕</button>
+          <button @click="showPluginIdeModal = false" class="og-icon-btn">✕</button>
         </div>
 
         <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12">
@@ -6990,11 +7061,11 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== MODAL: PROMPT TEMPLATE ==================== -->
-    <div v-if="showPromptModal" @click.self="showPromptModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="showPromptModal" @click.self="showPromptModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-xl max-w-xl w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingPromptId ? '编辑 Prompt 模板（保存将自动升级版本号）' : '新增 Prompt 模板' }}</h3>
-          <button @click="showPromptModal = false" class="og-muted cursor-pointer">✕</button>
+          <button @click="showPromptModal = false" class="og-icon-btn">✕</button>
         </div>
         <div class="space-y-3">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -7052,17 +7123,17 @@ onUnmounted(() => {
         </div>
         <div class="flex justify-end gap-2">
           <button @click="showPromptModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
-          <button @click="savePromptTemplate" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">保存模板</button>
+          <button @click="savePromptTemplate" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">保存模板</button>
         </div>
       </div>
     </div>
 
     <!-- ==================== MODAL: ALERT WEBHOOK ==================== -->
-    <div v-if="showAlertModal" @click.self="showAlertModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="showAlertModal" @click.self="showAlertModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingAlertId ? '编辑告警通道' : '新增告警通道' }}</h3>
-          <button @click="showAlertModal = false" class="og-muted cursor-pointer">✕</button>
+          <button @click="showAlertModal = false" class="og-icon-btn">✕</button>
         </div>
         <div class="space-y-3">
           <div class="grid grid-cols-2 gap-3">
@@ -7106,13 +7177,13 @@ onUnmounted(() => {
         </div>
         <div class="flex justify-end gap-2">
           <button @click="showAlertModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
-          <button @click="saveAlertWebhook" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer">保存通道</button>
+          <button @click="saveAlertWebhook" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer">保存通道</button>
         </div>
       </div>
     </div>
 
     <!-- ==================== MODAL: ONE-TIME APP KEY REVEAL ==================== -->
-    <div v-if="oneTimeSecretModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
+    <div v-if="oneTimeSecretModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
       <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">请保存应用 App Key</h3>
@@ -7130,7 +7201,7 @@ onUnmounted(() => {
           </button>
           <button
             @click="oneTimeSecretModal = null"
-            class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+            class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
           >
             我已保存
           </button>
