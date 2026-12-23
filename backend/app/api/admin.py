@@ -946,7 +946,7 @@ async def list_managed_models(
             selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
             selectinload(ProviderModel.bound_key),
         )
-        .order_by(ProviderModel.model_name, ProviderModel.priority, ProviderModel.id)
+        .order_by(desc(ProviderModel.id))
     )
     if provider_id is not None:
         stmt = stmt.where(ProviderModel.provider_id == provider_id)

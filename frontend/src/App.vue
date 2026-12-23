@@ -99,6 +99,7 @@ const commandQuery = ref('')
 // Search & Filter states across pages
 const providerSearchQuery = ref('')
 const modelStatusFilter = ref<'all' | 'routable' | 'issue'>('all')
+const modelSortBy = ref<'newest' | 'routable_first' | 'name_asc' | 'price_asc' | 'priority_asc'>('newest')
 const pluginSearchQuery = ref('')
 const pluginStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const appSearchQuery = ref('')
@@ -2226,7 +2227,7 @@ const selectedProvider = computed(
 
 const filteredModels = computed(() => {
   const q = modelSearchQuery.value.trim().toLowerCase()
-  return managedModels.value.filter((m) => {
+  const list = managedModels.value.filter((m) => {
     if (modelFilterProviderId.value !== 'all' && m.provider_id !== modelFilterProviderId.value) return false
     if (modelStatusFilter.value === 'routable' && !m.routable) return false
     if (modelStatusFilter.value === 'issue' && m.routable) return false
@@ -2237,6 +2238,19 @@ const filteredModels = computed(() => {
       m.provider_name.toLowerCase().includes(q)
     )
   })
+  const sorted = [...list]
+  if (modelSortBy.value === 'newest') {
+    sorted.sort((a, b) => b.id - a.id)
+  } else if (modelSortBy.value === 'routable_first') {
+    sorted.sort((a, b) => Number(b.routable) - Number(a.routable) || Number(b.enabled) - Number(a.enabled) || b.id - a.id)
+  } else if (modelSortBy.value === 'name_asc') {
+    sorted.sort((a, b) => a.model_name.localeCompare(b.model_name) || a.priority - b.priority || b.id - a.id)
+  } else if (modelSortBy.value === 'price_asc') {
+    sorted.sort((a, b) => a.price_in_per_1m - b.price_in_per_1m || a.price_out_per_1m - b.price_out_per_1m || b.id - a.id)
+  } else if (modelSortBy.value === 'priority_asc') {
+    sorted.sort((a, b) => a.priority - b.priority || b.id - a.id)
+  }
+  return sorted
 })
 
 const filteredKeys = computed(() => {
@@ -4115,9 +4129,16 @@ onUnmounted(() => {
                 {{ p.name }} ({{ p.model_count }})
               </option>
             </select>
+            <select v-model="modelSortBy" class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer" title="模型列表排序方式">
+              <option value="newest">最新创建优先</option>
+              <option value="routable_first">就绪状态优先</option>
+              <option value="name_asc">模型名 A → Z</option>
+              <option value="price_asc">输入单价从低到高</option>
+              <option value="priority_asc">路由优先级优先</option>
+            </select>
             <button
-              v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all'"
-              @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'"
+              v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all' || modelSortBy !== 'newest'"
+              @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'; modelSortBy = 'newest'"
               class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
             >
               重置
