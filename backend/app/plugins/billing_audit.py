@@ -155,6 +155,7 @@ class BillingAuditPlugin(BasePlugin):
             cache_hit=ctx.cache_hit,
             fallback_triggered=ctx.fallback_triggered,
             blocked="blocked" in ctx.tags,
+            department=(getattr(ctx.key_record, "department", "") if ctx.key_record else "") or "默认部门",
         )
 
         # Fire non-blocking Webhook alerts for budget thresholds & security blocks

@@ -324,6 +324,15 @@ const logPageSize = 25
 const logTotal = ref(0)
 const logsLoading = ref(false)
 const logTotalPages = computed(() => Math.max(1, Math.ceil(logTotal.value / logPageSize)))
+let logSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(logSearchQuery, () => {
+  if (activeTab.value !== 'logs') return
+  if (logSearchDebounceTimer) clearTimeout(logSearchDebounceTimer)
+  logSearchDebounceTimer = setTimeout(() => {
+    fetchPaginatedLogs(true).catch(() => {})
+  }, 350)
+})
 
 async function fetchPaginatedLogs(resetPage = false) {
   if (!can('logs:read')) return
@@ -3594,6 +3603,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopOverviewAutoRefresh()
+  if (logSearchDebounceTimer) clearTimeout(logSearchDebounceTimer)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('hashchange', handleHashChange)
 })

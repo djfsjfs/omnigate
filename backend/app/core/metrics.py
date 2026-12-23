@@ -4,8 +4,10 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.circuit_breaker import circuit_breakers
+from app.core.concurrency import concurrency_limiter
 
 _TTFT_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+_MAX_LABEL_SERIES = 2000
 
 
 def _esc(val: str) -> str:
@@ -22,6 +24,7 @@ class PrometheusMetricsCollector:
         self._requests: dict[tuple[str, str, str], int] = defaultdict(int)
         self._tokens: dict[tuple[str, str], int] = defaultdict(int)
         self._cost_cny: dict[tuple[str, str], float] = defaultdict(float)
+        self._dept_cost_cny: dict[str, float] = defaultdict(float)
         self._ttft_buckets: dict[float, int] = {b: 0 for b in _TTFT_BUCKETS}
         self._ttft_sum: float = 0.0
         self._ttft_count: int = 0
@@ -42,16 +45,27 @@ class PrometheusMetricsCollector:
         cache_hit: bool,
         fallback_triggered: bool,
         blocked: bool,
+        department: str = "",
     ) -> None:
         m = model or "unknown"
         p = provider or "unknown"
-        self._requests[(m, p, str(status_code))] += 1
+        req_key = (m, p, str(status_code))
+        if req_key not in self._requests and len(self._requests) >= _MAX_LABEL_SERIES:
+            req_key = ("__other__", "__other__", str(status_code))
+        self._requests[req_key] += 1
         if prompt_tokens > 0:
-            self._tokens[(m, "prompt")] += prompt_tokens
+            tk = (m, "prompt") if ((m, "prompt") in self._tokens or len(self._tokens) < _MAX_LABEL_SERIES) else ("__other__", "prompt")
+            self._tokens[tk] += prompt_tokens
         if completion_tokens > 0:
-            self._tokens[(m, "completion")] += completion_tokens
+            tk = (m, "completion") if ((m, "completion") in self._tokens or len(self._tokens) < _MAX_LABEL_SERIES) else ("__other__", "completion")
+            self._tokens[tk] += completion_tokens
         if cost_cny > 0:
-            self._cost_cny[(m, p)] += cost_cny
+            ck = (m, p) if ((m, p) in self._cost_cny or len(self._cost_cny) < _MAX_LABEL_SERIES) else ("__other__", "__other__")
+            self._cost_cny[ck] += cost_cny
+            dept = (department or "").strip() or "默认部门"
+            if dept not in self._dept_cost_cny and len(self._dept_cost_cny) >= _MAX_LABEL_SERIES:
+                dept = "__other__"
+            self._dept_cost_cny[dept] += cost_cny
         if status_code == 200 and ttft_ms > 0:
             sec = ttft_ms / 1000.0
             self._ttft_sum += sec
@@ -122,6 +136,19 @@ class PrometheusMetricsCollector:
         for target, info in sorted(circuit_breakers.snapshot().items()):
             val = 1 if info.get("state") == "OPEN" else 0
             lines.append(f'omnigate_circuit_breaker_open{{target="{_esc(target)}"}} {val}')
+
+        active_conc = sum(concurrency_limiter.snapshot().values())
+        lines.extend(
+            [
+                "# HELP omnigate_active_concurrency Current number of in-flight proxy requests.",
+                "# TYPE omnigate_active_concurrency gauge",
+                f"omnigate_active_concurrency {active_conc}",
+                "# HELP omnigate_department_cost_cny_total Cumulative spend in CNY grouped by FinOps department.",
+                "# TYPE omnigate_department_cost_cny_total counter",
+            ]
+        )
+        for dept, cost in sorted(self._dept_cost_cny.items()):
+            lines.append(f'omnigate_department_cost_cny_total{{department="{_esc(dept)}"}} {cost:.6f}')
 
         return "\n".join(lines) + "\n"
 

@@ -155,12 +155,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 _REVOKED_JTIS: dict[str, int] = {}  # jti -> exp_ts
+_MAX_REVOKED_JTIS = 10_000
 
 
 def _prune_revoked_jtis(now: int) -> None:
     expired = [k for k, exp in _REVOKED_JTIS.items() if exp < now]
     for k in expired:
         _REVOKED_JTIS.pop(k, None)
+    if len(_REVOKED_JTIS) >= _MAX_REVOKED_JTIS:
+        # Evict earliest-expiring entries to guarantee bounded memory
+        overflow = len(_REVOKED_JTIS) - _MAX_REVOKED_JTIS + 1
+        for k, _ in sorted(_REVOKED_JTIS.items(), key=lambda kv: kv[1])[:overflow]:
+            _REVOKED_JTIS.pop(k, None)
 
 
 def revoke_admin_token(token: str) -> bool:
@@ -470,9 +476,19 @@ class LoginRateLimiter:
         self._failures: dict[str, deque[float]] = {}
 
     def _prune(self, key: str, now: float) -> deque[float]:
-        dq = self._failures.setdefault(key, deque())
+        if len(self._failures) > 1000:
+            stale_keys = [
+                k for k, q in list(self._failures.items()) if not q or now - q[-1] > self.window_seconds
+            ]
+            for sk in stale_keys:
+                self._failures.pop(sk, None)
+        dq = self._failures.get(key)
+        if dq is None:
+            return deque()
         while dq and now - dq[0] > self.window_seconds:
             dq.popleft()
+        if not dq:
+            self._failures.pop(key, None)
         return dq
 
     def check_allowed(self, key: str) -> tuple[bool, int]:
@@ -487,6 +503,7 @@ class LoginRateLimiter:
         now = time.monotonic()
         dq = self._prune(key, now)
         dq.append(now)
+        self._failures[key] = dq
 
     def clear(self, key: str) -> None:
         self._failures.pop(key, None)

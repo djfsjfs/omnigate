@@ -16,7 +16,7 @@ from app.core.circuit_breaker import circuit_breakers
 from app.core.plugin_engine import plugin_manager
 from app.core.providers import breaker_key_for_api_key
 from app.core.security import login_rate_limiter
-from app.db.database import AsyncSessionLocal, init_db
+from app.db.database import AsyncSessionLocal, engine, init_db
 from app.db.seed import seed_initial_data
 from app.main import app
 from app.plugins import (
@@ -40,7 +40,10 @@ async def setup_db():
     rate_limit_plugin.reset()
     auth_quota_plugin.reset_reservations()
     login_rate_limiter.reset_all()
-    yield
+    try:
+        yield
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -2230,3 +2233,52 @@ async def test_v3_enterprise_features_canary_concurrency_finops_guards_zero_trus
         )
         assert r_clean.status_code == 200
         assert r_clean.json()["deleted_audit_logs"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_engineering_optimizations_security_headers_metrics_indexes_and_memory_bounds():
+    """Verify security headers, enhanced Prometheus FinOps/concurrency metrics, SQLite composite indexes, and bounded in-memory caches."""
+    from sqlalchemy import text
+    from app.core.security import LoginRateLimiter
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Security response headers on every response
+        r = await client.get("/health")
+        assert r.status_code == 200
+        assert r.headers.get("X-Content-Type-Options") == "nosniff"
+        assert r.headers.get("X-Frame-Options") == "SAMEORIGIN"
+        assert r.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+        assert "camera=()" in (r.headers.get("Permissions-Policy") or "")
+
+        # 2. Composite SQLite indexes created safely
+        async with AsyncSessionLocal() as db:
+            idx_rows = (
+                await db.execute(text("SELECT name FROM sqlite_master WHERE type='index'"))
+            ).scalars().all()
+            idx_set = set(idx_rows)
+            assert "ix_audit_logs_dept_created" in idx_set
+            assert "ix_admin_audit_res_created" in idx_set
+
+        # 3. Enhanced Prometheus metrics include concurrency gauge & FinOps department spend
+        app_key = (
+            await client.post("/api/keys", json={"name": "Prom Dept App", "budget_cny": 20.0, "department": "平台架构组"})
+        ).json()["plain_key"]
+        r_chat = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "prom metrics check"}]},
+        )
+        assert r_chat.status_code == 200
+
+        r_metrics = await client.get("/metrics")
+        assert r_metrics.status_code == 200
+        body = r_metrics.text
+        assert "omnigate_active_concurrency" in body
+        assert 'omnigate_department_cost_cny_total{department="平台架构组"}' in body
+
+        # 4. LoginRateLimiter prunes empty buckets automatically
+        rl = LoginRateLimiter(max_attempts=3, window_seconds=1)
+        rl.record_failure("10.0.0.1")
+        assert "10.0.0.1" in rl._failures
+        rl.clear("10.0.0.1")
+        assert "10.0.0.1" not in rl._failures

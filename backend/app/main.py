@@ -24,7 +24,7 @@ from app.core.metrics import metrics_collector
 from app.core.plugin_engine import plugin_manager
 from app.core.plugin_loader import load_external_plugins
 from app.core.storage import get_storage_mode
-from app.db.database import AsyncSessionLocal, init_db
+from app.db.database import AsyncSessionLocal, engine, init_db
 from app.db.seed import seed_initial_data
 from app.plugins import register_builtin_plugins
 
@@ -51,11 +51,12 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await close_http_client()
+        await engine.dispose()
 
 
 app = FastAPI(
     title="OmniGate — Plugin-Based AI Model Proxy Gateway",
-    version="0.1.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -76,6 +77,10 @@ async def observability_middleware(request: Request, call_next):
     elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
     response.headers.setdefault("X-Request-Id", req_id)
     response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if elapsed_ms >= 2000.0 and not request.url.path.startswith("/assets/"):
         logger.warning(
             "[OmniGate SlowRequest] req_id=%s method=%s path=%s status=%s elapsed_ms=%.1f",

@@ -118,6 +118,15 @@ async def init_db() -> None:
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS ix_audit_logs_model_created ON audit_logs (logical_model, created_at)")
             )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_audit_logs_dept_created ON audit_logs (department, created_at)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_admin_audit_res_created "
+                    "ON admin_audit_logs (resource_type, created_at)"
+                )
+            )
             # Promote untouched default 'dir_observability' to top of sidebar (sort_order=5)
             await conn.execute(
                 text(

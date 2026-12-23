@@ -127,8 +127,12 @@ class AlertDispatcher:
             if not hooks:
                 return 0
             now = time.monotonic()
-            sent_count = 0
-            dirty = False
+            if len(self._last_sent) > 1000:
+                stale = [k for k, ts in list(self._last_sent.items()) if now - ts > 86400]
+                for sk in stale:
+                    self._last_sent.pop(sk, None)
+
+            candidates: list[tuple[AlertWebhook, tuple[int, str]]] = []
             for hook in hooks:
                 if not self._matches_event(hook, event):
                     continue
@@ -137,10 +141,30 @@ class AlertDispatcher:
                 last = self._last_sent.get(ckey, 0.0)
                 if now - last < cd:
                     continue
-                ok, msg = await self.send_single(hook, event=event, severity=severity, title=title, detail=detail)
+                candidates.append((hook, ckey))
+
+            if not candidates:
+                return 0
+
+            # Fan out all eligible webhooks concurrently so one slow endpoint never blocks others
+            results = await asyncio.gather(
+                *(
+                    self.send_single(hook, event=event, severity=severity, title=title, detail=detail)
+                    for hook, _ in candidates
+                ),
+                return_exceptions=True,
+            )
+            sent_count = 0
+            dirty = False
+            ts_utc = datetime.now(timezone.utc)
+            for (hook, ckey), res in zip(candidates, results):
+                if isinstance(res, Exception):
+                    logger.warning("[OmniGate Alert] Webhook %s exception: %s", hook.name, res)
+                    continue
+                ok, msg = res
                 if ok:
                     self._last_sent[ckey] = now
-                    hook.last_triggered_at = datetime.now(timezone.utc)
+                    hook.last_triggered_at = ts_utc
                     dirty = True
                     sent_count += 1
                 else:

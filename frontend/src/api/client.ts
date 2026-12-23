@@ -420,11 +420,29 @@ export function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...(init?.headers || {}) },
-    ...init,
-  })
+async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  const defaultTimeout =
+    url.startsWith('/api/playground/') || url.startsWith('/api/providers/health-check') ? 120_000 : 30_000
+  const effectiveMs = timeoutMs ?? defaultTimeout
+  const controller = !init?.signal ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), effectiveMs) : null
+
+  let res: Response
+  try {
+    res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...(init?.headers || {}) },
+      ...init,
+      signal: init?.signal ?? controller?.signal,
+    })
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(`请求超时（超过 ${Math.round(effectiveMs / 1000)} 秒），请检查网关或上游服务状态`)
+    }
+    throw err
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+
   if (res.status === 401 && !url.startsWith('/api/auth/')) {
     clearAdminToken()
     if (unauthorizedHandler) unauthorizedHandler()
