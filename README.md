@@ -1,6 +1,8 @@
-# OmniGate — 插件化 AI 模型代理网关
+# OmniGate — 企业级插件化 AI 模型代理网关
 
-**OmniGate** 是一款面向智能体（AI Agent）与企业级大模型应用的 **插件化 AI 模型代理网关**（Python FastAPI + Vue 3 + TypeScript）。它提供完全兼容 OpenAI 协议的统一入口（`/v1/chat/completions`、`/v1/models`），将上游多供应商接入、主备 API Key 容灾兜底、多维精细化计费、安全脱敏与拦截、模型级授权与 RPM/TPM 滑动窗口限流以及全链路审计抽象为可热插拔、可可视化编排的策略插件管线。
+**OmniGate** 是一款面向 AI Agent 与企业级大模型应用的 **插件化 AI 模型代理网关**（Python 3.13 + FastAPI + SQLAlchemy 2.0 Async + Vue 3 + TypeScript + Tailwind CSS v4）。
+
+它提供原生兼容 **OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`)** 与 **Anthropic (`/v1/messages`)** 双协议的统一代理入口，将多供应商接入、主备 API Key 熔断容灾、智能路由、语义缓存、Prompt Hub、多维精细化计费、隐私脱敏、周期预算、细粒度 RBAC 与动态菜单管理整合在统一控制台中。
 
 ---
 
@@ -8,46 +10,39 @@
 
 ```mermaid
 flowchart LR
-    Client["AI Agent / 业务应用\n(OpenAI SDK / cURL)"] -->|"Bearer App Key\n/v1/chat/completions"| Entry["FastAPI 统一代理入口"]
-    Entry --> P10["P10 应用鉴权\n模型白名单 + 预算"]
-    P10 --> P20["P20 滑动限流\nRPM / TPM (Memory/Redis)"]
-    P20 --> P25["P25/P28 安全防护\n防注入 + 外部扩展合规插件"]
-    P25 --> P30["P30 隐私脱敏\n流式占位符实时还原"]
-    P30 --> P40["P40 响应缓存\n精确命中短路 ¥0"]
-    P40 --> P50["P50 路由与兜底\n绑定主 Key + 429/5xx 切备 Key"]
-    P50 --> Upstream["上游模型供应商\n阿里云百炼 / DeepSeek / 智谱 / Ollama / 自定义"]
-    Upstream --> P90["P90 多维计费与审计\n高低峰折扣 / 缓存命中价 / 免费额度 / 落库"]
+    Client["AI Agent / 业务应用\n(OpenAI SDK / Claude Code / cURL)"] -->|"Bearer App Key / x-api-key\n/v1/chat/completions | /v1/messages | /v1/embeddings"| Entry["FastAPI 统一代理网关\n(X-Request-Id / 耗时观测)"]
+    Entry --> P10["P10 应用鉴权与周期预算\n日/月自动重置 + 并发预占 + 模型白名单"]
+    P10 --> P20["P20 滑动窗口限流\n模型级 RPM / TPM (Memory / Redis Lua)"]
+    P20 --> P25["P25/P28 安全护栏\n防提示词注入 + 热加载扩展合规插件"]
+    P25 --> P29["P29/P30 Prompt Hub & PII 脱敏\n变量模板注入 + 流式跨分片脱敏还原"]
+    P29 --> P35["P35 智能路由\nauto-route 复杂度分级调度"]
+    P35 --> P40["P40 精确 / 语义缓存\nJaccard 语义命中短路 ¥0"]
+    P40 --> P50["P50 主备 Key 路由与熔断\n429/5xx 无缝切备 Key"]
+    P50 --> Upstream["上游模型供应商\n阿里云百炼 / DeepSeek / 智谱 / Kimi / 火山 / Ollama / 自定义"]
+    Upstream --> P90["P90 多维计费与审计\n高低峰折扣 / 缓存价 / 免费额度 / Webhook 告警"]
     P90 --> Client
 
-    AdminUI["Vue 3 可视化控制台\n(JWT 认证 + 亮/暗双主题)"] --> AdminAPI["/api/* 管理接口"]
-    AdminAPI --> DB[("SQLite / SQLAlchemy\n上游 API Key Fernet 密文存储")]
-    AdminAPI --> ExtDir["plugins_ext/*.py\n动态扫描 & 一键热重载"]
+    AdminUI["Vue 3 控制台\n(亮/暗双主题 · 动态菜单 · 权限中心)"] --> AdminAPI["/api/* 管理接口\n(JWT + jti 登出吊销 · 脱敏配置迁移)"]
+    AdminAPI --> DB[("SQLite WAL / SQLAlchemy\nFernet 密文密钥存储")]
+    AdminAPI --> ExtDir["plugins_ext/*.py\n在线 IDE + AST 校验热重载"]
+    Entry --> Obs["/metrics (Prometheus)\n/health & /health/ready (K8s 探针)"]
 ```
 
 ---
 
-## 核心特性
+## 核心能力矩阵
 
-1. **完整 Agent 协议透传（流式 & 非流式）**
-   - 原生支持 `tools` / `tool_choice` / `tool_calls`（含流式增量拼接与多轮 `role="tool"` 回传）、多模态 `content` 数组（文本 + `image_url`）、`response_format`（JSON / JSON Schema）及深度思考 `reasoning_content` / `enable_thinking` / `reasoning_effort`。
-   - 统一 OpenAI 兼容 & Agent 可识别异常协议（`error.code` / `source` / `retryable` / `retry_after` / `request_id` + `X-OmniGate-Request-Id` / `Retry-After` 响应头）。
-2. **供应商管理与主备 Key 失败兜底**
-   - 内置阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及任意自定义 OpenAI 兼容供应商模板。
-   - 单个供应商支持多 API Key 优先级队列与熔断器（`CLOSED / OPEN / HALF_OPEN`），模型提前绑定首选主 Key，主 Key 触发 429/5xx 时按优先级无缝切换备 Key。
-   - 上游 API Key 落库采用 **Fernet (AES-128-CBC + HMAC-SHA256)** 密文加密存储，前端与日志全程脱敏。
-3. **独立模型管理与多维计费引擎**
-   - 全页式模型编辑器：基础信息与 Key 绑定、上下文与多模态能力标签、免费额度池（支持耗尽自动停用）、多维价格（输入 / 输出 / 缓存命中 / 显式缓存创建）、常规折扣及 **按星期 + 多时段的高低峰分时计费**（如工作日高峰 09:00–12:00 & 14:00–18:00，其余含周末低峰 5 折）。
-4. **策略中心 & 动态外部插件热加载（`plugins_ext/`）**
-   - 内置 7 大策略插件，全部具备声明式 `config_schema`（自动渲染可视化配置表单 / JSON 双模式）、优先级动态调整、应用级开关覆盖以及自定义错误码 / 错误信息覆盖。
-   - 支持将自定义 `.py` 插件（继承 `BasePlugin`）放入 `backend/plugins_ext/` 目录，点击策略中心「热重载扩展插件」即可免重启生效（内置示例插件 `compliance_keyword_guard.py`）。
-5. **应用管理与模型级细粒度授权 / 限流**
-   - 应用 App Key 创建/重置仅展示一次，全链路脱敏；支持「全部模型可用」与「白名单授权」双模式，`/v1/models` 按调用应用授权动态过滤。
-   - **模型级 RPM & TPM 滑动窗口限流**：请求前置估算并预占 Token，响应后按真实 Token 精准校准（缓存命中与上游报错自动释放预占）。
-6. **可插拔存储后端（Memory / Redis）**
-   - 默认零依赖本地内存模式；配置 `OMNIGATE_REDIS_URL` 后无缝切换至 **Redis 原子 Lua 脚本** 分布式滑动窗口限流与集中式响应缓存，支持多实例水平扩展。
-7. **Apifox 风格在线调试、监控大盘与全链路审计**
-   - 在线调试支持实时 SSE 流式打字机输出、停止中断、深度思考折叠区、`tool_calls` 结构化卡片、一键复制 cURL / Python OpenAI SDK 代码。
-   - 监控大盘内置按小时请求量 / 异常数 / 平均 TTFT 趋势图与热门模型分布；审计日志支持点击任意记录展开右侧全链路抽屉查看完整插件轨迹与耗时。
+| 领域 | 核心功能 |
+| --- | --- |
+| **双协议 Agent 代理** | 原生兼容 OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`) 与 Anthropic (`/v1/messages`, `x-api-key`) 双向协议转换；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content` / `enable_thinking`。 |
+| **供应商与容灾熔断** | 内置阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及自定义 OpenAI 兼容供应商；支持多 API Key 主备优先级队列、三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、上游模型探测与**一键批量导入模型**；上游密钥 Fernet (AES-128-CBC + HMAC-SHA256) 密文落库。 |
+| **模型计费与实时试算** | 独立全页式模型编辑器，支持输入/输出/缓存命中/显式缓存创建多维单价、常规折扣、免费额度池（耗尽自动停用）、**按星期+多时段的高低峰分时计费**，并内置**实时费用试算器**即时估算单次/百万 Token 成本。 |
+| **策略中心与 0 成本仿真** | 内置 11 个可编排策略插件（鉴权、RPM/TPM 限流、防注入、Prompt Hub、PII 脱敏、智能路由、精确/语义缓存、主备路由、多维计费等），支持表单/JSON 双模式配置、自定义错误码与错误文案、**在线插件源码编辑器 (`plugins_ext/*.py`) 热重载**，以及 **¥0 成本策略仿真演练 (`Dry-Run`)**。 |
+| **应用管理与周期预算** | App Key 创建/重置仅展示一次；支持「全部模型可用 / 白名单授权」双模式及模型级 RPM/TPM 独立限流；支持**总限额 / 日预算 / 月预算**自动按周期清零与一键手动清零，并发请求内存预占防超支；内置一键 SDK 接入代码生成器（Python / Anthropic / cURL）。 |
+| **Apifox 调试台 & Arena** | 支持流式打字机与非流式切换、停止中断、深度思考折叠区、`tool_calls` 结构化卡片、实时插件链路透视、一键复制 cURL / Python SDK；支持 **Model Arena 多模型并排流式对比评测**（自动标注最快首字与最低成本）。 |
+| **可观测性与全链路审计** | 监控大盘支持时间范围筛选（1h/24h/7d/30d/全部）、10 秒自动刷新、可操作健康预警、对账单 CSV 导出、飞书/钉钉/企微 Webhook 告警与 `/metrics` Prometheus 指标；审计日志支持**服务端分页、状态/标签/关键词组合筛选、全链路抽屉与一键回放到调试台**；内置 K8s `/health/ready` 就绪探针与 `X-Request-Id` / `X-Process-Time-Ms` 响应头。 |
+| **企业级 RBAC 与动态菜单** | 支持多成员账号、系统预置/自定义角色、19+ 细粒度菜单与按钮权限点、`all / own` 应用级数据范围隔离、**免发版动态菜单与 iframe 内嵌页管理**、管理操作审计与 CSV 导出、**JWT `jti` 服务端登出吊销**及**脱敏配置 JSON 一键导入/导出（支持 Dry-Run 预览）**。 |
+| **可插拔分布式存储** | 默认零依赖本地内存模式；配置 `OMNIGATE_REDIS_URL` 后自动切换为 **Redis 原子 Lua 脚本** 分布式限流与集中式缓存，支持多实例水平扩展。 |
 
 ---
 
@@ -74,10 +69,13 @@ npm run build   # 构建后由 FastAPI 直接在 http://127.0.0.1:8080 提供服
 # 或开发热更新模式: npm run dev (http://127.0.0.1:5173)
 ```
 
-访问控制台：`http://127.0.0.1:8080`
-- 默认管理员账号：`admin` / `omnigate123`（可通过环境变量 `OMNIGATE_ADMIN_USER` / `OMNIGATE_ADMIN_PASSWORD` 修改）
+访问控制台：http://127.0.0.1:8080
+- 默认根管理员账号：`admin` / `omnigate123`（可通过环境变量 `OMNIGATE_ADMIN_USER` / `OMNIGATE_ADMIN_PASSWORD` 修改）
+- OpenAPI 文档：http://127.0.0.1:8080/docs
+- 健康与就绪探针：http://127.0.0.1:8080/health 与 http://127.0.0.1:8080/health/ready
+- Prometheus 指标：http://127.0.0.1:8080/metrics
 
-### 方式二：Docker Compose 一键部署（含 Redis 分布式限流与缓存）
+### 方式二：Docker Compose 一键部署（含 Redis）
 
 ```bash
 cp .env.example .env
@@ -87,7 +85,9 @@ docker compose up -d --build
 
 ---
 
-## Python OpenAI SDK 接入示例
+## SDK 接入示例
+
+### OpenAI Python SDK
 
 ```python
 from openai import OpenAI
@@ -98,7 +98,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="chat-smart",
+    model="chat-smart",  # 或 "auto-route" 启用智能分级路由
     messages=[{"role": "user", "content": "帮我查询北京今天的天气"}],
     extra_body={"enable_thinking": True},
     stream=True,
@@ -109,19 +109,26 @@ for chunk in resp:
         print(delta.content, end="", flush=True)
 ```
 
+### Anthropic SDK / Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+export ANTHROPIC_API_KEY="<在控制台「应用管理」创建的应用 App Key>"
+```
+
 ---
 
 ## 编写外部热插拔插件
 
-在 `backend/plugins_ext/` 下新建任意 `.py` 文件，继承 `BasePlugin` 并在控制台点击「热重载扩展插件」即可自动出现在「策略中心 → 扩展策略」：
+在 `backend/plugins_ext/` 下新建 `.py` 文件（或直接在控制台「策略中心 → 插件源码编辑器」在线编写保存），继承 `BasePlugin` 即可免重启热重载生效：
 
 ```python
-from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
+from app.core.plugin_engine import BasePlugin, PluginContext
 
 class MyCustomPolicy(BasePlugin):
     name = "my_custom_policy"
     title = "我的自定义业务策略"
-    description = "示例外部插件"
+    description = "示例外部热插拔策略插件"
     default_priority = 35
     phase = "pre"
     default_fail_mode = "closed"
@@ -141,4 +148,11 @@ cd backend
 pytest -v
 ```
 
-当前覆盖 19 组端到端集成测试：多供应商与主备 Key 兜底、多维高低峰计费、隐私脱敏与流式还原、响应缓存、RPM/TPM 限流、App Key 脱敏轮换、模型级白名单授权、Agent Tool Calling / 多模态 / 深度思考透传、外部插件热加载、Admin JWT 登录与上游 Key 密文落库、Memory/Redis 可插拔存储适配。
+当前覆盖 **32 组端到端集成测试**，全面验证：
+- 多供应商、主备 Key 容灾熔断与批量导入模型
+- 多维高低峰计费、免费额度池与日/月周期预算自动清零
+- 隐私脱敏（跨分片流式还原 + 多租户缓存隔离）、防提示词注入与精确/语义缓存
+- OpenAI `/v1/chat/completions`、`/v1/embeddings` 与 Anthropic `/v1/messages` 双协议透传（Tool Calling / 多模态 / 深度思考）
+- 智能路由、Prompt Hub 模板注入、Webhook 告警、Prometheus 指标与策略中心 0 成本仿真 (`Dry-Run`)
+- 完整 RBAC 角色权限树、数据范围隔离、免发版动态菜单与按钮、管理操作审计 CSV 导出
+- 安全加固（SSRF 防护、登录防爆破、Fernet 密文存储、JWT `jti` 登出吊销、脱敏配置迁移与 K8s `/health/ready` 探针）

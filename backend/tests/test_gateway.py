@@ -1825,3 +1825,163 @@ async def test_rbac_dynamic_menu_and_button_management_and_sidebar_filtering():
             assert (await client.delete(f"/api/rbac/roles/{docs_role_id}", headers=admin_hdr)).status_code == 200
     finally:
         settings.omnigate_admin_auth_enabled = prev_auth
+
+
+@pytest.mark.asyncio
+async def test_v2_enterprise_features_pagination_dry_run_periodic_budget_batch_import_config_logout_ready():
+    """Verify 10-item enterprise optimization: readiness probe, observability headers, dry-run, batch models, periodic budgets, paginated logs, config export/import, JWT logout revocation & admin audit CSV."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func, select
+    from app.config import settings
+    from app.db.models import AuditLog, VirtualKey
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. K8s readiness probe + observability response headers
+        r_ready = await client.get("/health/ready")
+        assert r_ready.status_code == 200
+        assert r_ready.json()["status"] == "ready"
+        assert r_ready.json()["checks"]["database"] == "ok"
+        assert r_ready.headers.get("X-Request-Id")
+        assert r_ready.headers.get("X-Process-Time-Ms") is not None
+
+        # 2. Policy Center Zero-Cost Dry-Run Simulation (no audit log written, no cost)
+        async with AsyncSessionLocal() as db:
+            logs_before = (await db.scalar(select(func.count(AuditLog.id)))) or 0
+
+        r_dry = await client.post(
+            "/api/plugins/dry-run",
+            json={
+                "model": "auto-route",
+                "prompt": "请用 Python 设计分布式限流器，联系人 13812345678，邮箱 ops@example.com",
+            },
+        )
+        assert r_dry.status_code == 200
+        dry_data = r_dry.json()
+        assert dry_data["blocked"] is False
+        assert dry_data["routed_model"] == "chat-smart"
+        masked_map = {item["placeholder"]: item["original"] for item in dry_data["pii_diff"]["masked_items"]}
+        assert masked_map.get("[PHONE_1]") == "13812345678"
+        assert masked_map.get("[EMAIL_1]") == "ops@example.com"
+        assert len(dry_data["plugin_trace"]) >= 2
+        assert dry_data["routed_target"]
+
+        async with AsyncSessionLocal() as db:
+            logs_after = (await db.scalar(select(func.count(AuditLog.id)))) or 0
+        assert logs_after == logs_before
+
+        # 3. Provider Batch Import Models (create + idempotent skip)
+        providers = (await client.get("/api/providers")).json()
+        mock_pid = next(p["id"] for p in providers if p["adapter_type"] == "mock")
+        batch_payload = {
+            "provider_id": mock_pid,
+            "models": [
+                {"model_name": "batch-demo-a", "upstream_model": "mock-a", "price_in": 1.0, "price_out": 2.0},
+                {"model_name": "batch-demo-b", "upstream_model": "mock-b", "price_in": 2.0, "price_out": 4.0},
+            ],
+        }
+        r_b1 = await client.post("/api/models/batch", json=batch_payload)
+        assert r_b1.status_code == 200
+        assert set(r_b1.json()["created"]) == {"batch-demo-a", "batch-demo-b"}
+        assert r_b1.json()["skipped"] == []
+
+        r_b2 = await client.post("/api/models/batch", json=batch_payload)
+        assert r_b2.status_code == 200
+        assert r_b2.json()["created"] == []
+        assert set(r_b2.json()["skipped"]) == {"batch-demo-a", "batch-demo-b"}
+
+        # Cleanup batch models
+        all_models = (await client.get("/api/models")).json()
+        for m in all_models:
+            if m["model_name"] in {"batch-demo-a", "batch-demo-b"}:
+                assert (await client.delete(f"/api/models/{m['id']}")).status_code == 200
+
+        # 4. Periodic App Budgets (daily auto-rollover + manual reset)
+        r_app = await client.post(
+            "/api/keys",
+            json={"name": "Daily Budget App", "budget_cny": 50.0, "budget_period": "daily"},
+        )
+        assert r_app.status_code == 200
+        app_id = r_app.json()["id"]
+        app_key = r_app.json()["plain_key"]
+        assert r_app.json()["budget_period"] == "daily"
+
+        # Simulate yesterday's usage -> listing keys triggers automatic rollover to 0
+        async with AsyncSessionLocal() as db:
+            k_row = await db.get(VirtualKey, app_id)
+            assert k_row is not None
+            k_row.used_cny = 12.34
+            k_row.budget_reset_at = datetime.now(timezone.utc) - timedelta(days=2)
+            await db.commit()
+
+        keys_list = (await client.get("/api/keys")).json()
+        reloaded = next(k for k in keys_list if k["id"] == app_id)
+        assert reloaded["used_cny"] == 0.0
+
+        # Manual reset endpoint
+        async with AsyncSessionLocal() as db:
+            k_row = await db.get(VirtualKey, app_id)
+            assert k_row is not None
+            k_row.used_cny = 8.88
+            await db.commit()
+        r_reset = await client.post(f"/api/keys/{app_id}/reset-budget")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["used_cny"] == 0.0
+
+        # 5. Server-side Paginated & Multi-filter Audit Logs
+        r_chat = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "paginated audit probe 98765"}]},
+        )
+        assert r_chat.status_code == 200
+
+        r_logs = await client.get("/api/logs?paginated=true&status=ok&limit=5&offset=0&q=98765")
+        assert r_logs.status_code == 200
+        page_data = r_logs.json()
+        assert {"items", "total", "limit", "offset"}.issubset(page_data.keys())
+        assert page_data["total"] >= 1
+        assert any("98765" in (row.get("prompt_preview") or "") for row in page_data["items"])
+
+        # 6. Sanitized Config Export & Dry-Run Import
+        r_exp = await client.get("/api/config/export")
+        assert r_exp.status_code == 200
+        bundle = r_exp.json()
+        assert bundle["schema_version"] == "omnigate.config.v1"
+        assert "sk-omni-" not in str(bundle)
+        assert len(bundle["plugins"]) >= 7
+        assert len(bundle["menus"]) >= 10
+
+        r_imp_dry = await client.post("/api/config/import", json={"bundle": bundle, "dry_run": True})
+        assert r_imp_dry.status_code == 200
+        assert r_imp_dry.json()["dry_run"] is True
+        assert r_imp_dry.json()["summary"]["plugins_updated"] >= 7
+
+        # 7. Admin Operation Audit CSV Export
+        r_csv = await client.get("/api/admin-audit-logs/export?resource_type=all")
+        assert r_csv.status_code == 200
+        assert "text/csv" in r_csv.headers.get("content-type", "")
+        assert r_csv.text.startswith("\ufeff时间(UTC)")
+
+    # 8. Server-side JWT Logout Revocation (jti blacklist)
+    prev_auth = settings.omnigate_admin_auth_enabled
+    settings.omnigate_admin_auth_enabled = True
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_login = await client.post(
+                "/api/auth/login",
+                json={"username": settings.omnigate_admin_user, "password": settings.omnigate_admin_password},
+            )
+            assert r_login.status_code == 200
+            token = r_login.json()["access_token"]
+            hdr = {"Authorization": f"Bearer {token}"}
+
+            assert (await client.get("/api/auth/me", headers=hdr)).status_code == 200
+            r_logout = await client.post("/api/auth/logout", headers=hdr)
+            assert r_logout.status_code == 200
+            assert r_logout.json()["ok"] is True
+
+            # Reusing the revoked JWT MUST return 401
+            r_after = await client.get("/api/auth/me", headers=hdr)
+            assert r_after.status_code == 401
+    finally:
+        settings.omnigate_admin_auth_enabled = prev_auth

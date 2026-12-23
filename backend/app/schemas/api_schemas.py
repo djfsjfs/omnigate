@@ -200,6 +200,7 @@ class VirtualKeyCreateRequest(BaseModel):
     rpm_limit: int = Field(default=0, ge=0)
     tpm_limit: int = Field(default=0, ge=0)
     budget_cny: float = Field(default=20.0, gt=0)
+    budget_period: Literal["total", "daily", "monthly"] = "total"
 
 
 class VirtualKeyUpdateRequest(BaseModel):
@@ -209,4 +210,29 @@ class VirtualKeyUpdateRequest(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=0)
     tpm_limit: int | None = Field(default=None, ge=0)
     budget_cny: float | None = Field(default=None, gt=0)
+    budget_period: Literal["total", "daily", "monthly"] | None = None
     active: bool | None = None
+
+
+class BatchModelItem(BaseModel):
+    model_name: str
+    upstream_model: str | None = None
+    context_length: int = Field(default=128000, ge=1024)
+    max_output_tokens: int = Field(default=8192, ge=256)
+    price_in_per_1m: float = Field(default=2.0, ge=0)
+    price_out_per_1m: float = Field(default=8.0, ge=0)
+    price_cache_hit_per_1m: float = Field(default=0.5, ge=0)
+
+
+class BatchModelImportRequest(BaseModel):
+    provider_id: int
+    bound_key_id: int | None = None
+    fallback_to_backup_keys: bool = True
+    models: list[BatchModelItem] = Field(default_factory=list)
+
+
+class PluginDryRunRequest(BaseModel):
+    model: str = "chat-smart"
+    app_id: int | None = None
+    prompt: str = ""
+    messages: list[ChatMessage] | None = None

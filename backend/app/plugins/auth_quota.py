@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -7,6 +8,31 @@ from sqlalchemy.orm import selectinload
 
 from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
 from app.db.models import VirtualKey
+
+
+def maybe_reset_periodic_budget(key_rec: VirtualKey, now: datetime | None = None) -> bool:
+    """Auto-reset used_cny when crossing a UTC day ('daily') or UTC month ('monthly') boundary."""
+    period = (getattr(key_rec, "budget_period", None) or "total").strip().lower()
+    if period not in {"daily", "monthly"}:
+        return False
+    cur = now or datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+    anchor = key_rec.budget_reset_at or key_rec.created_at
+    if anchor is None:
+        key_rec.budget_reset_at = cur
+        return True
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    should_reset = (
+        (period == "daily" and anchor.date() < cur.date())
+        or (period == "monthly" and (anchor.year, anchor.month) < (cur.year, cur.month))
+    )
+    if should_reset:
+        key_rec.used_cny = 0.0
+        key_rec.budget_reset_at = cur
+        return True
+    return False
 
 
 class AuthQuotaPlugin(BasePlugin):
@@ -96,6 +122,9 @@ class AuthQuotaPlugin(BasePlugin):
 
         if config.get("reject_disabled_key", True) and not key_rec.active:
             raise PluginBlockError(401, "key_disabled", f"应用「{key_rec.name}」已被禁用", self.name)
+
+        if maybe_reset_periodic_budget(key_rec):
+            await ctx.db.commit()
 
         grants = list(key_rec.model_grants or [])
         matched_grant = next((g for g in grants if g.model_name == ctx.logical_model), None)

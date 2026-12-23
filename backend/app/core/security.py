@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import os
+import secrets
 import time
 from collections import deque
 from typing import Any
@@ -153,6 +154,30 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+_REVOKED_JTIS: dict[str, int] = {}  # jti -> exp_ts
+
+
+def _prune_revoked_jtis(now: int) -> None:
+    expired = [k for k, exp in _REVOKED_JTIS.items() if exp < now]
+    for k in expired:
+        _REVOKED_JTIS.pop(k, None)
+
+
+def revoke_admin_token(token: str) -> bool:
+    """Revoke a valid admin JWT by recording its jti until expiry."""
+    try:
+        payload = verify_admin_token(token)
+    except HTTPException:
+        return False
+    jti = str(payload.get("jti") or "").strip()
+    exp = int(payload.get("exp") or (int(time.time()) + 3600))
+    if jti:
+        _prune_revoked_jtis(int(time.time()))
+        _REVOKED_JTIS[jti] = exp
+        return True
+    return False
+
+
 def create_admin_token(username: str, role: str = "super_admin") -> tuple[str, int]:
     now = int(time.time())
     expires_in = max(300, int(settings.omnigate_jwt_expire_hours) * 3600)
@@ -160,6 +185,7 @@ def create_admin_token(username: str, role: str = "super_admin") -> tuple[str, i
     payload = {
         "sub": username,
         "role": role,
+        "jti": secrets.token_hex(12),
         "iat": now,
         "exp": now + expires_in,
     }
@@ -182,8 +208,14 @@ def verify_admin_token(token: str) -> dict[str, Any]:
         if not hmac.compare_digest(expected_sig, actual_sig):
             raise ValueError("invalid signature")
         payload = json.loads(_b64url_decode(p_b64).decode("utf-8"))
-        if int(payload.get("exp", 0)) < int(time.time()):
+        now = int(time.time())
+        if int(payload.get("exp", 0)) < now:
             raise ValueError("token expired")
+        jti = str(payload.get("jti") or "")
+        if jti and jti in _REVOKED_JTIS:
+            if _REVOKED_JTIS[jti] >= now:
+                raise ValueError("token revoked")
+            _REVOKED_JTIS.pop(jti, None)
         return payload
     except Exception as exc:
         raise HTTPException(status_code=401, detail="管理员登录已失效，请重新登录") from exc

@@ -1,0 +1,144 @@
+<script setup lang="ts">
+import type { AuditLogItem } from '../api/client'
+
+defineProps<{
+  log: AuditLogItem
+  canReplay: boolean
+  formatTime: (iso: string | null) => string
+  pluginTitle: (name: string) => string
+}>()
+
+defineEmits<{
+  (e: 'close'): void
+  (e: 'copy', text: string, label: string): void
+  (e: 'replay', log: AuditLogItem): void
+}>()
+</script>
+
+<template>
+  <div
+    @click.self="$emit('close')"
+    class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+  >
+    <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
+      <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
+        <div class="space-y-1 min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="font-semibold text-sm">审计日志详情</span>
+            <span
+              :class="log.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'"
+              class="px-2 py-0.5 rounded font-mono font-semibold"
+            >
+              HTTP {{ log.status_code }}
+            </span>
+            <span v-for="t in log.tags" :key="t" class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ t }}</span>
+          </div>
+          <div class="flex items-center gap-2 font-mono og-muted flex-wrap">
+            <span>{{ log.request_id }}</span>
+            <span>·</span>
+            <span>{{ formatTime(log.created_at) }}</span>
+            <button
+              @click="$emit('copy', log.request_id, 'Request ID')"
+              class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+            >
+              复制 ID
+            </button>
+          </div>
+        </div>
+        <button @click="$emit('close')" class="og-icon-btn">✕</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto flex-1 space-y-4">
+        <div class="og-surface border rounded-xl p-3.5 grid grid-cols-2 gap-3">
+          <div>
+            <div class="og-muted">调用应用 Key</div>
+            <div class="font-mono font-medium mt-0.5">{{ log.key_value }}</div>
+          </div>
+          <div>
+            <div class="og-muted">目标模型 → 命中供应商</div>
+            <div class="font-mono font-medium mt-0.5">
+              {{ log.logical_model }} → {{ log.provider_name }}
+              <span v-if="log.provider_key_label">[{{ log.provider_key_label }}]</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div class="og-surface border rounded-lg p-2.5">
+            <div class="og-muted">首字 TTFT</div>
+            <div class="font-mono font-semibold text-sm mt-0.5 og-tabular">{{ log.ttft_ms }} ms</div>
+          </div>
+          <div class="og-surface border rounded-lg p-2.5">
+            <div class="og-muted">总耗时</div>
+            <div class="font-mono font-semibold text-sm mt-0.5 og-tabular">{{ log.total_ms }} ms</div>
+          </div>
+          <div class="og-surface border rounded-lg p-2.5">
+            <div class="og-muted">Token (入/出)</div>
+            <div class="font-mono font-semibold text-sm mt-0.5 og-tabular">{{ log.prompt_tokens }} / {{ log.completion_tokens }}</div>
+          </div>
+          <div class="og-surface border rounded-lg p-2.5">
+            <div class="og-muted">本次费用</div>
+            <div class="font-mono font-semibold text-sm mt-0.5 og-tabular">¥{{ log.cost_cny.toFixed(6) }}</div>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">请求内容摘要 (Prompt Preview)</span>
+            <button
+              v-if="log.prompt_preview"
+              @click="$emit('copy', log.prompt_preview, '请求摘要')"
+              class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer"
+            >
+              复制
+            </button>
+          </div>
+          <div class="og-code border rounded-xl p-3 font-mono whitespace-pre-wrap break-all leading-relaxed">
+            {{ log.prompt_preview || '（无文本摘要）' }}
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="font-semibold">策略插件执行链路 ({{ log.plugin_trace.length }})</div>
+          <div v-if="!log.plugin_trace.length" class="og-muted py-6 text-center og-surface border rounded-xl">
+            无插件轨迹记录
+          </div>
+          <div
+            v-for="(item, idx) in log.plugin_trace"
+            :key="idx"
+            :class="item.status === 'error' ? 'og-badge-danger' : item.status === 'warn' ? 'og-badge-warn' : 'og-badge-success'"
+            class="p-3 rounded-xl space-y-1"
+          >
+            <div class="flex items-center justify-between font-semibold">
+              <span><span class="font-mono mr-1">[P{{ item.priority }}]</span>{{ pluginTitle(item.plugin) }}</span>
+              <span class="font-mono">{{ item.phase }} · {{ item.duration_ms }}ms</span>
+            </div>
+            <div class="leading-relaxed">{{ item.detail }}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="p-4 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2">
+          <button
+            v-if="canReplay"
+            @click="$emit('replay', log)"
+            class="og-btn-primary px-3.5 py-2 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1.5"
+          >
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>回放到在线调试</span>
+          </button>
+          <button
+            @click="$emit('copy', JSON.stringify(log, null, 2), '完整审计日志 JSON')"
+            class="og-badge-accent px-3 py-2 rounded-lg font-medium cursor-pointer"
+          >
+            复制完整 JSON
+          </button>
+        </div>
+        <button @click="$emit('close')" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
+          关闭 (Esc)
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

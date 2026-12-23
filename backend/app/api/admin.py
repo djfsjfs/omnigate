@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -20,7 +20,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
-from app.core.plugin_engine import plugin_manager
+from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
 from app.core.providers import breaker_key_for_api_key, provider_registry
@@ -48,6 +48,7 @@ from app.core.security import (
     require_perm,
     require_super_admin,
     resolve_principal_from_username,
+    revoke_admin_token,
     validate_upstream_base_url,
     verify_admin_credentials,
     verify_admin_token,
@@ -71,10 +72,13 @@ from app.db.models import (
     VirtualKey,
 )
 from app.plugins import rate_limit_plugin, response_cache_plugin, semantic_cache_plugin
+from app.plugins.auth_quota import maybe_reset_periodic_budget
 from app.schemas.api_schemas import (
     AppGrantsUpdateRequest,
+    BatchModelImportRequest,
     ModelCreateRequest,
     ModelUpdateRequest,
+    PluginDryRunRequest,
     PluginOverrideRequest,
     PluginUpdateRequest,
     ProviderApiKeyInput,
@@ -195,6 +199,37 @@ async def admin_login(
 @auth_router.get("/me")
 async def admin_me(principal: AuthPrincipal = Depends(get_current_principal)) -> dict[str, Any]:
     return principal.to_dict()
+
+
+@auth_router.post("/logout")
+async def admin_logout(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    revoked = False
+    actor = "anonymous"
+    role = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        try:
+            payload = verify_admin_token(token)
+            actor = str(payload.get("sub") or "admin")
+            role = str(payload.get("role") or "")
+        except HTTPException:
+            pass
+        revoked = revoke_admin_token(token)
+    if revoked:
+        await record_admin_audit(
+            db,
+            AuthPrincipal(user_id=None, username=actor, display_name=actor, role_code=role, role_name=role, data_scope="all"),
+            action="auth.logout",
+            resource_type="auth",
+            resource_name=actor,
+            detail="主动退出并吊销当前 JWT 会话",
+            request=request,
+        )
+    return {"ok": True, "revoked": revoked}
 
 
 @auth_router.post("/change-password")
@@ -358,6 +393,100 @@ async def reload_external_plugins(db: AsyncSession = Depends(get_db)) -> dict[st
     result = load_external_plugins()
     await plugin_manager.sync_from_db(db)
     return {"ok": True, **result}
+
+
+@router.post("/plugins/dry-run")
+async def dry_run_plugins(
+    body: PluginDryRunRequest,
+    principal: AuthPrincipal = Depends(require_perm("plugins:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """零成本策略管线仿真演练：仅执行前置策略链，不扣减预算/限流，不请求上游模型。"""
+    await plugin_manager.sync_from_db(db)
+    key_val = ""
+    vk: VirtualKey | None = None
+    if body.app_id is not None:
+        vk = await _load_key_full(db, body.app_id)
+        if not principal.can_access_app(vk):
+            raise HTTPException(status_code=403, detail="权限不足：当前数据范围无法使用该应用进行仿真")
+        key_val = vk.key_value
+
+    messages = (
+        [m.model_dump(exclude_none=True) for m in body.messages]
+        if body.messages
+        else [{"role": "user", "content": body.prompt or "请测试策略管线"}]
+    )
+    ctx = PluginContext(
+        api_key=key_val or "dry-run-preview",
+        logical_model=body.model.strip() or "chat-smart",
+        messages=messages,
+        db=db,
+        key_record=vk,
+    )
+    skip_mutating = {"auth_quota", "rate_limit", "response_cache", "semantic_cache"}
+    active_pre = plugin_manager.resolve_active(key_val or None, phase="pre")
+    original_model = ctx.logical_model
+    blocked = False
+    status_code = 200
+    error_code = ""
+    error_message = ""
+
+    for item in active_pre:
+        if item.plugin.name in skip_mutating:
+            continue
+        t0 = time.monotonic()
+        try:
+            detail = await item.plugin.before_request(ctx, item.config)
+            dur = max(0, int((time.monotonic() - t0) * 1000))
+            if detail:
+                ctx.add_trace(item.plugin.name, "pre", item.priority, "ok", detail, dur)
+        except PluginBlockError as exc:
+            dur = max(0, int((time.monotonic() - t0) * 1000))
+            custom_code = str(item.config.get("custom_error_code") or "").strip()
+            custom_msg = str(item.config.get("custom_error_message") or "").strip()
+            blocked = True
+            status_code = exc.status_code
+            error_code = custom_code or exc.error_code
+            error_message = custom_msg or exc.message
+            ctx.add_trace(item.plugin.name, "pre", item.priority, "error", f"拦截({status_code}): {error_message}", dur)
+            ctx.tags.add("blocked")
+            break
+        except Exception as exc:
+            dur = max(0, int((time.monotonic() - t0) * 1000))
+            if item.fail_mode == "closed":
+                blocked = True
+                status_code = 500
+                error_code = "plugin_runtime_error"
+                error_message = str(exc)
+                ctx.add_trace(item.plugin.name, "pre", item.priority, "error", f"异常阻断: {exc}", dur)
+                break
+            ctx.add_trace(item.plugin.name, "pre", item.priority, "warn", f"异常放行: {exc}", dur)
+
+    routed_target = ""
+    if ctx.route_candidates:
+        first_c = ctx.route_candidates[0]
+        routed_target = f"{first_c.provider.name} [{first_c.key_label}] → {first_c.provider_model.upstream_model}"
+
+    pii_diff = None
+    if ctx.pii_map:
+        pii_diff = {
+            "masked_items": [{"placeholder": k, "original": v} for k, v in ctx.pii_map.items()],
+        }
+
+    return {
+        "blocked": blocked,
+        "status_code": status_code,
+        "error_code": error_code,
+        "error_message": error_message,
+        "original_model": original_model,
+        "routed_model": ctx.logical_model,
+        "routed_target": routed_target,
+        "candidate_count": len(ctx.route_candidates),
+        "pii_diff": pii_diff,
+        "final_messages": ctx.messages,
+        "tags": sorted(ctx.tags),
+        "plugin_trace": [t.__dict__ for t in ctx.plugin_trace],
+    }
 
 
 # ==================== PROVIDERS + MULTI-KEY (FAILOVER ONLY) ====================
@@ -864,6 +993,64 @@ async def update_managed_model(
     return _model_to_dict(result.scalar_one())
 
 
+@router.post("/models/batch")
+async def batch_import_models(
+    body: BatchModelImportRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    p = await _load_provider_full(db, body.provider_id)
+    if body.bound_key_id is not None and not any(k.id == body.bound_key_id for k in p.api_keys):
+        raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于该供应商")
+    existing_names = {
+        m.model_name
+        for m in (
+            await db.execute(select(ProviderModel).where(ProviderModel.provider_id == body.provider_id))
+        ).scalars().all()
+    }
+    created_names: list[str] = []
+    skipped_names: list[str] = []
+    for item in body.models:
+        mname = item.model_name.strip()
+        if not mname:
+            continue
+        if mname in existing_names or mname in created_names:
+            skipped_names.append(mname)
+            continue
+        db.add(
+            ProviderModel(
+                provider_id=body.provider_id,
+                model_name=mname,
+                upstream_model=(item.upstream_model or mname).strip(),
+                bound_key_id=body.bound_key_id,
+                fallback_to_backup_keys=body.fallback_to_backup_keys,
+                priority=1,
+                price_in_per_1m=item.price_in_per_1m,
+                price_out_per_1m=item.price_out_per_1m,
+                price_cache_hit_per_1m=item.price_cache_hit_per_1m,
+                context_length=item.context_length,
+                max_input_tokens=item.context_length,
+                max_output_tokens=item.max_output_tokens,
+                enabled=True,
+            )
+        )
+        created_names.append(mname)
+
+    await db.commit()
+    if created_names:
+        await record_admin_audit(
+            db,
+            principal,
+            action="model.batch_create",
+            resource_type="model",
+            resource_name=p.name,
+            detail=f"批量导入 {len(created_names)} 个模型（跳过 {len(skipped_names)} 个重复）",
+            request=request,
+        )
+    return {"ok": True, "created": created_names, "skipped": skipped_names}
+
+
 @router.delete("/models/{model_id}", dependencies=[Depends(require_perm("models:write"))])
 async def delete_managed_model(
     model_id: int,
@@ -970,6 +1157,8 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         "current_tpm": cur_tpm,
         "budget_cny": k.budget_cny,
         "used_cny": round(k.used_cny, 6),
+        "budget_period": getattr(k, "budget_period", None) or "total",
+        "budget_reset_at": k.budget_reset_at.isoformat() if getattr(k, "budget_reset_at", None) else None,
         "active": k.active,
         "owner_user_id": k.owner_user_id,
         "created_at": k.created_at.isoformat() if k.created_at else None,
@@ -1003,7 +1192,14 @@ async def list_keys(
         .options(selectinload(VirtualKey.model_grants))
         .order_by(desc(VirtualKey.id))
     )
-    items = [k for k in result.scalars().all() if principal.can_access_app(k)]
+    all_keys = list(result.scalars().all())
+    any_reset = False
+    for k in all_keys:
+        if maybe_reset_periodic_budget(k):
+            any_reset = True
+    if any_reset:
+        await db.commit()
+    items = [k for k in all_keys if principal.can_access_app(k)]
     return [_key_to_dict(k, include_plain=False) for k in items]
 
 
@@ -1024,13 +1220,21 @@ async def create_key(
         tpm_limit=body.tpm_limit,
         budget_cny=body.budget_cny,
         used_cny=0.0,
+        budget_period=body.budget_period,
+        budget_reset_at=datetime.now(timezone.utc),
         active=True,
         owner_user_id=principal.user_id,
     )
     db.add(k)
     await db.commit()
     await record_admin_audit(
-        db, principal, action="app.create", resource_type="app", resource_name=k.name, detail=f"budget=¥{k.budget_cny}", request=request
+        db,
+        principal,
+        action="app.create",
+        resource_type="app",
+        resource_name=k.name,
+        detail=f"budget=¥{k.budget_cny} ({k.budget_period})",
+        request=request,
     )
     return _key_to_dict(await _load_key_full(db, k.id), include_plain=True)
 
@@ -1123,6 +1327,32 @@ async def rotate_key(
     return _key_to_dict(await _load_key_full(db, key_id), include_plain=True)
 
 
+@router.post("/keys/{key_id}/reset-budget")
+async def reset_app_budget(
+    key_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
+    prev_used = round(k.used_cny, 6)
+    k.used_cny = 0.0
+    k.budget_reset_at = datetime.now(timezone.utc)
+    await db.commit()
+    await record_admin_audit(
+        db,
+        principal,
+        action="app.reset_budget",
+        resource_type="app",
+        resource_name=k.name,
+        detail=f"手动清零本期消耗（原 ¥{prev_used}）",
+        request=request,
+    )
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
+
+
 # ==================== LOGS & STATS ====================
 
 
@@ -1142,21 +1372,46 @@ async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> se
 @router.get("/logs")
 async def list_logs(
     tag: str = Query(default="all"),
+    status: str = Query(default="all"),  # all | ok | error
+    q: str = Query(default=""),
+    model: str = Query(default=""),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
     principal: AuthPrincipal = Depends(require_perm("logs:read")),
     db: AsyncSession = Depends(get_db),
-) -> list[dict[str, Any]]:
+) -> Any:
     allowed_keys = await _visible_key_filters(db, principal)
     if allowed_keys is not None and not allowed_keys:
-        return []
-    stmt = select(AuditLog).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
+        return {"items": [], "total": 0, "limit": limit, "offset": offset} if paginated else []
+
+    filters: list[Any] = []
     if allowed_keys is not None:
-        stmt = stmt.where(AuditLog.key_value.in_(allowed_keys))
+        filters.append(AuditLog.key_value.in_(allowed_keys))
     if tag and tag != "all":
-        stmt = stmt.where(AuditLog.tags.contains(tag))
-    result = await db.execute(stmt)
-    return [
+        filters.append(AuditLog.tags.contains(tag))
+    if status == "ok":
+        filters.append(AuditLog.status_code == 200)
+    elif status == "error":
+        filters.append(AuditLog.status_code != 200)
+    if model.strip():
+        filters.append(AuditLog.logical_model == model.strip())
+    q_clean = q.strip()
+    if q_clean:
+        like_pat = f"%{q_clean}%"
+        filters.append(
+            or_(
+                AuditLog.request_id.ilike(like_pat),
+                AuditLog.logical_model.ilike(like_pat),
+                AuditLog.provider_name.ilike(like_pat),
+                AuditLog.key_value.ilike(like_pat),
+                AuditLog.prompt_preview.ilike(like_pat),
+            )
+        )
+
+    stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    items = [
         {
             "id": row.id,
             "request_id": row.request_id,
@@ -1175,8 +1430,12 @@ async def list_logs(
             "plugin_trace": json.loads(row.plugin_trace_json or "[]"),
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }
-        for row in result.scalars().all()
+        for row in rows
     ]
+    if not paginated:
+        return items
+    total = (await db.scalar(select(func.count(AuditLog.id)).where(*filters))) or 0
+    return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
 @router.get("/stats", dependencies=[Depends(require_perm("overview:read"))])
@@ -2157,6 +2416,259 @@ async def list_admin_audit_logs(
         }
         for r in rows
     ]
+
+
+@router.get("/admin-audit-logs/export", dependencies=[Depends(require_perm("admin_audit:read"))])
+async def export_admin_audit_csv(
+    resource_type: str = Query(default="all"),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(2000)
+    if resource_type and resource_type != "all":
+        stmt = stmt.where(AdminAuditLog.resource_type == resource_type)
+    rows = (await db.execute(stmt)).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["时间(UTC)", "操作人", "角色", "动作", "资源类型", "操作对象", "变更明细", "来源 IP"])
+    for r in rows:
+        writer.writerow(
+            [
+                r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
+                r.actor_username,
+                r.actor_role,
+                r.action,
+                r.resource_type,
+                r.resource_name,
+                r.detail,
+                r.client_ip,
+            ]
+        )
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    filename = f"omnigate_admin_audit_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ==================== CONFIG BACKUP EXPORT / IMPORT (SANITIZED) ====================
+
+
+class ConfigImportRequest(BaseModel):
+    bundle: dict[str, Any]
+    dry_run: bool = False
+
+
+@router.get("/config/export", dependencies=[Depends(require_perm("rbac:manage"))])
+async def export_config_bundle(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """导出脱敏后的平台配置快照（插件、Prompt 模板、角色、动态菜单），不包含任何上游密钥。"""
+    plugins_rows = (await db.execute(select(PluginConfig).order_by(PluginConfig.priority))).scalars().all()
+    prompts_rows = (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
+    roles_rows = (await db.execute(select(Role).order_by(Role.id))).scalars().all()
+    menus_rows = (await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all()
+    menu_code_by_id = {m.id: m.code for m in menus_rows}
+
+    return {
+        "schema_version": "omnigate.config.v1",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "note": "已自动脱敏：不包含上游供应商 API Key、应用 App Key 与用户密码哈希",
+        "plugins": [
+            {
+                "plugin_name": p.name,
+                "enabled": p.enabled,
+                "priority": p.priority,
+                "fail_mode": p.fail_mode,
+                "config": json.loads(p.config_json or "{}"),
+            }
+            for p in plugins_rows
+        ],
+        "prompts": [
+            {
+                "name": pt.name,
+                "description": pt.description,
+                "content": pt.content,
+                "target_scope": pt.target_scope,
+                "inject_mode": pt.inject_mode,
+                "enabled": pt.enabled,
+            }
+            for pt in prompts_rows
+        ],
+        "roles": [
+            {
+                "code": r.code,
+                "name": r.name,
+                "description": r.description,
+                "data_scope": r.data_scope,
+                "permissions": json.loads(r.permissions_json or "[]"),
+            }
+            for r in roles_rows
+            if r.code != "super_admin"
+        ],
+        "menus": [
+            {
+                "code": m.code,
+                "parent_code": menu_code_by_id.get(m.parent_id) if m.parent_id else None,
+                "name": m.name,
+                "node_type": m.node_type,
+                "route_type": m.route_type,
+                "component_key": m.component_key,
+                "external_url": m.external_url,
+                "perm_code": m.perm_code,
+                "icon": m.icon,
+                "sort_order": m.sort_order,
+                "visible": m.visible,
+                "enabled": m.enabled,
+                "description": m.description,
+            }
+            for m in menus_rows
+        ],
+    }
+
+
+@router.post("/config/import")
+async def import_config_bundle(
+    body: ConfigImportRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    bundle = body.bundle or {}
+    if bundle.get("schema_version") != "omnigate.config.v1":
+        raise HTTPException(status_code=400, detail="不支持的配置快照版本（需要 omnigate.config.v1）")
+
+    summary = {"plugins_updated": 0, "prompts_upserted": 0, "roles_upserted": 0, "menus_upserted": 0}
+
+    # 1. Plugins
+    for p_in in bundle.get("plugins", []) or []:
+        pname = str(p_in.get("plugin_name") or p_in.get("name") or "").strip()
+        if not pname:
+            continue
+        row = await db.get(PluginConfig, pname)
+        if row is not None:
+            summary["plugins_updated"] += 1
+            if not body.dry_run:
+                row.enabled = bool(p_in.get("enabled", row.enabled))
+                if p_in.get("priority") is not None:
+                    row.priority = int(p_in["priority"])
+                if p_in.get("fail_mode") in {"closed", "open"}:
+                    row.fail_mode = p_in["fail_mode"]
+                if isinstance(p_in.get("config"), dict):
+                    row.config_json = json.dumps(p_in["config"], ensure_ascii=False)
+
+    # 2. Prompts
+    existing_prompts = {pt.name: pt for pt in (await db.execute(select(PromptTemplate))).scalars().all()}
+    for pt_in in bundle.get("prompts", []) or []:
+        name = str(pt_in.get("name") or "").strip()
+        content = str(pt_in.get("content") or "").strip()
+        if not name or not content:
+            continue
+        summary["prompts_upserted"] += 1
+        if not body.dry_run:
+            cur = existing_prompts.get(name)
+            if cur is None:
+                db.add(
+                    PromptTemplate(
+                        name=name,
+                        description=str(pt_in.get("description") or ""),
+                        content=content,
+                        target_scope=str(pt_in.get("target_scope") or "global"),
+                        inject_mode=str(pt_in.get("inject_mode") or "prepend"),
+                        enabled=bool(pt_in.get("enabled", True)),
+                        version=1,
+                    )
+                )
+            else:
+                if cur.content != content:
+                    cur.version = int(cur.version or 1) + 1
+                cur.content = content
+                cur.description = str(pt_in.get("description") or cur.description)
+                cur.target_scope = str(pt_in.get("target_scope") or cur.target_scope)
+                cur.inject_mode = str(pt_in.get("inject_mode") or cur.inject_mode)
+                cur.enabled = bool(pt_in.get("enabled", cur.enabled))
+
+    # 3. Menus (upsert directories -> menus -> buttons in order)
+    existing_menus = {m.code: m for m in (await db.execute(select(MenuItem))).scalars().all()}
+    for m_in in bundle.get("menus", []) or []:
+        code = str(m_in.get("code") or "").strip()
+        if not code or not _SAFE_MENU_CODE_RE.match(code):
+            continue
+        summary["menus_upserted"] += 1
+        if not body.dry_run:
+            pcode = m_in.get("parent_code")
+            pid = existing_menus[pcode].id if (pcode and pcode in existing_menus) else None
+            cur_m = existing_menus.get(code)
+            if cur_m is None:
+                new_m = MenuItem(
+                    parent_id=pid,
+                    code=code,
+                    name=str(m_in.get("name") or code),
+                    node_type=str(m_in.get("node_type") or "menu"),
+                    route_type=str(m_in.get("route_type") or "builtin"),
+                    component_key=str(m_in.get("component_key") or ""),
+                    external_url=_validate_menu_url(str(m_in.get("external_url") or ""), str(m_in.get("route_type") or "builtin")),
+                    perm_code=str(m_in.get("perm_code") or ""),
+                    icon=str(m_in.get("icon") or ""),
+                    sort_order=int(m_in.get("sort_order", 100)),
+                    visible=bool(m_in.get("visible", True)),
+                    enabled=bool(m_in.get("enabled", True)),
+                    is_system=False,
+                    description=str(m_in.get("description") or ""),
+                )
+                db.add(new_m)
+                await db.flush()
+                existing_menus[code] = new_m
+            else:
+                cur_m.name = str(m_in.get("name") or cur_m.name)
+                cur_m.sort_order = int(m_in.get("sort_order", cur_m.sort_order))
+                cur_m.visible = bool(m_in.get("visible", cur_m.visible))
+                if cur_m.code != "menu_rbac":
+                    cur_m.enabled = bool(m_in.get("enabled", cur_m.enabled))
+                cur_m.description = str(m_in.get("description") or cur_m.description)
+
+    # 4. Roles
+    _, extra_codes = await get_all_menus_and_perm_codes(db)
+    existing_roles = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
+    for r_in in bundle.get("roles", []) or []:
+        rcode = str(r_in.get("code") or "").strip().lower()
+        if not rcode or rcode == "super_admin" or not _SAFE_ROLE_CODE_RE.match(rcode):
+            continue
+        summary["roles_upserted"] += 1
+        if not body.dry_run:
+            perms = expand_permissions(r_in.get("permissions") or [], extra_codes)
+            dscope = r_in.get("data_scope") if r_in.get("data_scope") in {"all", "own"} else "all"
+            cur_r = existing_roles.get(rcode)
+            if cur_r is None:
+                db.add(
+                    Role(
+                        code=rcode,
+                        name=str(r_in.get("name") or rcode),
+                        description=str(r_in.get("description") or ""),
+                        is_system=False,
+                        data_scope=dscope,
+                        permissions_json=json.dumps(perms, ensure_ascii=False),
+                    )
+                )
+            else:
+                cur_r.name = str(r_in.get("name") or cur_r.name)
+                cur_r.description = str(r_in.get("description") or cur_r.description)
+                cur_r.data_scope = dscope
+                cur_r.permissions_json = json.dumps(perms, ensure_ascii=False)
+
+    if not body.dry_run:
+        await db.commit()
+        await plugin_manager.sync_from_db(db)
+        await record_admin_audit(
+            db,
+            principal,
+            action="config.import",
+            resource_type="config",
+            resource_name="JSON 配置快照",
+            detail=f"plugins={summary['plugins_updated']}, prompts={summary['prompts_upserted']}, roles={summary['roles_upserted']}, menus={summary['menus_upserted']}",
+            request=request,
+        )
+    return {"ok": True, "dry_run": body.dry_run, "summary": summary}
 
 
 # ==================== EXTERNAL PLUGIN SOURCE EDITOR (plugins_ext/*.py) ====================

@@ -126,6 +126,8 @@ class VirtualKey(Base):
     tpm_limit: Mapped[int] = mapped_column(Integer, default=100000)
     budget_cny: Mapped[float] = mapped_column(Float, default=50.0)
     used_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    budget_period: Mapped[str] = mapped_column(String(16), default="total")  # total | daily | monthly
+    budget_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

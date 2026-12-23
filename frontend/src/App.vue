@@ -1,5 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import AuditLogDrawer from './components/AuditLogDrawer.vue'
+import BatchImportModelsModal from './components/BatchImportModelsModal.vue'
+import CommandPalette, { type CommandPaletteItem } from './components/CommandPalette.vue'
+import ConfigTransferModal from './components/ConfigTransferModal.vue'
+import ConfirmModal from './components/ConfirmModal.vue'
+import ModelPriceCalculator from './components/ModelPriceCalculator.vue'
+import PolicyDryRunModal from './components/PolicyDryRunModal.vue'
+import SdkQuickstartModal from './components/SdkQuickstartModal.vue'
 import {
   api,
   clearAdminToken,
@@ -271,75 +279,107 @@ const hasRealReadyProvider = computed(() =>
   providers.value.some((p) => p.enabled && p.ready && p.adapter_type !== 'mock')
 )
 
+// New Modular Modals (Dry-Run, Batch Import Models, Config Transfer)
+const showDryRunModal = ref(false)
+const batchImportProvider = ref<ProviderItem | null>(null)
+const showConfigTransferModal = ref(false)
+
+// Server-side Paginated & Multi-Filter Audit Logs
+const logStatusFilter = ref<'all' | 'ok' | 'error'>('all')
+const logPage = ref(1)
+const logPageSize = 25
+const logTotal = ref(0)
+const logsLoading = ref(false)
+const logTotalPages = computed(() => Math.max(1, Math.ceil(logTotal.value / logPageSize)))
+
+async function fetchPaginatedLogs(resetPage = false) {
+  if (!can('logs:read')) return
+  if (resetPage) logPage.value = 1
+  logsLoading.value = true
+  try {
+    const res = await api.getLogsPaginated({
+      tag: logFilter.value,
+      status: logStatusFilter.value,
+      q: logSearchQuery.value,
+      limit: logPageSize,
+      offset: (logPage.value - 1) * logPageSize,
+    })
+    logs.value = res.items
+    logTotal.value = res.total
+  } finally {
+    logsLoading.value = false
+  }
+}
+
+async function goLogsPage(nextPage: number) {
+  const clamped = Math.max(1, Math.min(logTotalPages.value, nextPage))
+  if (clamped === logPage.value) return
+  logPage.value = clamped
+  await fetchPaginatedLogs(false)
+}
+
+function replayAuditLog(row: AuditLogItem) {
+  selectedAuditLog.value = null
+  testerMode.value = 'single'
+  if (row.logical_model) testerModel.value = row.logical_model
+  const matchedApp = keys.value.find((k) => k.key_masked === row.key_value)
+  if (matchedApp) testerAppId.value = matchedApp.id
+  testerMessages.value = [
+    { role: 'user', content: row.prompt_preview || '请复现此请求的模型响应' },
+  ]
+  activeTab.value = 'tester'
+  showToast(`已将 ${row.request_id} 回放至在线调试台，点击「发送」即可复现`, 'info')
+}
+
+async function downloadAdminAuditCsv() {
+  try {
+    const res = await fetch(
+      `/api/admin-audit-logs/export?resource_type=${encodeURIComponent(adminAuditFilter.value)}`,
+      { headers: getAuthHeaders() }
+    )
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `omnigate_admin_audit_${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    showToast('已导出管理操作审计 CSV')
+  } catch (e: unknown) {
+    showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function onBatchModelsImported(created: string[], skipped: string[]) {
+  batchImportProvider.value = null
+  await loadProvidersAndModels()
+  const skipMsg = skipped.length ? `，跳过已存在 ${skipped.length} 个` : ''
+  showToast(`已批量导入 ${created.length} 个模型${skipMsg}`)
+}
+
+async function onConfigImported() {
+  showConfigTransferModal.value = false
+  await Promise.all([refreshAuthPrincipal(), loadAll()])
+}
+
 // App SDK Quickstart Guide Modal (OpenAI Python / Anthropic Claude Code / cURL)
 const sdkGuideApp = ref<{ name: string; keyHint: string } | null>(null)
-const sdkGuideTab = ref<'python' | 'anthropic' | 'curl'>('python')
-const sdkGuideModel = ref('')
 
 function openSdkGuide(app: { name: string; key_masked?: string; plain_key?: string }) {
   sdkGuideApp.value = {
     name: app.name,
     keyHint: app.plain_key || app.key_masked || 'sk-omni-your-app-key',
   }
-  sdkGuideModel.value = modelsSummary.value[0]?.model || 'chat-fast'
-  sdkGuideTab.value = 'python'
 }
-
-const sdkGuideCode = computed(() => {
-  const origin = gatewayOrigin || 'http://127.0.0.1:8080'
-  const key = sdkGuideApp.value?.keyHint || 'sk-omni-your-app-key'
-  const model = sdkGuideModel.value || 'chat-fast'
-  if (sdkGuideTab.value === 'python') {
-    return `from openai import OpenAI
-
-client = OpenAI(
-    base_url="${origin}/v1",
-    api_key="${key}",  # 请替换为创建/重置时保存的完整 App Key
-)
-
-resp = client.chat.completions.create(
-    model="${model}",
-    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
-    stream=True,
-)
-for chunk in resp:
-    delta = chunk.choices[0].delta.content or ""
-    print(delta, end="", flush=True)`
-  }
-  if (sdkGuideTab.value === 'anthropic') {
-    return `# 方式一：Claude Code / Anthropic CLI 环境变量直接接入
-export ANTHROPIC_BASE_URL="${origin}"
-export ANTHROPIC_API_KEY="${key}"
-
-# 方式二：Python anthropic SDK
-import anthropic
-
-client = anthropic.Anthropic(
-    base_url="${origin}",
-    api_key="${key}",
-)
-msg = client.messages.create(
-    model="${model}",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "你好，帮我审查这段代码"}],
-)
-print(msg.content[0].text)`
-  }
-  return `curl -X POST "${origin}/v1/chat/completions" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
-  -d '{
-    "model": "${model}",
-    "stream": false,
-    "messages": [{"role": "user", "content": "你好，测试连通性"}]
-  }'`
-})
 
 // Cross-page Troubleshooting Links
 function jumpToLogsByQuery(query: string, tag = 'all') {
   logSearchQuery.value = query
+  logFilter.value = tag
+  logStatusFilter.value = 'all'
   activeTab.value = 'logs'
-  changeLogFilter(tag)
+  fetchPaginatedLogs(true)
   showToast(query ? `已筛选「${query}」的调用审计日志` : '已跳转至审计日志', 'info')
 }
 
@@ -1738,7 +1778,7 @@ async function runModelArena() {
   arenaAbortControllers = []
   await Promise.all([
     api.getStats(buildStatsParams()).then((s) => (stats.value = s)),
-    api.getLogs(logFilter.value).then((l) => (logs.value = l)),
+    fetchPaginatedLogs(false),
     api.getKeys().then((k) => (keys.value = k)),
   ])
 }
@@ -2020,6 +2060,7 @@ const editingKeyId = ref<number | null>(null)
 const newKeyForm = ref({
   name: '新接入应用',
   budget_cny: 20,
+  budget_period: 'total' as 'total' | 'daily' | 'monthly',
 })
 
 // One-time Secret Key Reveal Modal (shown ONLY on create / rotate)
@@ -2154,19 +2195,6 @@ const filteredKeys = computed(() => {
   )
 })
 
-const filteredLogs = computed(() => {
-  const q = logSearchQuery.value.trim().toLowerCase()
-  if (!q) return logs.value
-  return logs.value.filter(
-    (row) =>
-      row.request_id.toLowerCase().includes(q) ||
-      row.logical_model.toLowerCase().includes(q) ||
-      row.provider_name.toLowerCase().includes(q) ||
-      row.key_value.toLowerCase().includes(q) ||
-      (row.prompt_preview || '').toLowerCase().includes(q)
-  )
-})
-
 function formatLogTime(iso: string | null): string {
   if (!iso) return '-'
   const d = new Date(iso)
@@ -2195,14 +2223,6 @@ function clearTesterResponse() {
   testerStreamReasoning.value = ''
   testerStreamToolCalls.value = []
   testerRawSseLines.value = []
-}
-
-interface CommandPaletteItem {
-  id: string
-  group: string
-  label: string
-  hint: string
-  run: () => void
 }
 
 const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
@@ -2268,6 +2288,9 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
   if (e.key === 'Escape') {
     if (confirmModalState.value) { resolveConfirmModal(false); return }
+    if (showDryRunModal.value) { showDryRunModal.value = false; return }
+    if (batchImportProvider.value) { batchImportProvider.value = null; return }
+    if (showConfigTransferModal.value) { showConfigTransferModal.value = false; return }
     if (sdkGuideApp.value) { sdkGuideApp.value = null; return }
     if (showCommandPalette.value) { showCommandPalette.value = false; return }
     if (selectedAuditLog.value) { selectedAuditLog.value = null; return }
@@ -2557,7 +2580,7 @@ async function loadAll() {
       )
     }
     if (can('logs:read')) {
-      tasks.push(api.getLogs(logFilter.value).then((lg) => (logs.value = lg)).catch(() => {}))
+      tasks.push(fetchPaginatedLogs(false).catch(() => {}))
     }
     if (can('prompts:read')) {
       tasks.push(api.getPrompts().then((pt) => (promptTemplates.value = pt)).catch(() => {}))
@@ -3243,7 +3266,7 @@ async function sendPlayground() {
 
     await Promise.all([
       api.getStats(buildStatsParams()).then((s) => (stats.value = s)),
-      api.getLogs(logFilter.value).then((l) => (logs.value = l)),
+      fetchPaginatedLogs(false),
       api.getKeys().then((k) => (keys.value = k)),
       loadProvidersAndModels(),
     ])
@@ -3265,6 +3288,7 @@ function openCreateKeyModal() {
   newKeyForm.value = {
     name: '新接入应用',
     budget_cny: 20,
+    budget_period: 'total',
   }
   showKeyModal.value = true
 }
@@ -3274,6 +3298,7 @@ function openEditKeyModal(k: VirtualKeyItem) {
   newKeyForm.value = {
     name: k.name,
     budget_cny: k.budget_cny,
+    budget_period: k.budget_period || 'total',
   }
   showKeyModal.value = true
 }
@@ -3286,6 +3311,7 @@ async function saveApplicationKey() {
   const payload = {
     name: newKeyForm.value.name.trim(),
     budget_cny: newKeyForm.value.budget_cny,
+    budget_period: newKeyForm.value.budget_period,
   }
   try {
     if (editingKeyId.value === null) {
@@ -3415,6 +3441,24 @@ async function copyOneTimeKey() {
   }
 }
 
+async function resetAppBudgetNow(k: VirtualKeyItem) {
+  const ok = await askConfirm({
+    title: '清零本期已用预算',
+    message: `确定将应用「${k.name}」的已用额度（¥${k.used_cny.toFixed(4)}）重置为 ¥0 吗？`,
+    detail: '清零后该应用将重新获得完整的预算可用额度，历史调用日志不受影响。',
+    confirmText: '确认清零',
+    tone: 'warn',
+  })
+  if (!ok) return
+  try {
+    await api.resetKeyBudget(k.id)
+    keys.value = await api.getKeys()
+    showToast(`已清零应用「${k.name}」本期预算消耗`)
+  } catch (e: unknown) {
+    showToast(`重置失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
 async function toggleKeyActive(k: VirtualKeyItem) {
   await api.updateKey(k.id, { active: !k.active })
   keys.value = await api.getKeys()
@@ -3422,7 +3466,7 @@ async function toggleKeyActive(k: VirtualKeyItem) {
 
 async function changeLogFilter(tag: string) {
   logFilter.value = tag
-  logs.value = await api.getLogs(tag)
+  await fetchPaginatedLogs(true)
 }
 
 async function submitAdminLogin() {
@@ -3447,7 +3491,13 @@ async function submitAdminLogin() {
   }
 }
 
-function logoutAdmin() {
+async function logoutAdmin() {
+  stopOverviewAutoRefresh()
+  try {
+    await api.logout()
+  } catch {
+    // ignore logout network errors
+  }
   clearAdminToken()
   isAuthenticated.value = false
   adminUser.value = ''
@@ -3841,6 +3891,13 @@ onUnmounted(() => {
                     class="og-badge-accent px-2.5 py-1.5 rounded-lg cursor-pointer"
                   >
                     模型 ({{ selectedProvider.model_count }})
+                  </button>
+                  <button
+                    v-if="can('models:write')"
+                    @click="batchImportProvider = selectedProvider"
+                    class="og-badge-success px-2.5 py-1.5 rounded-lg font-medium cursor-pointer"
+                  >
+                    批量导入模型
                   </button>
                   <button @click="toggleProviderEnabled(selectedProvider)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
                     {{ selectedProvider.enabled ? '停用' : '启用' }}
@@ -4525,6 +4582,15 @@ onUnmounted(() => {
               </div>
             </template>
           </div>
+
+          <ModelPriceCalculator
+            :price-in="modelForm.price_in_per_1m"
+            :price-out="modelForm.price_out_per_1m"
+            :price-cache-hit="modelForm.price_cache_hit_per_1m"
+            :discount-rate="modelForm.discount_rate"
+            :off-peak-enabled="modelForm.off_peak_enabled"
+            :off-peak-discount="modelForm.off_peak_discount"
+          />
         </div>
       </section>
 
@@ -4586,6 +4652,9 @@ onUnmounted(() => {
               热重载扩展插件
             </button>
             <button v-if="can('plugins:write')" @click="clearCache" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">清空缓存</button>
+            <button @click="showDryRunModal = true" class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer">
+              仿真演练 (¥0)
+            </button>
             <button @click="activeTab = 'tester'" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
               在线调试 →
             </button>
@@ -6161,11 +6230,27 @@ onUnmounted(() => {
                       </span>
                     </button>
                   </td>
-                  <td class="px-4 py-3 whitespace-nowrap min-w-[170px]">
+                  <td class="px-4 py-3 whitespace-nowrap min-w-[190px]">
                     <div class="flex items-center justify-between gap-2 font-mono text-[11px] og-tabular mb-1">
-                      <span>¥{{ k.used_cny.toFixed(4) }} / ¥{{ k.budget_cny }}</span>
-                      <span class="og-muted">
-                        {{ k.budget_cny > 0 ? Math.min(100, Math.round((k.used_cny / k.budget_cny) * 100)) : 0 }}%
+                      <span class="inline-flex items-center gap-1.5">
+                        <span>¥{{ k.used_cny.toFixed(4) }} / ¥{{ k.budget_cny }}</span>
+                        <span class="og-surface border px-1 py-0.2 rounded text-[10px] og-muted">
+                          {{ k.budget_period === 'daily' ? '按日' : k.budget_period === 'monthly' ? '按月' : '总计' }}
+                        </span>
+                      </span>
+                      <span class="inline-flex items-center gap-1.5">
+                        <span class="og-muted">
+                          {{ k.budget_cny > 0 ? Math.min(100, Math.round((k.used_cny / k.budget_cny) * 100)) : 0 }}%
+                        </span>
+                        <button
+                          v-if="k.used_cny > 0 && can('apps:write')"
+                          @click="resetAppBudgetNow(k)"
+                          title="清零本期已用额度"
+                          class="hover:underline cursor-pointer"
+                          style="color: var(--og-accent-text)"
+                        >
+                          清零
+                        </button>
                       </span>
                     </div>
                     <div class="og-surface h-1.5 rounded-full overflow-hidden">
@@ -6387,13 +6472,13 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- ==================== TAB 7: LOGS ==================== -->
+      <!-- ==================== TAB 7: LOGS (SERVER-SIDE PAGINATED + REPLAY) ==================== -->
       <section v-if="activeTab === 'logs'" class="og-section space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2.5">
             <h1 class="text-lg font-semibold tracking-tight">全量代理审计日志</h1>
             <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
-              {{ filteredLogs.length }} 条
+              共 {{ logTotal }} 条
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -6401,10 +6486,36 @@ onUnmounted(() => {
               <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
               <input
                 v-model="logSearchQuery"
-                placeholder="搜索 Request ID / 模型 / 供应商..."
+                @keydown.enter="fetchPaginatedLogs(true)"
+                placeholder="回车搜索 Request ID / 模型 / Key..."
                 class="og-input border rounded-lg py-1.5 w-full"
               />
-              <button v-if="logSearchQuery" @click="logSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+              <button
+                v-if="logSearchQuery"
+                @click="logSearchQuery = ''; fetchPaginatedLogs(true)"
+                class="og-search-clear"
+                title="清空"
+              >
+                ✕
+              </button>
+            </div>
+            <button @click="fetchPaginatedLogs(true)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+              查询
+            </button>
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                v-for="sf in [
+                  { id: 'all' as const, label: '全部状态' },
+                  { id: 'ok' as const, label: '成功' },
+                  { id: 'error' as const, label: '异常' },
+                ]"
+                :key="sf.id"
+                @click="logStatusFilter = sf.id; fetchPaginatedLogs(true)"
+                :class="logStatusFilter === sf.id ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-2 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                {{ sf.label }}
+              </button>
             </div>
             <button
               v-if="can('billing:export')"
@@ -6447,11 +6558,15 @@ onUnmounted(() => {
                 </tr>
               </thead>
               <tbody class="divide-y og-border">
-                <tr v-if="!filteredLogs.length">
+                <tr v-if="logsLoading">
+                  <td colspan="7" class="px-4 py-8 text-center og-muted">正在加载审计日志...</td>
+                </tr>
+                <tr v-else-if="!logs.length">
                   <td colspan="7" class="px-4 py-8 text-center og-muted">暂无匹配的审计日志</td>
                 </tr>
                 <tr
-                  v-for="row in filteredLogs"
+                  v-else
+                  v-for="row in logs"
                   :key="row.id"
                   @click="selectedAuditLog = row"
                   class="og-row-hover cursor-pointer"
@@ -6490,127 +6605,43 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
+
+          <!-- Server-Side Pagination Bar -->
+          <div class="px-4 py-2.5 border-t og-border flex flex-wrap items-center justify-between gap-2 og-muted">
+            <span class="font-mono og-tabular">
+              第 {{ logPage }} / {{ logTotalPages }} 页 · 共 {{ logTotal }} 条（每页 {{ logPageSize }} 条）
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button
+                @click="goLogsPage(logPage - 1)"
+                :disabled="logPage <= 1 || logsLoading"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-45"
+              >
+                上一页
+              </button>
+              <button
+                @click="goLogsPage(logPage + 1)"
+                :disabled="logPage >= logTotalPages || logsLoading"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-45"
+              >
+                下一页
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
-      <!-- ==================== SLIDE-OVER DRAWER: AUDIT LOG DETAIL ==================== -->
-      <div
+      <!-- Extracted Slide-Over Drawer: Audit Log Detail + One-Click Replay -->
+      <AuditLogDrawer
         v-if="selectedAuditLog"
-        @click.self="selectedAuditLog = null"
-        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
-      >
-        <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
-          <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
-            <div class="space-y-1 min-w-0">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-semibold text-sm">审计日志详情</span>
-                <span :class="selectedAuditLog.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'" class="px-2 py-0.5 rounded font-mono font-semibold">
-                  HTTP {{ selectedAuditLog.status_code }}
-                </span>
-                <span v-for="t in selectedAuditLog.tags" :key="t" class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ t }}</span>
-              </div>
-              <div class="flex items-center gap-2 font-mono og-muted flex-wrap">
-                <span>{{ selectedAuditLog.request_id }}</span>
-                <span>·</span>
-                <span>{{ formatLogTime(selectedAuditLog.created_at) }}</span>
-                <button
-                  @click="copyTextWithToast(selectedAuditLog.request_id, 'Request ID')"
-                  class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
-                >
-                  复制 ID
-                </button>
-              </div>
-            </div>
-            <button @click="selectedAuditLog = null" class="og-icon-btn">✕</button>
-          </div>
-
-          <div class="p-5 overflow-y-auto flex-1 space-y-4">
-            <!-- Core Routing & Key Metadata -->
-            <div class="og-surface border rounded-xl p-3.5 grid grid-cols-2 gap-3">
-              <div>
-                <div class="og-muted">调用应用 Key</div>
-                <div class="font-mono font-medium mt-0.5">{{ selectedAuditLog.key_value }}</div>
-              </div>
-              <div>
-                <div class="og-muted">目标模型 → 命中供应商</div>
-                <div class="font-mono font-medium mt-0.5">
-                  {{ selectedAuditLog.logical_model }} → {{ selectedAuditLog.provider_name }}
-                  <span v-if="selectedAuditLog.provider_key_label">[{{ selectedAuditLog.provider_key_label }}]</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- 4 KPI Breakdown -->
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div class="og-surface border rounded-lg p-2.5">
-                <div class="og-muted">首字 TTFT</div>
-                <div class="font-mono font-semibold text-sm mt-0.5">{{ selectedAuditLog.ttft_ms }} ms</div>
-              </div>
-              <div class="og-surface border rounded-lg p-2.5">
-                <div class="og-muted">总耗时</div>
-                <div class="font-mono font-semibold text-sm mt-0.5">{{ selectedAuditLog.total_ms }} ms</div>
-              </div>
-              <div class="og-surface border rounded-lg p-2.5">
-                <div class="og-muted">Token (入/出)</div>
-                <div class="font-mono font-semibold text-sm mt-0.5">{{ selectedAuditLog.prompt_tokens }} / {{ selectedAuditLog.completion_tokens }}</div>
-              </div>
-              <div class="og-surface border rounded-lg p-2.5">
-                <div class="og-muted">本次费用</div>
-                <div class="font-mono font-semibold text-sm mt-0.5">¥{{ selectedAuditLog.cost_cny.toFixed(6) }}</div>
-              </div>
-            </div>
-
-            <!-- Prompt Preview -->
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between">
-                <span class="font-semibold">请求内容摘要 (Prompt Preview)</span>
-                <button
-                  v-if="selectedAuditLog.prompt_preview"
-                  @click="copyTextWithToast(selectedAuditLog.prompt_preview, '请求摘要')"
-                  class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer"
-                >
-                  复制
-                </button>
-              </div>
-              <div class="og-code border rounded-xl p-3 font-mono whitespace-pre-wrap break-all leading-relaxed">
-                {{ selectedAuditLog.prompt_preview || '（无文本摘要）' }}
-              </div>
-            </div>
-
-            <!-- Full Plugin Trace -->
-            <div class="space-y-2">
-              <div class="font-semibold">策略插件执行链路 ({{ selectedAuditLog.plugin_trace.length }})</div>
-              <div v-if="!selectedAuditLog.plugin_trace.length" class="og-muted py-6 text-center og-surface border rounded-xl">
-                无插件轨迹记录
-              </div>
-              <div
-                v-for="(item, idx) in selectedAuditLog.plugin_trace"
-                :key="idx"
-                :class="item.status === 'error' ? 'og-badge-danger' : item.status === 'warn' ? 'og-badge-warn' : 'og-badge-success'"
-                class="p-3 rounded-xl space-y-1"
-              >
-                <div class="flex items-center justify-between font-semibold">
-                  <span><span class="font-mono mr-1">[P{{ item.priority }}]</span>{{ pluginTitleByName(item.plugin) }}</span>
-                  <span class="font-mono">{{ item.phase }} · {{ item.duration_ms }}ms</span>
-                </div>
-                <div class="leading-relaxed">{{ item.detail }}</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="p-4 border-t og-border flex items-center justify-between gap-2 shrink-0">
-            <button
-              @click="copyTextWithToast(JSON.stringify(selectedAuditLog, null, 2), '完整审计日志 JSON')"
-              class="og-badge-accent px-3 py-2 rounded-lg font-medium cursor-pointer"
-            >
-              复制完整 JSON
-            </button>
-            <button @click="selectedAuditLog = null" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
-              关闭 (Esc)
-            </button>
-          </div>
-        </div>
-      </div>
+        :log="selectedAuditLog"
+        :can-replay="can('tester:use')"
+        :format-time="formatLogTime"
+        :plugin-title="pluginTitleByName"
+        @close="selectedAuditLog = null"
+        @copy="copyTextWithToast"
+        @replay="replayAuditLog"
+      />
 
       <!-- ==================== TAB 8: PERMISSION CENTER (FULL RBAC + DATA SCOPE + ADMIN AUDIT) ==================== -->
       <section v-if="activeTab === 'rbac'" class="og-section space-y-4 text-xs">
@@ -6653,33 +6684,43 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <button
-            v-if="rbacSubTab === 'users' && can('rbac:manage')"
-            @click="openCreateUserDrawer"
-            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
-          >
-            + 新增成员
-          </button>
-          <button
-            v-else-if="rbacSubTab === 'roles' && can('rbac:manage')"
-            @click="startNewCustomRole()"
-            class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
-          >
-            + 新建自定义角色
-          </button>
-          <div v-else-if="rbacSubTab === 'menus' && can('rbac:manage')" class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
             <button
-              @click="openCreateMenuDrawer('directory')"
+              v-if="can('rbac:manage')"
+              @click="showConfigTransferModal = true"
               class="og-btn-ghost px-3 py-2 rounded-lg border font-medium cursor-pointer"
+              title="脱敏导出或导入策略、Prompt、角色与菜单配置"
             >
-              + 新增目录
+              配置导入 / 导出
             </button>
             <button
-              @click="openCreateMenuDrawer('menu')"
+              v-if="rbacSubTab === 'users' && can('rbac:manage')"
+              @click="openCreateUserDrawer"
               class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
             >
-              + 新增菜单 / 内嵌页
+              + 新增成员
             </button>
+            <button
+              v-else-if="rbacSubTab === 'roles' && can('rbac:manage')"
+              @click="startNewCustomRole()"
+              class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
+            >
+              + 新建自定义角色
+            </button>
+            <template v-else-if="rbacSubTab === 'menus' && can('rbac:manage')">
+              <button
+                @click="openCreateMenuDrawer('directory')"
+                class="og-btn-ghost px-3 py-2 rounded-lg border font-medium cursor-pointer"
+              >
+                + 新增目录
+              </button>
+              <button
+                @click="openCreateMenuDrawer('menu')"
+                class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer"
+              >
+                + 新增菜单 / 内嵌页
+              </button>
+            </template>
           </div>
         </div>
 
@@ -7219,25 +7260,34 @@ onUnmounted(() => {
 
         <!-- SUB-TAB 4: ADMIN OPERATION AUDIT LOGS -->
         <div v-else-if="rbacSubTab === 'audit' && can('admin_audit:read')" class="space-y-3">
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-for="rt in [
+                  { id: 'all', label: '全部操作' },
+                  { id: 'user', label: '成员管理' },
+                  { id: 'role', label: '角色权限' },
+                  { id: 'menu', label: '菜单与按钮' },
+                  { id: 'provider', label: '供应商' },
+                  { id: 'model', label: '模型配置' },
+                  { id: 'plugin', label: '策略插件' },
+                  { id: 'app', label: '应用授权' },
+                  { id: 'config', label: '配置迁移' },
+                  { id: 'auth', label: '登录认证' },
+                ]"
+                :key="rt.id"
+                @click="adminAuditFilter = rt.id; loadAdminAuditLogs()"
+                :class="adminAuditFilter === rt.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
+                class="px-2.5 py-1 rounded-lg border cursor-pointer"
+              >
+                {{ rt.label }}
+              </button>
+            </div>
             <button
-              v-for="rt in [
-                { id: 'all', label: '全部操作' },
-                { id: 'user', label: '成员管理' },
-                { id: 'role', label: '角色权限' },
-                { id: 'menu', label: '菜单与按钮' },
-                { id: 'provider', label: '供应商' },
-                { id: 'model', label: '模型配置' },
-                { id: 'plugin', label: '策略插件' },
-                { id: 'app', label: '应用授权' },
-                { id: 'auth', label: '登录认证' },
-              ]"
-              :key="rt.id"
-              @click="adminAuditFilter = rt.id; loadAdminAuditLogs()"
-              :class="adminAuditFilter === rt.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
-              class="px-2.5 py-1 rounded-lg border cursor-pointer"
+              @click="downloadAdminAuditCsv"
+              class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer shrink-0"
             >
-              {{ rt.label }}
+              导出操作审计 CSV
             </button>
           </div>
           <div class="og-card border rounded-xl overflow-hidden shadow-xs">
@@ -7578,40 +7628,14 @@ onUnmounted(() => {
     </main>
 
     <!-- ==================== MODAL: COMMAND PALETTE (Ctrl+K) ==================== -->
-    <div
+    <CommandPalette
       v-if="showCommandPalette"
-      @click.self="showCommandPalette = false"
-      class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
-    >
-      <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
-        <div class="p-3 border-b og-border flex items-center gap-2">
-          <svg class="w-4 h-4 og-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input
-            v-model="commandQuery"
-            autofocus
-            placeholder="输入页面、供应商、模型或操作名快速跳转..."
-            class="w-full bg-transparent focus:outline-none text-sm"
-            @keydown.enter="commandPaletteItems[0] && executeCommandItem(commandPaletteItems[0])"
-          />
-          <kbd class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">ESC</kbd>
-        </div>
-        <div class="max-h-80 overflow-y-auto p-2 space-y-1">
-          <div v-if="!commandPaletteItems.length" class="og-muted py-8 text-center">无匹配项</div>
-          <button
-            v-for="item in commandPaletteItems"
-            :key="item.id"
-            @click="executeCommandItem(item)"
-            class="w-full px-3 py-2 rounded-lg og-row-hover flex items-center justify-between gap-2 text-left cursor-pointer"
-          >
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted shrink-0">{{ item.group }}</span>
-              <span class="font-medium truncate">{{ item.label }}</span>
-            </div>
-            <span class="font-mono og-muted text-[11px] truncate max-w-[180px]">{{ item.hint }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
+      :query="commandQuery"
+      :items="commandPaletteItems"
+      @update:query="commandQuery = $event"
+      @execute="executeCommandItem"
+      @close="showCommandPalette = false"
+    />
 
     <!-- ==================== MODAL: PROVIDER ==================== -->
     <div v-if="showProviderModal" @click.self="showProviderModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto">
@@ -7743,9 +7767,19 @@ onUnmounted(() => {
             <label class="block og-muted mb-1">应用名称</label>
             <input v-model="newKeyForm.name" class="og-input w-full border rounded-lg px-3 py-2" />
           </div>
-          <div>
-            <label class="block og-muted mb-1">预算上限 (¥)</label>
-            <input v-model.number="newKeyForm.budget_cny" type="number" min="1" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">预算上限 (¥)</label>
+              <input v-model.number="newKeyForm.budget_cny" type="number" min="1" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">预算刷新周期</label>
+              <select v-model="newKeyForm.budget_period" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
+                <option value="total">总限额（不自动重置）</option>
+                <option value="daily">日预算（每日 00:00 UTC 重置）</option>
+                <option value="monthly">月预算（每月 1 日 00:00 UTC 重置）</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="flex justify-end gap-2">
@@ -7985,118 +8019,49 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- ==================== MODAL: APP SDK QUICKSTART GUIDE ==================== -->
-    <div
+    <!-- ==================== EXTRACTED MODULAR MODALS ==================== -->
+    <SdkQuickstartModal
       v-if="sdkGuideApp"
-      @click.self="sdkGuideApp = null"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
-    >
-      <div class="og-card og-modal-panel border rounded-2xl max-w-2xl w-full overflow-hidden">
-        <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3">
-          <div class="min-w-0">
-            <h3 class="font-semibold text-sm truncate">快速接入代码 · {{ sdkGuideApp.name }}</h3>
-            <div class="og-muted mt-0.5">网关原生兼容 OpenAI 与 Anthropic 双协议，修改 `base_url` 与 `api_key` 即可零改造接入。</div>
-          </div>
-          <button @click="sdkGuideApp = null" class="og-icon-btn">✕</button>
-        </div>
+      :app-name="sdkGuideApp.name"
+      :key-hint="sdkGuideApp.keyHint"
+      :gateway-origin="gatewayOrigin"
+      :models="modelsSummary"
+      @close="sdkGuideApp = null"
+      @copy="copyTextWithToast"
+    />
 
-        <div class="p-5 space-y-4">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex p-0.5 rounded-lg og-surface border">
-              <button
-                v-for="tab in [
-                  { id: 'python' as const, label: 'Python (OpenAI SDK)' },
-                  { id: 'anthropic' as const, label: 'Anthropic / Claude Code' },
-                  { id: 'curl' as const, label: 'cURL 命令' },
-                ]"
-                :key="tab.id"
-                @click="sdkGuideTab = tab.id"
-                :class="sdkGuideTab === tab.id ? 'bg-indigo-600 text-white' : 'og-muted'"
-                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
-              >
-                {{ tab.label }}
-              </button>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class="og-muted">示例模型</span>
-              <select v-model="sdkGuideModel" class="og-input border rounded-lg px-2.5 py-1 font-mono cursor-pointer">
-                <option v-for="m in modelsSummary" :key="m.model" :value="m.model">{{ m.model }}</option>
-              </select>
-            </div>
-          </div>
+    <PolicyDryRunModal
+      v-if="showDryRunModal"
+      :models="modelsSummary"
+      :apps="keys"
+      :plugin-title="pluginTitleByName"
+      @close="showDryRunModal = false"
+    />
 
-          <pre class="og-code border rounded-xl p-4 font-mono text-xs overflow-x-auto leading-relaxed select-all">{{ sdkGuideCode }}</pre>
-        </div>
+    <BatchImportModelsModal
+      v-if="batchImportProvider"
+      :provider="batchImportProvider"
+      :existing-model-names="managedModels.filter((m) => m.provider_id === batchImportProvider?.id).map((m) => m.model_name)"
+      @close="batchImportProvider = null"
+      @imported="onBatchModelsImported"
+    />
 
-        <div class="px-5 py-3.5 border-t og-border flex items-center justify-between gap-2">
-          <span class="og-muted font-mono">Base URL: {{ gatewayOrigin }}/v1</span>
-          <div class="flex items-center gap-2">
-            <button @click="sdkGuideApp = null" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">关闭</button>
-            <button
-              @click="copyTextWithToast(sdkGuideCode, '接入代码')"
-              class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
-            >
-              一键复制代码
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+    <ConfigTransferModal
+      v-if="showConfigTransferModal"
+      @close="showConfigTransferModal = false"
+      @imported="onConfigImported"
+      @toast="showToast"
+    />
 
-    <!-- ==================== MODAL: UNIFIED CONFIRMATION DIALOG ==================== -->
-    <div
+    <ConfirmModal
       v-if="confirmModalState"
-      @click.self="resolveConfirmModal(false)"
-      class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 backdrop-blur-[3px] p-4 text-xs"
-    >
-      <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-5 space-y-4">
-        <div class="flex items-start gap-3">
-          <div
-            :class="
-              confirmModalState.tone === 'danger'
-                ? 'og-badge-danger'
-                : confirmModalState.tone === 'warn'
-                  ? 'og-badge-warn'
-                  : 'og-badge-accent'
-            "
-            class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
-          >
-            <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-              <line x1="12" y1="9" x2="12" y2="13" />
-              <line x1="12" y1="17" x2="12.01" y2="17" />
-            </svg>
-          </div>
-          <div class="min-w-0 flex-1 space-y-1.5">
-            <h3 class="font-semibold text-sm">{{ confirmModalState.title }}</h3>
-            <p class="leading-relaxed">{{ confirmModalState.message }}</p>
-            <p v-if="confirmModalState.detail" class="og-surface border rounded-lg px-3 py-2 og-muted leading-relaxed">
-              {{ confirmModalState.detail }}
-            </p>
-          </div>
-        </div>
-        <div class="flex items-center justify-end gap-2 pt-1">
-          <button
-            @click="resolveConfirmModal(false)"
-            class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer"
-          >
-            取消 (Esc)
-          </button>
-          <button
-            @click="resolveConfirmModal(true)"
-            :class="
-              confirmModalState.tone === 'danger'
-                ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                : confirmModalState.tone === 'warn'
-                  ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                  : 'og-btn-primary'
-            "
-            class="px-4 py-1.5 rounded-lg font-medium cursor-pointer transition"
-          >
-            {{ confirmModalState.confirmText }}
-          </button>
-        </div>
-      </div>
-    </div>
+      :title="confirmModalState.title"
+      :message="confirmModalState.message"
+      :detail="confirmModalState.detail"
+      :confirm-text="confirmModalState.confirmText"
+      :tone="confirmModalState.tone"
+      @confirm="resolveConfirmModal(true)"
+      @cancel="resolveConfirmModal(false)"
+    />
   </div>
 </template>

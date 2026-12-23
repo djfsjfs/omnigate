@@ -3,12 +3,15 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
+import time
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.api.admin import auth_router, router as admin_router
 from app.api.protocols import router as protocols_router
@@ -65,6 +68,26 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def observability_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:12]}"
+    t0 = time.monotonic()
+    response = await call_next(request)
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+    response.headers.setdefault("X-Request-Id", req_id)
+    response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+    if elapsed_ms >= 2000.0 and not request.url.path.startswith("/assets/"):
+        logger.warning(
+            "[OmniGate SlowRequest] req_id=%s method=%s path=%s status=%s elapsed_ms=%.1f",
+            req_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+    return response
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     if request.url.path.startswith("/v1/"):
@@ -112,6 +135,37 @@ async def health() -> dict[str, str]:
         "service": settings.omnigate_app_name,
         "storage_backend": get_storage_mode(),
     }
+
+
+@app.get("/health/ready")
+async def health_ready() -> JSONResponse:
+    checks: dict[str, str] = {"database": "ok", "storage": get_storage_mode()}
+    ok = True
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception as exc:
+        checks["database"] = f"error: {exc}"
+        ok = False
+
+    if get_storage_mode() == "redis" and settings.omnigate_redis_url:
+        try:
+            import redis.asyncio as aioredis
+
+            client = aioredis.from_url(settings.omnigate_redis_url, decode_responses=True)
+            try:
+                await client.ping()
+                checks["redis"] = "ok"
+            finally:
+                await client.aclose()
+        except Exception as exc:
+            checks["redis"] = f"error: {exc}"
+            ok = False
+
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={"status": "ready" if ok else "degraded", "service": settings.omnigate_app_name, "checks": checks},
+    )
 
 
 @app.get("/metrics")

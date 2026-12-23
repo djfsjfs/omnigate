@@ -41,6 +41,14 @@ async def init_db() -> None:
                 await conn.execute(
                     text("ALTER TABLE virtual_keys ADD COLUMN owner_user_id INTEGER")
                 )
+            if "budget_period" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN budget_period VARCHAR(16) DEFAULT 'total'")
+                )
+            if "budget_reset_at" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN budget_reset_at DATETIME")
+                )
 
             au_cols_res = await conn.execute(text("PRAGMA table_info(admin_users)"))
             au_cols = {row[1] for row in au_cols_res.fetchall()}

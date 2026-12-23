@@ -149,6 +149,8 @@ export interface VirtualKeyItem {
   current_tpm?: number
   budget_cny: number
   used_cny: number
+  budget_period?: 'total' | 'daily' | 'monthly'
+  budget_reset_at?: string | null
   active: boolean
   created_at: string | null
 }
@@ -314,6 +316,28 @@ export interface MenuTreeNode {
   children: MenuTreeNode[]
 }
 
+export interface PaginatedLogsResponse {
+  items: AuditLogItem[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface DryRunResult {
+  blocked: boolean
+  status_code: number
+  error_code: string
+  error_message: string
+  original_model: string
+  routed_model: string
+  routed_target: string
+  candidate_count: number
+  pii_diff: { masked_items: { placeholder: string; original: string }[] } | null
+  final_messages: { role: string; content: unknown }[]
+  tags: string[]
+  plugin_trace: PluginTraceItem[]
+}
+
 export interface StatsData {
   total_requests: number
   success_rate: number
@@ -414,7 +438,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ old_password, new_password }),
     }),
+  logout: () => req<{ ok: boolean; revoked: boolean }>('/api/auth/logout', { method: 'POST' }),
   getPlugins: (scope = 'global') => req<PluginItem[]>(`/api/plugins?scope=${encodeURIComponent(scope)}`),
+  dryRunPlugins: (body: { model: string; app_id?: number | null; prompt: string }) =>
+    req<DryRunResult>('/api/plugins/dry-run', { method: 'POST', body: JSON.stringify(body) }),
   updatePlugin: (
     name: string,
     body: Partial<{ enabled: boolean; priority: number; fail_mode: string; config: Record<string, unknown> }>
@@ -463,14 +490,28 @@ export const api = {
   updateModel: (modelId: number, body: Record<string, unknown>) =>
     req<ManagedModelItem>(`/api/models/${modelId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteModel: (modelId: number) => req(`/api/models/${modelId}`, { method: 'DELETE' }),
+  batchImportModels: (body: {
+    provider_id: number
+    bound_key_id?: number | null
+    fallback_to_backup_keys?: boolean
+    models: {
+      model_name: string
+      upstream_model?: string
+      context_length?: number
+      max_output_tokens?: number
+      price_in_per_1m?: number
+      price_out_per_1m?: number
+      price_cache_hit_per_1m?: number
+    }[]
+  }) => req<{ ok: boolean; created: string[]; skipped: string[] }>('/api/models/batch', { method: 'POST', body: JSON.stringify(body) }),
   getModelsSummary: () => req<ModelSummaryItem[]>('/api/models-summary'),
 
   getKeys: () => req<VirtualKeyItem[]>('/api/keys'),
-  createKey: (body: { name: string; budget_cny: number }) =>
+  createKey: (body: { name: string; budget_cny: number; budget_period?: 'total' | 'daily' | 'monthly' }) =>
     req<VirtualKeyItem>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
   updateKey: (
     id: number,
-    body: Partial<{ name: string; active: boolean; budget_cny: number }>
+    body: Partial<{ name: string; active: boolean; budget_cny: number; budget_period: 'total' | 'daily' | 'monthly' }>
   ) => req<VirtualKeyItem>(`/api/keys/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   updateKeyGrants: (
     id: number,
@@ -485,8 +526,26 @@ export const api = {
     }
   ) => req<VirtualKeyItem>(`/api/keys/${id}/grants`, { method: 'PUT', body: JSON.stringify(body) }),
   rotateKey: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/rotate`, { method: 'POST' }),
+  resetKeyBudget: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/reset-budget`, { method: 'POST' }),
 
   getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
+  getLogsPaginated: (params: {
+    tag?: string
+    status?: string
+    q?: string
+    model?: string
+    limit?: number
+    offset?: number
+  }) => {
+    const qs = new URLSearchParams({ paginated: 'true' })
+    if (params.tag && params.tag !== 'all') qs.set('tag', params.tag)
+    if (params.status && params.status !== 'all') qs.set('status', params.status)
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.model && params.model.trim()) qs.set('model', params.model.trim())
+    qs.set('limit', String(params.limit ?? 25))
+    qs.set('offset', String(params.offset ?? 0))
+    return req<PaginatedLogsResponse>(`/api/logs?${qs.toString()}`)
+  },
   getStats: (params?: { hours?: number; days?: number }) => {
     const qs = new URLSearchParams()
     if (params?.hours) qs.set('hours', String(params.hours))
@@ -567,6 +626,13 @@ export const api = {
 
   getAdminAuditLogs: (resourceType = 'all') =>
     req<AdminAuditLogItem[]>(`/api/admin-audit-logs?resource_type=${encodeURIComponent(resourceType)}`),
+  exportConfigBundle: () => req<Record<string, unknown>>('/api/config/export'),
+  importConfigBundle: (bundle: Record<string, unknown>, dry_run = false) =>
+    req<{
+      ok: boolean
+      dry_run: boolean
+      summary: { plugins_updated: number; prompts_upserted: number; roles_upserted: number; menus_upserted: number }
+    }>('/api/config/import', { method: 'POST', body: JSON.stringify({ bundle, dry_run }) }),
 
   getExternalPluginFiles: () => req<ExternalPluginFileItem[]>('/api/plugins/external-files'),
   saveExternalPluginFile: (filename: string, code: string) =>
