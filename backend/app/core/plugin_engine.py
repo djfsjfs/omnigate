@@ -80,6 +80,9 @@ class PluginContext:
     max_tokens: int | None = None
     extra_params: dict[str, Any] = field(default_factory=dict)
     simulate_429: bool = False
+    client_ip: str = ""
+    caller_user: str = ""
+    caller_trace_id: str = ""
     db: AsyncSession | None = None
 
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:12]}")
@@ -93,6 +96,9 @@ class PluginContext:
     pii_map: dict[str, str] = field(default_factory=dict)
     pii_hit: bool = False
     pii_stream_buffers: dict[str, str] = field(default_factory=dict)
+    output_guard_buffers: dict[str, str] = field(default_factory=dict)
+    output_guard_hit: bool = False
+    concurrency_acquired: bool = False
 
     route_candidates: list[RouteCandidate] = field(default_factory=list)
     selected_candidate: RouteCandidate | None = None
@@ -346,15 +352,21 @@ class PluginManager:
         return text
 
     def flush_stream_chunks(self, ctx: PluginContext, *, channel: str = "content") -> str:
-        flushed = ""
+        text = ""
         for item in self.resolve_active(ctx.api_key):
             try:
+                if text:
+                    fn = getattr(item.plugin, "on_stream_chunk_channel", None)
+                    if callable(fn):
+                        text = fn(ctx, text, item.config, channel=channel)
+                    else:
+                        text = item.plugin.on_stream_chunk(ctx, text, item.config)
                 tail = item.plugin.on_stream_flush(ctx, item.config, channel=channel)
                 if tail:
-                    flushed += tail
+                    text += tail
             except Exception:
                 continue
-        return flushed
+        return text
 
     async def run_after_response(self, ctx: PluginContext) -> None:
         for item in self.resolve_active(ctx.api_key):

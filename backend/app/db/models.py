@@ -56,6 +56,9 @@ class ProviderApiKey(Base):
     api_key: Mapped[str] = mapped_column(String(255), default="")
     priority: Mapped[int] = mapped_column(Integer, default=1)  # 兜底顺序：数字越小越优先
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_health_status: Mapped[str] = mapped_column(String(24), default="unknown")  # unknown | ok | error
+    last_health_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     provider: Mapped[Provider] = relationship(back_populates="api_keys")
@@ -77,6 +80,7 @@ class ProviderModel(Base):
     )
     fallback_to_backup_keys: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=1)
+    traffic_weight: Mapped[int] = mapped_column(Integer, default=0)  # 0=纯按优先级路由; >0=参与同模型灰度加权分流
 
     # Multi-tier pricing (CNY / 1M tokens)
     price_in_per_1m: Mapped[float] = mapped_column(Float, default=2.0)
@@ -128,6 +132,11 @@ class VirtualKey(Base):
     used_cny: Mapped[float] = mapped_column(Float, default=0.0)
     budget_period: Mapped[str] = mapped_column(String(16), default="total")  # total | daily | monthly
     budget_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    department: Mapped[str] = mapped_column(String(80), default="默认部门", index=True)
+    owner_email: Mapped[str] = mapped_column(String(120), default="")
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=0)  # 0=不限并发
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    ip_whitelist: Mapped[str] = mapped_column(String(512), default="")  # 逗号分隔 IP 或 CIDR
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -204,6 +213,9 @@ class AuditLog(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    department: Mapped[str] = mapped_column(String(80), default="", index=True)
+    caller_user: Mapped[str] = mapped_column(String(120), default="")
+    caller_trace_id: Mapped[str] = mapped_column(String(120), default="")
     prompt_preview: Mapped[str] = mapped_column(String(240), default="")
     plugin_trace_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

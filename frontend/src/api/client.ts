@@ -50,6 +50,9 @@ export interface ProviderApiKeyItem {
   enabled: boolean
   ready: boolean
   circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN'
+  last_health_status?: 'unknown' | 'ok' | 'error'
+  last_health_latency_ms?: number
+  last_checked_at?: string | null
 }
 
 export interface ProviderItem {
@@ -91,6 +94,7 @@ export interface ManagedModelItem {
   fallback_to_backup_keys: boolean
   backup_key_count: number
   priority: number
+  traffic_weight?: number
   price_in_per_1m: number
   price_out_per_1m: number
   price_cache_hit_per_1m: number
@@ -151,6 +155,12 @@ export interface VirtualKeyItem {
   used_cny: number
   budget_period?: 'total' | 'daily' | 'monthly'
   budget_reset_at?: string | null
+  department?: string
+  owner_email?: string
+  max_concurrency?: number
+  current_concurrency?: number
+  expires_at?: string | null
+  ip_whitelist?: string
   active: boolean
   created_at: string | null
 }
@@ -208,6 +218,9 @@ export interface AuditLogItem {
   prompt_tokens: number
   completion_tokens: number
   cost_cny: number
+  department?: string
+  caller_user?: string
+  caller_trace_id?: string
   prompt_preview: string
   plugin_trace: PluginTraceItem[]
   created_at: string | null
@@ -338,6 +351,25 @@ export interface DryRunResult {
   plugin_trace: PluginTraceItem[]
 }
 
+export interface ErrorCatalogEntry {
+  code: string
+  http_status: number
+  source: 'gateway' | 'upstream'
+  plugin: string
+  retryable: boolean
+  message: string
+  suggestion: string
+  customized: boolean
+}
+
+export interface StorageInfoData {
+  audit_logs_count: number
+  admin_audit_logs_count: number
+  oldest_audit_at: string | null
+  db_size_bytes: number
+  db_size_kb: number
+}
+
 export interface StatsData {
   total_requests: number
   success_rate: number
@@ -348,8 +380,19 @@ export interface StatsData {
   blocked_count: number
   total_cost_cny: number
   avg_ttft_ms: number
+  active_concurrency?: number
   by_provider: { provider: string; requests: number; cost_cny: number }[]
   by_model?: { model: string; requests: number; tokens: number; cost_cny: number }[]
+  by_department?: { department: string; requests: number; tokens: number; cost_cny: number }[]
+  provider_health?: {
+    provider_id: number
+    provider_name: string
+    adapter_type: string
+    circuit_state: string
+    last_health_status: string
+    last_health_latency_ms: number
+    last_checked_at: string | null
+  }[]
   timeseries?: { label: string; requests: number; errors: number; avg_ttft_ms: number; cost_cny: number }[]
 }
 
@@ -472,6 +515,20 @@ export const api = {
       `/api/providers/${id}/test${keyId ? `?key_id=${keyId}` : ''}`,
       { method: 'POST' }
     ),
+  healthCheckProviders: (providerId?: number) =>
+    req<{
+      checked_count: number
+      healthy_count: number
+      checked_at: string
+      results: {
+        provider_id: number
+        provider_name: string
+        key_label: string
+        ok: boolean
+        latency_ms: number
+        detail: string
+      }[]
+    }>(`/api/providers/health-check${providerId ? `?provider_id=${providerId}` : ''}`, { method: 'POST' }),
 
   addProviderKey: (providerId: number, body: Record<string, unknown>) =>
     req<ProviderItem>(`/api/providers/${providerId}/keys`, { method: 'POST', body: JSON.stringify(body) }),
@@ -507,11 +564,30 @@ export const api = {
   getModelsSummary: () => req<ModelSummaryItem[]>('/api/models-summary'),
 
   getKeys: () => req<VirtualKeyItem[]>('/api/keys'),
-  createKey: (body: { name: string; budget_cny: number; budget_period?: 'total' | 'daily' | 'monthly' }) =>
-    req<VirtualKeyItem>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
+  createKey: (body: {
+    name: string
+    budget_cny: number
+    budget_period?: 'total' | 'daily' | 'monthly'
+    department?: string
+    owner_email?: string
+    max_concurrency?: number
+    expires_at?: string | null
+    ip_whitelist?: string
+  }) => req<VirtualKeyItem>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
   updateKey: (
     id: number,
-    body: Partial<{ name: string; active: boolean; budget_cny: number; budget_period: 'total' | 'daily' | 'monthly' }>
+    body: Partial<{
+      name: string
+      active: boolean
+      budget_cny: number
+      budget_period: 'total' | 'daily' | 'monthly'
+      department: string
+      owner_email: string
+      max_concurrency: number
+      expires_at: string | null
+      clear_expires_at: boolean
+      ip_whitelist: string
+    }>
   ) => req<VirtualKeyItem>(`/api/keys/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   updateKeyGrants: (
     id: number,
@@ -633,6 +709,19 @@ export const api = {
       dry_run: boolean
       summary: { plugins_updated: number; prompts_upserted: number; roles_upserted: number; menus_upserted: number }
     }>('/api/config/import', { method: 'POST', body: JSON.stringify({ bundle, dry_run }) }),
+
+  getErrorCatalog: () =>
+    req<{ schema_sample: Record<string, unknown>; items: ErrorCatalogEntry[] }>('/api/diagnostics/error-catalog'),
+  getStorageInfo: () => req<StorageInfoData>('/api/maintenance/storage-info'),
+  cleanupLogs: (body: { retention_days: number; include_admin_audit?: boolean; optimize_db?: boolean }) =>
+    req<{
+      ok: boolean
+      retention_days: number
+      deleted_audit_logs: number
+      deleted_admin_audit_logs: number
+      db_size_before_kb: number
+      db_size_after_kb: number
+    }>('/api/maintenance/cleanup-logs', { method: 'POST', body: JSON.stringify(body) }),
 
   getExternalPluginFiles: () => req<ExternalPluginFileItem[]>('/api/plugins/external-files'),
   saveExternalPluginFile: (filename: string, code: string) =>

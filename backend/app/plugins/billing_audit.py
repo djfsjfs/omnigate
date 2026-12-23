@@ -134,6 +134,9 @@ class BillingAuditPlugin(BasePlugin):
             prompt_tokens=ctx.prompt_tokens,
             completion_tokens=ctx.completion_tokens,
             cost_cny=ctx.cost_cny,
+            department=(getattr(ctx.key_record, "department", "") if ctx.key_record else "") or "默认部门",
+            caller_user=(ctx.caller_user or "")[:120],
+            caller_trace_id=(ctx.caller_trace_id or "")[:120],
             prompt_preview=first_user_msg,
             plugin_trace_json=json.dumps(trace_snapshot, ensure_ascii=False),
         )

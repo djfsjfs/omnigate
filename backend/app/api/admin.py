@@ -4,6 +4,7 @@ import csv
 from datetime import datetime, timedelta, timezone
 import io
 import json
+from pathlib import Path
 import re
 import secrets
 import time
@@ -12,7 +13,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import delete, desc, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -20,6 +21,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
+from app.core.concurrency import concurrency_limiter
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
@@ -76,6 +78,7 @@ from app.plugins.auth_quota import maybe_reset_periodic_budget
 from app.schemas.api_schemas import (
     AppGrantsUpdateRequest,
     BatchModelImportRequest,
+    LogCleanupRequest,
     ModelCreateRequest,
     ModelUpdateRequest,
     PluginDryRunRequest,
@@ -528,6 +531,9 @@ def _provider_to_dict(p: Provider) -> dict[str, Any]:
                 "enabled": k.enabled,
                 "ready": key_ready,
                 "circuit_state": circuit_breakers.get_status(bk),
+                "last_health_status": getattr(k, "last_health_status", None) or "unknown",
+                "last_health_latency_ms": int(getattr(k, "last_health_latency_ms", 0) or 0),
+                "last_checked_at": k.last_checked_at.isoformat() if getattr(k, "last_checked_at", None) else None,
             }
         )
 
@@ -672,6 +678,73 @@ async def delete_provider(
     return {"ok": True, "deleted_id": provider_id}
 
 
+@router.post("/providers/health-check", dependencies=[Depends(require_perm("providers:write"))])
+async def probe_all_providers_health(
+    provider_id: int | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """一键主动巡检上游供应商连通性与延迟，并持久化每个 Key 的最近探测状态。"""
+    stmt = (
+        select(Provider)
+        .options(selectinload(Provider.api_keys), selectinload(Provider.models))
+        .where(Provider.enabled.is_(True))
+        .order_by(Provider.id)
+    )
+    if provider_id is not None:
+        stmt = stmt.where(Provider.id == provider_id)
+    providers = list((await db.execute(stmt)).scalars().all())
+    now = datetime.now(timezone.utc)
+    results: list[dict[str, Any]] = []
+    healthy_count = 0
+
+    for p in providers:
+        adapter = provider_registry.get(p.adapter_type)
+        ready_keys = [k for k in sorted(p.api_keys or [], key=lambda x: (x.priority, x.id)) if k.enabled and adapter.is_key_ready(p, k)]
+        if adapter.preset.requires_api_key and not ready_keys:
+            results.append(
+                {
+                    "provider_id": p.id,
+                    "provider_name": p.name,
+                    "key_label": "-",
+                    "ok": False,
+                    "latency_ms": 0,
+                    "detail": "未配置有效 API Key，跳过探测",
+                }
+            )
+            continue
+        target_key = ready_keys[0] if ready_keys else None
+        t0 = time.monotonic()
+        ok, detail, models = await adapter.probe_and_fetch_models(p, target_key)
+        latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+        p.avg_ttft_ms = latency_ms
+        if target_key is not None:
+            target_key.last_health_status = "ok" if ok else "error"
+            target_key.last_health_latency_ms = latency_ms
+            target_key.last_checked_at = now
+        if ok:
+            healthy_count += 1
+        results.append(
+            {
+                "provider_id": p.id,
+                "provider_name": p.name,
+                "key_label": target_key.label if target_key else "免Key",
+                "ok": ok,
+                "latency_ms": latency_ms,
+                "model_count": len(models),
+                "detail": detail,
+                "checked_at": now.isoformat(),
+            }
+        )
+
+    await db.commit()
+    return {
+        "checked_count": len(results),
+        "healthy_count": healthy_count,
+        "checked_at": now.isoformat(),
+        "results": results,
+    }
+
+
 @router.post("/providers/{provider_id}/test", dependencies=[Depends(require_perm("providers:write"))])
 async def test_provider_connection(
     provider_id: int,
@@ -679,12 +752,16 @@ async def test_provider_connection(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, provider_id)
-    key_rec = next((k for k in p.api_keys if k.id == key_id), None) if key_id else None
+    key_rec = next((k for k in p.api_keys if k.id == key_id), None) if key_id else (p.api_keys[0] if p.api_keys else None)
     t0 = time.monotonic()
     adapter = provider_registry.get(p.adapter_type)
     ok, detail, models = await adapter.probe_and_fetch_models(p, key_rec)
     latency_ms = max(1, int((time.monotonic() - t0) * 1000))
     p.avg_ttft_ms = latency_ms
+    if key_rec is not None:
+        key_rec.last_health_status = "ok" if ok else "error"
+        key_rec.last_health_latency_ms = latency_ms
+        key_rec.last_checked_at = datetime.now(timezone.utc)
     await db.commit()
     return {
         "ok": ok,
@@ -830,6 +907,7 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "fallback_to_backup_keys": m.fallback_to_backup_keys,
         "backup_key_count": backup_count,
         "priority": m.priority,
+        "traffic_weight": int(getattr(m, "traffic_weight", 0) or 0),
         "price_in_per_1m": m.price_in_per_1m,
         "price_out_per_1m": m.price_out_per_1m,
         "price_cache_hit_per_1m": m.price_cache_hit_per_1m,
@@ -894,6 +972,7 @@ async def create_managed_model(
         bound_key_id=body.bound_key_id,
         fallback_to_backup_keys=body.fallback_to_backup_keys,
         priority=body.priority,
+        traffic_weight=body.traffic_weight,
         price_in_per_1m=body.price_in_per_1m,
         price_out_per_1m=body.price_out_per_1m,
         price_cache_hit_per_1m=body.price_cache_hit_per_1m,
@@ -1159,6 +1238,12 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         "used_cny": round(k.used_cny, 6),
         "budget_period": getattr(k, "budget_period", None) or "total",
         "budget_reset_at": k.budget_reset_at.isoformat() if getattr(k, "budget_reset_at", None) else None,
+        "department": getattr(k, "department", None) or "默认部门",
+        "owner_email": getattr(k, "owner_email", None) or "",
+        "max_concurrency": int(getattr(k, "max_concurrency", 0) or 0),
+        "current_concurrency": concurrency_limiter.get_active(k.id),
+        "expires_at": k.expires_at.isoformat() if getattr(k, "expires_at", None) else None,
+        "ip_whitelist": getattr(k, "ip_whitelist", None) or "",
         "active": k.active,
         "owner_user_id": k.owner_user_id,
         "created_at": k.created_at.isoformat() if k.created_at else None,
@@ -1203,6 +1288,19 @@ async def list_keys(
     return [_key_to_dict(k, include_plain=False) for k in items]
 
 
+def _parse_optional_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    s = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的时间格式（需 ISO-8601）：{raw}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 @router.post("/keys")
 async def create_key(
     body: VirtualKeyCreateRequest,
@@ -1222,6 +1320,11 @@ async def create_key(
         used_cny=0.0,
         budget_period=body.budget_period,
         budget_reset_at=datetime.now(timezone.utc),
+        department=(body.department or "默认部门").strip() or "默认部门",
+        owner_email=(body.owner_email or "").strip(),
+        max_concurrency=body.max_concurrency,
+        expires_at=_parse_optional_iso_dt(body.expires_at),
+        ip_whitelist=(body.ip_whitelist or "").strip(),
         active=True,
         owner_user_id=principal.user_id,
     )
@@ -1233,7 +1336,7 @@ async def create_key(
         action="app.create",
         resource_type="app",
         resource_name=k.name,
-        detail=f"budget=¥{k.budget_cny} ({k.budget_period})",
+        detail=f"dept={k.department}, budget=¥{k.budget_cny} ({k.budget_period}), max_conc={k.max_concurrency}",
         request=request,
     )
     return _key_to_dict(await _load_key_full(db, k.id), include_plain=True)
@@ -1250,8 +1353,15 @@ async def update_key(
     k = await _load_key_full(db, key_id)
     if not principal.can_access_app(k):
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
-    for field, val in body.model_dump(exclude_none=True).items():
-        setattr(k, field, val)
+    data = body.model_dump(exclude_none=True)
+    clear_exp = data.pop("clear_expires_at", False)
+    if clear_exp:
+        k.expires_at = None
+        data.pop("expires_at", None)
+    elif "expires_at" in data:
+        k.expires_at = _parse_optional_iso_dt(data.pop("expires_at"))
+    for field, val in data.items():
+        setattr(k, field, val.strip() if isinstance(val, str) else val)
     await db.commit()
     await record_admin_audit(
         db, principal, action="app.update", resource_type="app", resource_name=k.name, request=request
@@ -1405,6 +1515,9 @@ async def list_logs(
                 AuditLog.logical_model.ilike(like_pat),
                 AuditLog.provider_name.ilike(like_pat),
                 AuditLog.key_value.ilike(like_pat),
+                AuditLog.department.ilike(like_pat),
+                AuditLog.caller_user.ilike(like_pat),
+                AuditLog.caller_trace_id.ilike(like_pat),
                 AuditLog.prompt_preview.ilike(like_pat),
             )
         )
@@ -1426,6 +1539,9 @@ async def list_logs(
             "prompt_tokens": row.prompt_tokens,
             "completion_tokens": row.completion_tokens,
             "cost_cny": round(row.cost_cny, 6),
+            "department": getattr(row, "department", "") or "默认部门",
+            "caller_user": getattr(row, "caller_user", "") or "",
+            "caller_trace_id": getattr(row, "caller_trace_id", "") or "",
             "prompt_preview": row.prompt_preview,
             "plugin_trace": json.loads(row.plugin_trace_json or "[]"),
             "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -1537,6 +1653,52 @@ async def get_stats(
         for b in list(bucket_map.values())[-12:]
     ]
 
+    dept_rows = await db.execute(
+        select(
+            AuditLog.department,
+            func.count(AuditLog.id),
+            func.coalesce(func.sum(AuditLog.prompt_tokens + AuditLog.completion_tokens), 0),
+            func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+        )
+        .where(*base_filters)
+        .group_by(AuditLog.department)
+        .order_by(desc(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)), desc(func.count(AuditLog.id)))
+    )
+    by_department = [
+        {
+            "department": (r[0] or "").strip() or "默认部门",
+            "requests": int(r[1]),
+            "tokens": int(r[2]),
+            "cost_cny": round(float(r[3]), 6),
+        }
+        for r in dept_rows.all()
+    ]
+
+    # Active provider health matrix snapshot (#7)
+    enabled_providers = (
+        await db.execute(
+            select(Provider)
+            .options(selectinload(Provider.api_keys))
+            .where(Provider.enabled.is_(True))
+            .order_by(Provider.id)
+        )
+    ).scalars().all()
+    provider_health = []
+    for p in enabled_providers:
+        primary_k = sorted(p.api_keys or [], key=lambda x: (x.priority, x.id))[0] if p.api_keys else None
+        bk = breaker_key_for_api_key(p.name, primary_k.label if primary_k else "免Key")
+        provider_health.append(
+            {
+                "provider_id": p.id,
+                "provider_name": p.name,
+                "adapter_type": p.adapter_type,
+                "circuit_state": circuit_breakers.get_status(bk),
+                "last_health_status": (getattr(primary_k, "last_health_status", None) if primary_k else "unknown") or "unknown",
+                "last_health_latency_ms": int((getattr(primary_k, "last_health_latency_ms", 0) if primary_k else p.avg_ttft_ms) or p.avg_ttft_ms or 0),
+                "last_checked_at": primary_k.last_checked_at.isoformat() if (primary_k and primary_k.last_checked_at) else None,
+            }
+        )
+
     return {
         "total_requests": int(total_reqs),
         "success_rate": round((ok_reqs / total_reqs) * 100, 2) if total_reqs else 100.0,
@@ -1547,8 +1709,11 @@ async def get_stats(
         "blocked_count": int(blocked_count),
         "total_cost_cny": round(float(total_cost), 6),
         "avg_ttft_ms": int(avg_ttft),
+        "active_concurrency": sum(concurrency_limiter.snapshot().values()),
         "by_provider": by_provider,
         "by_model": by_model,
+        "by_department": by_department,
+        "provider_health": provider_health,
         "timeseries": timeseries,
     }
 
@@ -1808,7 +1973,10 @@ async def export_billing_csv(
         [
             "时间(UTC)",
             "Request ID",
+            "部门(成本中心)",
             "应用 Key(脱敏)",
+            "调用用户",
+            "业务 Trace ID",
             "对外模型",
             "命中供应商",
             "API Key 标签",
@@ -1826,7 +1994,10 @@ async def export_billing_csv(
             [
                 r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
                 r.request_id,
+                getattr(r, "department", "") or "默认部门",
                 _mask_app_key(r.key_value),
+                getattr(r, "caller_user", "") or "",
+                getattr(r, "caller_trace_id", "") or "",
                 r.logical_model,
                 r.provider_name,
                 r.provider_key_label,
@@ -2746,3 +2917,257 @@ async def delete_external_plugin_file(
         db, principal, action="plugin_ide.delete", resource_type="plugin", resource_name=filename, request=request
     )
     return {"ok": True, "deleted": filename, "reload": reload_res}
+
+
+# ==================== DIAGNOSTICS: LIVE ERROR CODE CATALOG (#9) ====================
+
+
+@router.get("/diagnostics/error-catalog")
+async def get_error_catalog(
+    _principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """动态汇总网关标准错误码、各策略插件默认/自定义错误码与 Agent 推荐重试策略。"""
+    await plugin_manager.sync_from_db(db)
+    builtin_codes: list[dict[str, Any]] = [
+        {
+            "code": "missing_api_key",
+            "http_status": 401,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "缺少 Authorization Bearer 应用 App Key",
+            "suggestion": "请在请求头中携带 Authorization: Bearer sk-omni-...",
+            "customized": False,
+        },
+        {
+            "code": "invalid_api_key",
+            "http_status": 401,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "无效的应用 App Key",
+            "suggestion": "请核对应用管理中生成的 App Key 是否正确或已被重置",
+            "customized": False,
+        },
+        {
+            "code": "app_key_expired",
+            "http_status": 401,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "应用 App Key 已过期",
+            "suggestion": "请在控制台延长该应用有效期或签发新 Key",
+            "customized": False,
+        },
+        {
+            "code": "ip_not_allowed",
+            "http_status": 403,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "来源 IP 不在应用白名单内",
+            "suggestion": "请将业务出口 IP 或 CIDR 网段加入该应用的 IP 白名单",
+            "customized": False,
+        },
+        {
+            "code": "model_not_allowed",
+            "http_status": 403,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "应用未获得目标模型的访问授权",
+            "suggestion": "请在「应用管理 → 模型授权」中勾选目标模型",
+            "customized": False,
+        },
+        {
+            "code": "budget_exceeded",
+            "http_status": 402,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": False,
+            "message": "应用预算已耗尽或已被并发请求占满",
+            "suggestion": "请提高应用预算上限、等待日/月周期重置或手动清零本期消耗",
+            "customized": False,
+        },
+        {
+            "code": "concurrency_limit_exceeded",
+            "http_status": 429,
+            "source": "gateway",
+            "plugin": "auth_quota",
+            "retryable": True,
+            "message": "应用在途并发请求数超过上限",
+            "suggestion": "建议 Agent 按 Retry-After 或指数退避稍后重试，或调高应用最大并发数",
+            "customized": False,
+        },
+        {
+            "code": "rate_limit_exceeded",
+            "http_status": 429,
+            "source": "gateway",
+            "plugin": "rate_limit",
+            "retryable": True,
+            "message": "触发 RPM / TPM 滑动窗口限流",
+            "suggestion": "遵循响应头 Retry-After 秒数退避重试",
+            "customized": False,
+        },
+        {
+            "code": "context_window_exceeded",
+            "http_status": 400,
+            "source": "gateway",
+            "plugin": "context_guard",
+            "retryable": False,
+            "message": "输入上下文 Token 超过上限",
+            "suggestion": "精简历史消息，或在策略中心将 context_guard 设为智能裁剪模式",
+            "customized": False,
+        },
+        {
+            "code": "prompt_injection_detected",
+            "http_status": 403,
+            "source": "gateway",
+            "plugin": "prompt_injection_guard",
+            "retryable": False,
+            "message": "检测到高危提示词注入攻击模式",
+            "suggestion": "清洗用户输入中疑似越权/套取系统提示词的文本",
+            "customized": False,
+        },
+        {
+            "code": "all_keys_unavailable",
+            "http_status": 503,
+            "source": "gateway",
+            "plugin": "router_fallback",
+            "retryable": True,
+            "message": "主备 API Key 及降级通道均不可用或熔断",
+            "suggestion": "退避重试或检查供应商管理中的熔断器与余额状态",
+            "customized": False,
+        },
+        {
+            "code": "upstream_error",
+            "http_status": 502,
+            "source": "upstream",
+            "plugin": "upstream",
+            "retryable": True,
+            "message": "上游供应商返回异常（429/5xx 可重试，400 不建议重试）",
+            "suggestion": "检查响应 JSON 中 error.retryable 布尔值决定是否自动重试",
+            "customized": False,
+        },
+    ]
+
+    # Overlay live plugin custom error code / message overrides
+    plugin_overrides: list[dict[str, Any]] = []
+    for item in plugin_manager.resolve_all(None):
+        c_code = str(item.config.get("custom_error_code") or "").strip()
+        c_msg = str(item.config.get("custom_error_message") or "").strip()
+        if c_code or c_msg:
+            plugin_overrides.append(
+                {
+                    "code": c_code or item.plugin.default_error_code,
+                    "http_status": 403 if "guard" in item.plugin.name else 429 if "limit" in item.plugin.name else 400,
+                    "source": "gateway",
+                    "plugin": item.plugin.name,
+                    "retryable": "limit" in item.plugin.name or "router" in item.plugin.name,
+                    "message": c_msg or item.plugin.default_error_message,
+                    "suggestion": f"由策略「{item.plugin.title}」自定义覆盖",
+                    "customized": True,
+                }
+            )
+
+    return {
+        "schema_sample": {
+            "error": {
+                "message": "应用并发请求数已达上限，请稍后重试",
+                "type": "rate_limit_error",
+                "code": "concurrency_limit_exceeded",
+                "source": "gateway",
+                "retryable": True,
+                "retry_after": 60,
+                "request_id": "req_a1b2c3d4e5f6",
+            }
+        },
+        "items": plugin_overrides + builtin_codes,
+    }
+
+
+# ==================== MAINTENANCE: AUDIT LOG RETENTION & DB STORAGE (#10) ====================
+
+
+def _resolve_sqlite_db_path() -> Path | None:
+    url = settings.omnigate_database_url
+    if not url.startswith("sqlite"):
+        return None
+    raw = url.split("///", 1)[-1]
+    if not raw or raw == ":memory:":
+        return None
+    p = Path(raw)
+    return p if p.exists() else None
+
+
+@router.get("/maintenance/storage-info", dependencies=[Depends(require_perm("logs:read"))])
+async def get_storage_info(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    audit_count = int((await db.scalar(select(func.count(AuditLog.id)))) or 0)
+    admin_audit_count = int((await db.scalar(select(func.count(AdminAuditLog.id)))) or 0)
+    oldest_audit = await db.scalar(select(func.min(AuditLog.created_at)))
+    db_path = _resolve_sqlite_db_path()
+    db_size_bytes = db_path.stat().st_size if db_path else 0
+    return {
+        "audit_logs_count": audit_count,
+        "admin_audit_logs_count": admin_audit_count,
+        "oldest_audit_at": oldest_audit.isoformat() if oldest_audit else None,
+        "db_size_bytes": db_size_bytes,
+        "db_size_kb": round(db_size_bytes / 1024, 1),
+    }
+
+
+@router.post("/maintenance/cleanup-logs")
+async def cleanup_expired_logs(
+    body: LogCleanupRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按保留天数安全清理历史代理审计日志与可选管理操作审计日志。"""
+    db_path = _resolve_sqlite_db_path()
+    size_before = db_path.stat().st_size if db_path else 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=body.retention_days)
+    if body.retention_days == 0:
+        res_audit = await db.execute(delete(AuditLog))
+    else:
+        res_audit = await db.execute(delete(AuditLog).where(AuditLog.created_at < cutoff))
+    deleted_audit = int(res_audit.rowcount or 0)
+
+    deleted_admin = 0
+    if body.include_admin_audit:
+        if body.retention_days == 0:
+            res_admin = await db.execute(delete(AdminAuditLog))
+        else:
+            res_admin = await db.execute(delete(AdminAuditLog).where(AdminAuditLog.created_at < cutoff))
+        deleted_admin = int(res_admin.rowcount or 0)
+
+    await db.commit()
+
+    if body.optimize_db and settings.omnigate_database_url.startswith("sqlite"):
+        try:
+            await db.execute(text("PRAGMA optimize"))
+            await db.commit()
+        except Exception:
+            pass
+
+    await record_admin_audit(
+        db,
+        principal,
+        action="maintenance.cleanup_logs",
+        resource_type="config",
+        resource_name=f"保留 {body.retention_days} 天",
+        detail=f"deleted_audit={deleted_audit}, deleted_admin={deleted_admin}",
+        request=request,
+    )
+
+    size_after = db_path.stat().st_size if db_path else 0
+    return {
+        "ok": True,
+        "retention_days": body.retention_days,
+        "deleted_audit_logs": deleted_audit,
+        "deleted_admin_audit_logs": deleted_admin,
+        "db_size_before_kb": round(size_before / 1024, 1),
+        "db_size_after_kb": round(size_after / 1024, 1),
+    }

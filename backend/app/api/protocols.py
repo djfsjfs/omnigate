@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,8 +24,16 @@ from app.core.upstream import (
     execute_stream_with_fallback,
 )
 from app.db.database import get_db
+from app.plugins import auth_quota_plugin
 
 router = APIRouter(tags=["protocols"])
+
+
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else ""
 
 
 def _extract_app_key(x_api_key: str | None, authorization: str | None) -> str:
@@ -254,9 +262,12 @@ def _build_anthropic_content_blocks(ctx: PluginContext, content_text: str) -> li
 @router.post("/v1/messages")
 async def anthropic_messages(
     req: AnthropicMessagesRequest,
+    request: Request,
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
     authorization: str | None = Header(default=None),
     x_simulate_429: str | None = Header(default=None, alias="X-Simulate-429"),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
     db: AsyncSession = Depends(get_db),
 ):
     """Anthropic Messages API 兼容入口（支持 Claude Code / Anthropic SDK 直接对接 OmniGate 任意上游模型）"""
@@ -272,6 +283,9 @@ async def anthropic_messages(
         max_tokens=req.max_tokens,
         extra_params=extra_params,
         simulate_429=(x_simulate_429 or "").lower() in {"1", "true", "yes"},
+        client_ip=_extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip(),
+        caller_trace_id=(x_omnigate_trace_id or "").strip(),
         db=db,
     )
     ctx.add_tag("anthropic")
@@ -279,7 +293,10 @@ async def anthropic_messages(
     try:
         await plugin_manager.run_before_request(ctx)
     except PluginBlockError as exc:
-        await plugin_manager.run_after_response(ctx)
+        try:
+            await plugin_manager.run_after_response(ctx)
+        finally:
+            auth_quota_plugin.release_for_ctx(ctx)
         retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
         return _anthropic_error_response(exc.status_code, exc.error_code, exc.message, ctx.request_id, retry_after)
 
@@ -422,7 +439,10 @@ async def anthropic_messages(
                     },
                 )
             finally:
-                await plugin_manager.run_after_response(ctx)
+                try:
+                    await plugin_manager.run_after_response(ctx)
+                finally:
+                    auth_quota_plugin.release_for_ctx(ctx)
 
         return StreamingResponse(
             anthropic_sse(),
@@ -497,7 +517,10 @@ def _mock_embedding_vector(text: str, dims: int = 64) -> list[float]:
 @router.post("/v1/embeddings")
 async def create_embeddings(
     req: EmbeddingRequest,
+    request: Request,
     authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
     db: AsyncSession = Depends(get_db),
 ):
     """OpenAI 兼容向量嵌入统一入口（复用完整鉴权、模型授权、限流、路由兜底与计费审计管线）"""
@@ -511,6 +534,9 @@ async def create_embeddings(
         logical_model=req.model,
         messages=[{"role": "user", "content": "\n".join(inputs)}],
         stream=False,
+        client_ip=_extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip(),
+        caller_trace_id=(x_omnigate_trace_id or "").strip(),
         db=db,
     )
     ctx.add_tag("embeddings")

@@ -1,13 +1,40 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ipaddress
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from app.core.concurrency import concurrency_limiter
 from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
 from app.db.models import VirtualKey
+
+
+def _is_ip_allowed(client_ip: str, raw_whitelist: str) -> bool:
+    entries = [e.strip() for e in raw_whitelist.replace("\n", ",").split(",") if e.strip()]
+    if not entries:
+        return True
+    if not client_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip.strip())
+    except ValueError:
+        return False
+    for item in entries:
+        if item == "*":
+            return True
+        try:
+            if "/" in item:
+                if addr in ipaddress.ip_network(item, strict=False):
+                    return True
+            else:
+                if addr == ipaddress.ip_address(item):
+                    return True
+        except ValueError:
+            continue
+    return False
 
 
 def maybe_reset_periodic_budget(key_rec: VirtualKey, now: datetime | None = None) -> bool:
@@ -95,6 +122,9 @@ class AuthQuotaPlugin(BasePlugin):
         return sum(self._inflight.get(app_id, {}).values())
 
     def _release_reservation(self, ctx: PluginContext) -> None:
+        if ctx.key_record is not None and ctx.concurrency_acquired:
+            concurrency_limiter.release(ctx.key_record.id, ctx.request_id)
+            ctx.concurrency_acquired = False
         if ctx.key_record is None or ctx.reserved_budget_cny <= 0:
             return
         bucket = self._inflight.get(ctx.key_record.id)
@@ -103,6 +133,9 @@ class AuthQuotaPlugin(BasePlugin):
             if not bucket:
                 self._inflight.pop(ctx.key_record.id, None)
         ctx.reserved_budget_cny = 0.0
+
+    def release_for_ctx(self, ctx: PluginContext) -> None:
+        self._release_reservation(ctx)
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         if not ctx.api_key:
@@ -122,6 +155,24 @@ class AuthQuotaPlugin(BasePlugin):
 
         if config.get("reject_disabled_key", True) and not key_rec.active:
             raise PluginBlockError(401, "key_disabled", f"应用「{key_rec.name}」已被禁用", self.name)
+
+        # Expiration check (#6)
+        if key_rec.expires_at is not None:
+            exp = key_rec.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= datetime.now(timezone.utc):
+                raise PluginBlockError(401, "app_key_expired", f"应用「{key_rec.name}」的 App Key 已过期", self.name)
+
+        # IP / CIDR whitelist check (#6)
+        if (key_rec.ip_whitelist or "").strip() and ctx.client_ip:
+            if not _is_ip_allowed(ctx.client_ip, key_rec.ip_whitelist):
+                raise PluginBlockError(
+                    403,
+                    "ip_not_allowed",
+                    f"来源 IP ({ctx.client_ip}) 不在应用「{key_rec.name}」的访问白名单内",
+                    self.name,
+                )
 
         if maybe_reset_periodic_budget(key_rec):
             await ctx.db.commit()
@@ -150,10 +201,24 @@ class AuthQuotaPlugin(BasePlugin):
                         self.name,
                     )
 
+        # In-flight concurrency protection (#2)
+        max_conc = int(getattr(key_rec, "max_concurrency", 0) or 0)
+        ok_conc, cur_conc = concurrency_limiter.acquire(key_rec.id, ctx.request_id, max_conc)
+        if not ok_conc:
+            raise PluginBlockError(
+                429,
+                "concurrency_limit_exceeded",
+                f"应用「{key_rec.name}」并发请求数已达上限（在途 {cur_conc} / 上限 {max_conc}），请稍后重试",
+                self.name,
+            )
+        ctx.concurrency_acquired = True
+
         inflight = self.get_inflight_reserved(key_rec.id)
         remaining = key_rec.budget_cny - key_rec.used_cny - inflight
         if config.get("check_budget", True):
             if remaining <= 0:
+                concurrency_limiter.release(key_rec.id, ctx.request_id)
+                ctx.concurrency_acquired = False
                 raise PluginBlockError(
                     402,
                     "budget_exceeded",
@@ -172,7 +237,8 @@ class AuthQuotaPlugin(BasePlugin):
             ctx.model_grant
             and (ctx.model_grant.rpm_limit_override is not None or ctx.model_grant.tpm_limit_override is not None)
         ) else ""
-        return f"鉴权通过：{key_rec.name}（可用预算 ¥{max(0.0, remaining):.2f}{grant_note}）"
+        conc_note = f" · 并发 {cur_conc}/{max_conc}" if max_conc > 0 else ""
+        return f"鉴权通过：{key_rec.name}（可用预算 ¥{max(0.0, remaining):.2f}{grant_note}{conc_note}）"
 
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         self._release_reservation(ctx)

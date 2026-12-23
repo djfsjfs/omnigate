@@ -186,6 +186,31 @@ class RouterFallbackPlugin(BasePlugin):
                         skipped_reasons.append(f"{bk}(已熔断)")
 
         chosen = real_candidates if real_candidates else mock_candidates
+        # Canary / Weighted Traffic Routing (#1): when >=2 distinct ProviderModel rows share traffic_weight > 0,
+        # pick primary model group by weight and keep remaining groups as automatic failover backups.
+        if not is_cross_model_fallback and len(chosen) >= 2:
+            groups: dict[int, list[RouteCandidate]] = {}
+            group_weights: dict[int, int] = {}
+            for cand in chosen:
+                pmid = cand.provider_model.id
+                groups.setdefault(pmid, []).append(cand)
+                group_weights[pmid] = max(0, int(getattr(cand.provider_model, "traffic_weight", 0) or 0))
+            weighted_ids = [pmid for pmid, w in group_weights.items() if w > 0]
+            if len(weighted_ids) >= 2:
+                import random
+
+                weights = [group_weights[pmid] for pmid in weighted_ids]
+                total_w = sum(weights)
+                picked_id = random.choices(weighted_ids, weights=weights, k=1)[0]
+                picked_w = group_weights[picked_id]
+                reordered = list(groups[picked_id])
+                for pmid, cands in groups.items():
+                    if pmid != picked_id:
+                        reordered.extend(cands)
+                chosen = reordered
+                ctx.extra_params["_canary_hit_note"] = f"灰度分流(权重 {picked_w}/{total_w})"
+                ctx.add_tag("canary")
+
         return chosen, skipped_reasons, missing_key_providers
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
@@ -266,7 +291,9 @@ class RouterFallbackPlugin(BasePlugin):
             )
 
         fb_note = f"，跨模型备选 {len(cross_candidates)} 个" if cross_candidates else ""
+        canary_note = ctx.extra_params.pop("_canary_hit_note", "")
+        prefix = f"{canary_note} → " if canary_note else "命中绑定主 Key："
         return (
-            f"命中绑定主 Key：{first.provider.name} / {first.provider_model.upstream_model} "
+            f"{prefix}{first.provider.name} / {first.provider_model.upstream_model} "
             f"[Key: {first.key_label}]（兜底备 Key {max(0, len(primary_candidates) - 1)} 个{fb_note}）"
         )

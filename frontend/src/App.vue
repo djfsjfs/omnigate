@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import AuditLogDrawer from './components/AuditLogDrawer.vue'
+import BatchEvalPanel from './components/BatchEvalPanel.vue'
 import BatchImportModelsModal from './components/BatchImportModelsModal.vue'
 import CommandPalette, { type CommandPaletteItem } from './components/CommandPalette.vue'
 import ConfigTransferModal from './components/ConfigTransferModal.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
+import ErrorCatalogModal from './components/ErrorCatalogModal.vue'
+import LogMaintenanceModal from './components/LogMaintenanceModal.vue'
 import ModelPriceCalculator from './components/ModelPriceCalculator.vue'
 import PolicyDryRunModal from './components/PolicyDryRunModal.vue'
 import SdkQuickstartModal from './components/SdkQuickstartModal.vue'
@@ -74,8 +77,12 @@ const rbacSubTab = ref<RbacSubTab>(
     ? (initialRoute.sub as RbacSubTab)
     : 'users'
 )
-const testerMode = ref<'single' | 'arena'>(
-  initialRoute.tab === 'tester' && initialRoute.sub === 'arena' ? 'arena' : 'single'
+const testerMode = ref<'single' | 'arena' | 'eval'>(
+  initialRoute.tab === 'tester' && initialRoute.sub === 'arena'
+    ? 'arena'
+    : initialRoute.tab === 'tester' && initialRoute.sub === 'eval'
+      ? 'eval'
+      : 'single'
 )
 const loading = ref(false)
 const initialLoaded = ref(false)
@@ -279,10 +286,36 @@ const hasRealReadyProvider = computed(() =>
   providers.value.some((p) => p.enabled && p.ready && p.adapter_type !== 'mock')
 )
 
-// New Modular Modals (Dry-Run, Batch Import Models, Config Transfer)
+// New Modular Modals (Dry-Run, Batch Import Models, Config Transfer, Error Catalog, Log Maintenance)
 const showDryRunModal = ref(false)
 const batchImportProvider = ref<ProviderItem | null>(null)
 const showConfigTransferModal = ref(false)
+const showErrorCatalogModal = ref(false)
+const showLogMaintenanceModal = ref(false)
+const probingAllHealth = ref(false)
+
+async function runHealthCheckAll() {
+  probingAllHealth.value = true
+  try {
+    const res = await api.healthCheckProviders()
+    await Promise.all([loadProvidersAndModels(), fetchOverviewStats()])
+    showToast(`巡检完成：${res.healthy_count} / ${res.checked_count} 个上游通道健康`, res.healthy_count === res.checked_count ? 'success' : 'warn')
+  } catch (e: unknown) {
+    showToast(`巡检失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    probingAllHealth.value = false
+  }
+}
+
+function appExpiryBadge(iso?: string | null): { text: string; cls: string } | null {
+  if (!iso) return null
+  const ms = new Date(iso).getTime() - Date.now()
+  if (Number.isNaN(ms)) return null
+  if (ms <= 0) return { text: '已过期', cls: 'og-badge-danger' }
+  const days = Math.ceil(ms / 86400000)
+  if (days <= 7) return { text: `${days}天后过期`, cls: 'og-badge-warn' }
+  return { text: `有效期至 ${iso.slice(0, 10)}`, cls: 'og-surface og-muted border' }
+}
 
 // Server-side Paginated & Multi-Filter Audit Logs
 const logStatusFilter = ref<'all' | 'ok' | 'error'>('all')
@@ -393,8 +426,8 @@ function syncBrowserHash() {
   let nextHash = `#${activeTab.value}`
   if (activeTab.value === 'rbac' && rbacSubTab.value) {
     nextHash = `#rbac/${rbacSubTab.value}`
-  } else if (activeTab.value === 'tester' && testerMode.value === 'arena') {
-    nextHash = '#tester/arena'
+  } else if (activeTab.value === 'tester' && (testerMode.value === 'arena' || testerMode.value === 'eval')) {
+    nextHash = `#tester/${testerMode.value}`
   }
   if (window.location.hash !== nextHash) {
     window.history.replaceState(null, '', nextHash)
@@ -424,7 +457,7 @@ function handleHashChange() {
     rbacSubTab.value = sub as RbacSubTab
   }
   if (tab === 'tester') {
-    testerMode.value = sub === 'arena' ? 'arena' : 'single'
+    testerMode.value = sub === 'arena' ? 'arena' : sub === 'eval' ? 'eval' : 'single'
   }
 }
 
@@ -1855,11 +1888,13 @@ const PLUGIN_SHORT_LABEL_MAP: Record<string, string> = {
   smart_router: '智能分流',
   prompt_inject: 'Prompt 注入',
   rate_limit: '滑动限流',
+  context_guard: '上下文裁剪',
   prompt_injection_guard: '防注入拦截',
   pii_guard: '隐私脱敏',
   response_cache: '精确缓存',
   semantic_cache: '语义缓存',
   router_fallback: '路由与兜底',
+  output_guard: '输出安全护栏',
   billing_audit: '计费与审计',
 }
 
@@ -1874,7 +1909,9 @@ const PLUGIN_CATEGORY_MAP: Record<string, { group: 'security' | 'performance' | 
   auth_quota: { group: 'security', icon: '🔐', tone: 'og-badge-accent' },
   pii_guard: { group: 'security', icon: '🛡️', tone: 'og-badge-warn' },
   prompt_injection_guard: { group: 'security', icon: '🚫', tone: 'og-badge-danger' },
+  output_guard: { group: 'security', icon: '🔒', tone: 'og-badge-danger' },
   rate_limit: { group: 'performance', icon: '⚡', tone: 'og-badge-accent' },
+  context_guard: { group: 'performance', icon: '✂️', tone: 'og-badge-warn' },
   response_cache: { group: 'performance', icon: '💾', tone: 'og-badge-success' },
   semantic_cache: { group: 'performance', icon: '🧠', tone: 'og-badge-success' },
   smart_router: { group: 'routing', icon: '🧭', tone: 'og-badge-accent' },
@@ -1949,6 +1986,7 @@ const modelForm = ref({
   bound_key_id: null as number | null,
   fallback_to_backup_keys: true,
   priority: 1,
+  traffic_weight: 0,
   price_in_per_1m: 2.0,
   price_out_per_1m: 8.0,
   price_cache_hit_per_1m: 0.5,
@@ -2061,6 +2099,11 @@ const newKeyForm = ref({
   name: '新接入应用',
   budget_cny: 20,
   budget_period: 'total' as 'total' | 'daily' | 'monthly',
+  department: '默认部门',
+  owner_email: '',
+  max_concurrency: 0,
+  expires_at: '',
+  ip_whitelist: '',
 })
 
 // One-time Secret Key Reveal Modal (shown ONLY on create / rotate)
@@ -2291,6 +2334,8 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showDryRunModal.value) { showDryRunModal.value = false; return }
     if (batchImportProvider.value) { batchImportProvider.value = null; return }
     if (showConfigTransferModal.value) { showConfigTransferModal.value = false; return }
+    if (showErrorCatalogModal.value) { showErrorCatalogModal.value = false; return }
+    if (showLogMaintenanceModal.value) { showLogMaintenanceModal.value = false; return }
     if (sdkGuideApp.value) { sdkGuideApp.value = null; return }
     if (showCommandPalette.value) { showCommandPalette.value = false; return }
     if (selectedAuditLog.value) { selectedAuditLog.value = null; return }
@@ -2835,6 +2880,7 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
     bound_key_id: preferredKey ? preferredKey.id : null,
     fallback_to_backup_keys: true,
     priority: 1,
+    traffic_weight: 0,
     price_in_per_1m: 2.0,
     price_out_per_1m: 8.0,
     price_cache_hit_per_1m: 0.5,
@@ -2868,6 +2914,7 @@ function openEditModel(m: ManagedModelItem) {
     bound_key_id: m.bound_key_id,
     fallback_to_backup_keys: m.fallback_to_backup_keys,
     priority: m.priority,
+    traffic_weight: m.traffic_weight ?? 0,
     price_in_per_1m: m.price_in_per_1m,
     price_out_per_1m: m.price_out_per_1m,
     price_cache_hit_per_1m: m.price_cache_hit_per_1m,
@@ -2925,6 +2972,7 @@ async function saveManagedModel() {
     clear_bound_key: modelForm.value.bound_key_id === null,
     fallback_to_backup_keys: modelForm.value.fallback_to_backup_keys,
     priority: modelForm.value.priority,
+    traffic_weight: modelForm.value.traffic_weight,
     price_in_per_1m: modelForm.value.price_in_per_1m,
     price_out_per_1m: modelForm.value.price_out_per_1m,
     price_cache_hit_per_1m: modelForm.value.price_cache_hit_per_1m,
@@ -3289,6 +3337,11 @@ function openCreateKeyModal() {
     name: '新接入应用',
     budget_cny: 20,
     budget_period: 'total',
+    department: '默认部门',
+    owner_email: '',
+    max_concurrency: 0,
+    expires_at: '',
+    ip_whitelist: '',
   }
   showKeyModal.value = true
 }
@@ -3299,6 +3352,11 @@ function openEditKeyModal(k: VirtualKeyItem) {
     name: k.name,
     budget_cny: k.budget_cny,
     budget_period: k.budget_period || 'total',
+    department: k.department || '默认部门',
+    owner_email: k.owner_email || '',
+    max_concurrency: k.max_concurrency ?? 0,
+    expires_at: k.expires_at ? k.expires_at.slice(0, 10) : '',
+    ip_whitelist: k.ip_whitelist || '',
   }
   showKeyModal.value = true
 }
@@ -3308,10 +3366,17 @@ async function saveApplicationKey() {
     showToast('请填写应用名称')
     return
   }
+  const expRaw = newKeyForm.value.expires_at.trim()
+  const expIso = expRaw ? `${expRaw}T23:59:59+00:00` : null
   const payload = {
     name: newKeyForm.value.name.trim(),
     budget_cny: newKeyForm.value.budget_cny,
     budget_period: newKeyForm.value.budget_period,
+    department: newKeyForm.value.department.trim() || '默认部门',
+    owner_email: newKeyForm.value.owner_email.trim(),
+    max_concurrency: Math.max(0, Number(newKeyForm.value.max_concurrency) || 0),
+    expires_at: expIso,
+    ip_whitelist: newKeyForm.value.ip_whitelist.trim(),
   }
   try {
     if (editingKeyId.value === null) {
@@ -3322,7 +3387,7 @@ async function saveApplicationKey() {
       }
       showToast(`已创建应用：${created.name}`)
     } else {
-      await api.updateKey(editingKeyId.value, payload)
+      await api.updateKey(editingKeyId.value, { ...payload, clear_expires_at: !expIso })
       showToast(`已更新应用：${payload.name}`)
     }
     keys.value = await api.getKeys()
@@ -4098,6 +4163,13 @@ onUnmounted(() => {
                   <span class="w-1.5 h-1.5 rounded-full" :class="m.routable ? 'bg-emerald-500' : 'bg-amber-500'" />
                   {{ m.run_status }}
                 </span>
+                <span
+                  v-if="m.traffic_weight && m.traffic_weight > 0"
+                  class="og-badge-accent px-2 py-0.5 rounded-full font-mono whitespace-nowrap"
+                  title="参与同名逻辑模型灰度加权分流"
+                >
+                  灰度权重 {{ m.traffic_weight }}
+                </span>
                 <button
                   @click="jumpToProviderById(m.provider_id)"
                   title="点击前往该供应商的 API Key 管理"
@@ -4327,14 +4399,24 @@ onUnmounted(() => {
                 <option v-for="dm in modalDiscoveredModels" :key="dm" :value="dm" />
               </datalist>
             </div>
-            <div class="md:col-span-2 flex flex-wrap items-center gap-6 py-2">
+            <div>
+              <label class="block og-muted mb-1">灰度分流权重（0=纯兜底，>0 同名模型加权分流）</label>
+              <input
+                v-model.number="modelForm.traffic_weight"
+                type="number"
+                min="0"
+                max="1000"
+                class="og-input w-full border rounded-lg px-3 py-2 font-mono"
+              />
+            </div>
+            <div class="flex flex-wrap items-center gap-5 py-2">
               <label class="flex items-center gap-2 cursor-pointer font-medium">
                 <input v-model="modelForm.enabled" type="checkbox" />
                 <span>启用模型</span>
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="modelForm.fallback_to_backup_keys" type="checkbox" />
-                <span>失败时启用备 Key 兜底</span>
+                <span>失败切备 Key</span>
               </label>
             </div>
           </div>
@@ -4652,6 +4734,9 @@ onUnmounted(() => {
               热重载扩展插件
             </button>
             <button v-if="can('plugins:write')" @click="clearCache" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">清空缓存</button>
+            <button @click="showErrorCatalogModal = true" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
+              错误码手册
+            </button>
             <button @click="showDryRunModal = true" class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer">
               仿真演练 (¥0)
             </button>
@@ -5142,6 +5227,13 @@ onUnmounted(() => {
               >
                 多模型对比 Arena
               </button>
+              <button
+                @click="testerMode = 'eval'"
+                :class="testerMode === 'eval' ? 'bg-indigo-600 text-white' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                批量评测 Eval
+              </button>
             </div>
           </div>
           <div v-if="testerMode === 'single'" class="flex flex-wrap items-center gap-1.5">
@@ -5153,7 +5245,7 @@ onUnmounted(() => {
             <button @click="applyPreset('tools')" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">Tool Calling</button>
             <button @click="applyPreset('thinking')" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">深度思考</button>
           </div>
-          <div v-else class="flex flex-wrap items-center gap-1.5">
+          <div v-else-if="testerMode === 'arena'" class="flex flex-wrap items-center gap-1.5">
             <span class="og-muted">评测题库：</span>
             <button
               @click="arenaPrompt = '请对比微服务架构中「熔断器模式」与「限流器模式」的核心差异，并给出 3 条落地实践建议。'"
@@ -5295,6 +5387,15 @@ onUnmounted(() => {
             选择 2~3 个模型后点击「并发对比」，实时并排观测各模型首字延迟、生成速率、回答质量与人民币成本。
           </div>
         </template>
+
+        <!-- ==================== BATCH PROMPT EVAL MODE (#8) ==================== -->
+        <BatchEvalPanel
+          v-else-if="testerMode === 'eval'"
+          :models="modelsSummary"
+          :apps="keys"
+          :default-app-id="testerAppId"
+          @toast="showToast"
+        />
 
         <!-- ==================== SINGLE APIFOX DEBUGGER MODE ==================== -->
         <template v-else>
@@ -6108,6 +6209,91 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <!-- FinOps Department Cost Attribution (#3) & Provider Health Matrix (#7) -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div class="og-card border rounded-xl p-4 space-y-3 shadow-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-sm">FinOps 部门成本归因</span>
+              <span class="og-muted text-[11px]">按应用所属成本中心聚合</span>
+            </div>
+            <div v-if="!(stats?.by_department?.length)" class="og-muted py-4 text-center">暂无部门调用消耗记录</div>
+            <div v-else class="space-y-2.5">
+              <div
+                v-for="d in stats.by_department"
+                :key="d.department"
+                @click="can('logs:read') && jumpToLogsByQuery(d.department)"
+                class="space-y-1 cursor-pointer hover:opacity-85 transition"
+              >
+                <div class="flex items-center justify-between gap-2 font-mono og-tabular">
+                  <span class="font-medium truncate">{{ d.department }}</span>
+                  <span class="og-muted shrink-0">
+                    {{ d.requests }} 次 · {{ formatTokens(d.tokens) }} tok ·
+                    <strong style="color: var(--og-text)">¥{{ d.cost_cny.toFixed(5) }}</strong>
+                  </span>
+                </div>
+                <div class="og-surface h-1.5 rounded-full overflow-hidden">
+                  <div
+                    class="h-full bg-indigo-500 rounded-full"
+                    :style="{
+                      width: `${Math.max(4, Math.min(100, stats.total_cost_cny > 0 ? (d.cost_cny / stats.total_cost_cny) * 100 : (d.requests / Math.max(1, stats.total_requests)) * 100))}%`,
+                    }"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="og-card border rounded-xl p-4 space-y-3 shadow-xs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold text-sm">上游供应商健康矩阵</span>
+                <span v-if="stats?.active_concurrency" class="og-badge-accent px-2 py-0.5 rounded font-mono text-[10px]">
+                  在途并发 {{ stats.active_concurrency }}
+                </span>
+              </div>
+              <button
+                v-if="can('providers:write')"
+                @click="runHealthCheckAll"
+                :disabled="probingAllHealth"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border font-medium cursor-pointer disabled:opacity-50"
+              >
+                {{ probingAllHealth ? '巡检中...' : '一键全量巡检' }}
+              </button>
+            </div>
+            <div v-if="!(stats?.provider_health?.length)" class="og-muted py-4 text-center">暂无已启用的上游供应商</div>
+            <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div
+                v-for="ph in stats.provider_health"
+                :key="ph.provider_id"
+                @click="can('providers:read') && jumpToProviderById(ph.provider_id)"
+                class="og-surface border rounded-lg px-3 py-2 flex items-center justify-between gap-2 cursor-pointer hover:border-[var(--og-accent-border)] transition"
+              >
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span
+                      class="w-2 h-2 rounded-full shrink-0"
+                      :class="
+                        ph.circuit_state === 'OPEN' || ph.last_health_status === 'error'
+                          ? 'bg-rose-500'
+                          : ph.last_health_status === 'ok'
+                            ? 'bg-emerald-500'
+                            : 'bg-amber-400'
+                      "
+                    />
+                    <span class="font-medium truncate">{{ ph.provider_name }}</span>
+                  </div>
+                  <div class="og-muted font-mono text-[10px] mt-0.5">
+                    {{ ph.circuit_state }} · {{ ph.last_health_status === 'ok' ? '健康' : ph.last_health_status === 'error' ? '异常' : '待巡检' }}
+                  </div>
+                </div>
+                <span class="font-mono og-tabular shrink-0" style="color: var(--og-accent-text)">
+                  {{ ph.last_health_latency_ms }}ms
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Real-Time Alert Webhook Center -->
         <div class="og-card border rounded-xl overflow-hidden text-xs shadow-xs">
           <div class="px-4 py-3 border-b og-border flex flex-wrap items-center justify-between gap-2">
@@ -6210,8 +6396,34 @@ onUnmounted(() => {
                   class="og-row-hover"
                 >
                   <td class="px-4 py-3">
-                    <div class="font-medium">{{ k.name }}</div>
-                    <div class="font-mono text-[11px] og-muted">{{ k.key_masked }}</div>
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span class="font-medium">{{ k.name }}</span>
+                      <span v-if="k.department" class="og-surface border px-1.5 py-0.2 rounded text-[10px] og-muted">
+                        {{ k.department }}
+                      </span>
+                      <span
+                        v-if="k.max_concurrency && k.max_concurrency > 0"
+                        class="og-badge-accent px-1.5 py-0.2 rounded font-mono text-[10px]"
+                        title="应用在途最大并发连接保护"
+                      >
+                        并发 {{ k.current_concurrency || 0 }}/{{ k.max_concurrency }}
+                      </span>
+                      <span
+                        v-if="k.ip_whitelist"
+                        class="og-badge-success px-1.5 py-0.2 rounded text-[10px]"
+                        :title="`IP 白名单：${k.ip_whitelist}`"
+                      >
+                        IP白名单
+                      </span>
+                      <span
+                        v-if="appExpiryBadge(k.expires_at)"
+                        :class="appExpiryBadge(k.expires_at)!.cls"
+                        class="px-1.5 py-0.2 rounded text-[10px]"
+                      >
+                        {{ appExpiryBadge(k.expires_at)!.text }}
+                      </span>
+                    </div>
+                    <div class="font-mono text-[11px] og-muted mt-0.5">{{ k.key_masked }}</div>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
                     <button
@@ -6524,13 +6736,23 @@ onUnmounted(() => {
             >
               导出 CSV
             </button>
+            <button
+              v-if="can('rbac:manage')"
+              @click="showLogMaintenanceModal = true"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer"
+            >
+              日志维护
+            </button>
             <div class="flex flex-wrap gap-1">
               <button
                 v-for="f in [
                   { id: 'all', label: '全部' },
                   { id: 'cache', label: '命中缓存' },
                   { id: 'fallback', label: '触发兜底' },
+                  { id: 'canary', label: '灰度分流' },
                   { id: 'pii', label: '隐私脱敏' },
+                  { id: 'output_guard', label: '输出护栏' },
+                  { id: 'trimmed', label: '上下文裁剪' },
                   { id: 'blocked', label: '安全拦截' },
                 ]"
                 :key="f.id"
@@ -7756,16 +7978,22 @@ onUnmounted(() => {
     </div>
 
     <!-- ==================== MODAL: APPLICATION ==================== -->
-    <div v-if="showKeyModal" @click.self="showKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
+    <div v-if="showKeyModal" @click.self="showKeyModal = false" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto">
+      <div class="og-card og-modal-panel border rounded-xl max-w-lg w-full p-5 space-y-4 shadow-xl my-auto">
         <div class="flex items-center justify-between">
           <h3 class="font-semibold text-sm">{{ editingKeyId ? '编辑应用' : '新增应用' }}</h3>
           <button @click="showKeyModal = false" class="og-icon-btn">✕</button>
         </div>
         <div class="space-y-3">
-          <div>
-            <label class="block og-muted mb-1">应用名称</label>
-            <input v-model="newKeyForm.name" class="og-input w-full border rounded-lg px-3 py-2" />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">应用名称</label>
+              <input v-model="newKeyForm.name" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">所属部门（FinOps 成本中心）</label>
+              <input v-model="newKeyForm.department" placeholder="如：智能客服部 / 订单研发组" class="og-input w-full border rounded-lg px-3 py-2" />
+            </div>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -7779,6 +8007,26 @@ onUnmounted(() => {
                 <option value="daily">日预算（每日 00:00 UTC 重置）</option>
                 <option value="monthly">月预算（每月 1 日 00:00 UTC 重置）</option>
               </select>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">最大并发数（0=不限，防长连接打满）</label>
+              <input v-model.number="newKeyForm.max_concurrency" type="number" min="0" max="5000" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">App Key 过期日期（留空永不过期）</label>
+              <input v-model="newKeyForm.expires_at" type="date" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block og-muted mb-1">负责人邮箱（可选）</label>
+              <input v-model="newKeyForm.owner_email" placeholder="owner@company.com" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+            </div>
+            <div>
+              <label class="block og-muted mb-1">IP / CIDR 白名单（逗号分隔，留空不限）</label>
+              <input v-model="newKeyForm.ip_whitelist" placeholder="10.0.0.0/8, 127.0.0.1" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
             </div>
           </div>
         </div>
@@ -8050,6 +8298,19 @@ onUnmounted(() => {
       v-if="showConfigTransferModal"
       @close="showConfigTransferModal = false"
       @imported="onConfigImported"
+      @toast="showToast"
+    />
+
+    <ErrorCatalogModal
+      v-if="showErrorCatalogModal"
+      @close="showErrorCatalogModal = false"
+      @copy="copyTextWithToast"
+    />
+
+    <LogMaintenanceModal
+      v-if="showLogMaintenanceModal"
+      @close="showLogMaintenanceModal = false"
+      @cleaned="fetchPaginatedLogs(true)"
       @toast="showToast"
     />
 

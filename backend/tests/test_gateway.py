@@ -1985,3 +1985,248 @@ async def test_v2_enterprise_features_pagination_dry_run_periodic_budget_batch_i
             assert r_after.status_code == 401
     finally:
         settings.omnigate_admin_auth_enabled = prev_auth
+
+
+@pytest.mark.asyncio
+async def test_v3_enterprise_features_canary_concurrency_finops_guards_zero_trust_health_catalog_cleanup():
+    """Verify all 10 v3.0 requirements: Canary routing, Concurrency limiter, FinOps dept attribution, Output Guard, Context Guard, App expiry & IP CIDR allowlist, Active Health Probe, Error Catalog, and Log Cleanup."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.core.concurrency import concurrency_limiter
+    from app.core.plugin_engine import PluginContext
+    from app.db.models import AuditLog
+    from app.plugins.output_guard import OutputGuardPlugin
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Canary / Weighted Traffic Routing across 2 Mock providers
+        providers = (await client.get("/api/providers")).json()
+        mock1_id = next(p["id"] for p in providers if p["adapter_type"] == "mock")
+        r_p2 = await client.post(
+            "/api/providers",
+            json={
+                "name": "Canary Mock B",
+                "adapter_type": "mock",
+                "base_url": "mock://canary-b",
+                "enabled": True,
+                "api_keys": [{"label": "CanaryKeyB", "api_key": "mock-key-b", "priority": 1, "enabled": True}],
+            },
+        )
+        assert r_p2.status_code == 200
+        mock2_id = r_p2.json()["id"]
+
+        m1 = (
+            await client.post(
+                "/api/models",
+                json={"provider_id": mock1_id, "model_name": "canary-demo", "upstream_model": "mock-a", "traffic_weight": 50},
+            )
+        ).json()
+        m2 = (
+            await client.post(
+                "/api/models",
+                json={"provider_id": mock2_id, "model_name": "canary-demo", "upstream_model": "mock-b", "traffic_weight": 50},
+            )
+        ).json()
+
+        finops_app = (
+            await client.post(
+                "/api/keys",
+                json={
+                    "name": "FinOps Concurrency App",
+                    "budget_cny": 100.0,
+                    "department": "风控算法部",
+                    "owner_email": "risk@example.com",
+                    "max_concurrency": 1,
+                },
+            )
+        ).json()
+        app_id = finops_app["id"]
+        app_key = finops_app["plain_key"]
+        assert finops_app["department"] == "风控算法部"
+        assert finops_app["max_concurrency"] == 1
+
+        # Call canary-demo with FinOps attribution headers
+        r_canary = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {app_key}",
+                "X-OmniGate-User": "alice",
+                "X-OmniGate-Trace-Id": "trace-finops-9901",
+            },
+            json={"model": "canary-demo", "messages": [{"role": "user", "content": "canary finops probe"}]},
+        )
+        assert r_canary.status_code == 200
+
+        # Verify FinOps attribution in paginated logs, stats by_department, and billing CSV
+        r_log_q = await client.get("/api/logs?paginated=true&q=trace-finops-9901")
+        assert r_log_q.status_code == 200
+        items = r_log_q.json()["items"]
+        assert len(items) == 1
+        assert "canary" in items[0]["tags"]
+        assert items[0]["department"] == "风控算法部"
+        assert items[0]["caller_user"] == "alice"
+        assert items[0]["caller_trace_id"] == "trace-finops-9901"
+
+        r_stats = await client.get("/api/stats")
+        assert r_stats.status_code == 200
+        depts = {d["department"] for d in r_stats.json()["by_department"]}
+        assert "风控算法部" in depts
+
+        r_csv = await client.get("/api/billing/export?days=30")
+        assert r_csv.status_code == 200
+        assert "部门(成本中心)" in r_csv.text
+        assert "风控算法部" in r_csv.text
+
+        # Cleanup canary provider & models
+        assert (await client.delete(f"/api/models/{m1['id']}")).status_code == 200
+        assert (await client.delete(f"/api/models/{m2['id']}")).status_code == 200
+        assert (await client.delete(f"/api/providers/{mock2_id}")).status_code == 200
+
+        # 2. Per-App Max Concurrency Protection (429 when full, released cleanly on finish)
+        assert concurrency_limiter.get_active(app_id) == 0
+        ok_acq, _ = concurrency_limiter.acquire(app_id, "fake-inflight-1", 1)
+        assert ok_acq is True
+        r_conc_block = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "should hit concurrency limit"}]},
+        )
+        assert r_conc_block.status_code == 429
+        assert r_conc_block.json()["error"]["code"] == "concurrency_limit_exceeded"
+        concurrency_limiter.release(app_id, "fake-inflight-1")
+
+        r_conc_ok = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {app_key}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "concurrency slot released"}]},
+        )
+        assert r_conc_ok.status_code == 200
+        assert concurrency_limiter.get_active(app_id) == 0
+
+        # 3. Output Guard Plugin (secret redaction + forbidden words across split SSE chunks)
+        og = OutputGuardPlugin()
+        og_cfg = {"redact_secrets": True, "forbidden_words": ["机密代号X"], "replacement": "[已屏蔽]"}
+        og_ctx = PluginContext(api_key=app_key, logical_model="chat-fast", messages=[{"role": "user", "content": "hi"}])
+        chunks = ["返回密钥 sk-proj-1234567890", "abcdefghij12345 以及机密", "代号X 完毕"]
+        scrubbed = "".join(og.on_stream_chunk_channel(og_ctx, ch, og_cfg, channel="content") for ch in chunks)
+        scrubbed += og.on_stream_flush(og_ctx, og_cfg, channel="content")
+        assert "[REDACTED_SECRET]" in scrubbed
+        assert "sk-proj-1234567890" not in scrubbed
+        assert "[已屏蔽]" in scrubbed
+        assert "机密代号X" not in scrubbed
+        assert "output_guard" in og_ctx.tags
+
+        # 4. Context Guard Plugin (smart history trim + hard reject)
+        try:
+            await client.patch(
+                "/api/plugins/context_guard",
+                json={
+                    "enabled": True,
+                    "config": {"max_input_tokens": 50, "action": "truncate", "keep_min_recent_messages": 1},
+                },
+            )
+            long_msgs = [
+                {"role": "system", "content": "你是严谨助手"},
+                {"role": "user", "content": "早期历史轮次一 " + ("长文本内容" * 30)},
+                {"role": "assistant", "content": "早期回复一 " + ("长回复内容" * 30)},
+                {"role": "user", "content": "最新问题：什么是 GIL？"},
+            ]
+            r_trim = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {app_key}"},
+                json={"model": "chat-fast", "messages": long_msgs},
+            )
+            assert r_trim.status_code == 200
+            trim_rid = r_trim.headers["X-OmniGate-Request-Id"]
+            async with AsyncSessionLocal() as db:
+                row_trim = (await db.execute(select(AuditLog).where(AuditLog.request_id == trim_rid))).scalar_one()
+                assert "trimmed" in row_trim.tags
+
+            await client.patch(
+                "/api/plugins/context_guard",
+                json={"enabled": True, "config": {"max_input_tokens": 20, "action": "reject"}},
+            )
+            r_rej = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {app_key}"},
+                json={"model": "chat-fast", "messages": long_msgs},
+            )
+            assert r_rej.status_code == 400
+            assert r_rej.json()["error"]["code"] == "context_window_exceeded"
+        finally:
+            await client.patch("/api/plugins/context_guard", json={"enabled": False})
+
+        # 5. Zero-Trust App Key Expiration & CIDR IP Allowlist
+        expired_app = (
+            await client.post(
+                "/api/keys",
+                json={"name": "Expired App", "budget_cny": 10.0, "expires_at": "2020-01-01T00:00:00+00:00"},
+            )
+        ).json()
+        r_exp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {expired_app['plain_key']}"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "expired probe"}]},
+        )
+        assert r_exp.status_code == 401
+        assert r_exp.json()["error"]["code"] == "app_key_expired"
+
+        ip_app = (
+            await client.post(
+                "/api/keys",
+                json={"name": "CIDR Restricted App", "budget_cny": 10.0, "ip_whitelist": "10.20.0.0/16"},
+            )
+        ).json()
+        r_ip_deny = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {ip_app['plain_key']}", "X-Forwarded-For": "192.168.1.99"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "ip denied"}]},
+        )
+        assert r_ip_deny.status_code == 403
+        assert r_ip_deny.json()["error"]["code"] == "ip_not_allowed"
+
+        r_ip_ok = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {ip_app['plain_key']}", "X-Forwarded-For": "10.20.5.8"},
+            json={"model": "chat-fast", "messages": [{"role": "user", "content": "ip allowed"}]},
+        )
+        assert r_ip_ok.status_code == 200
+
+        # 6. Active Provider Health Probe & Matrix
+        r_hc = await client.post(f"/api/providers/health-check?provider_id={mock1_id}")
+        assert r_hc.status_code == 200
+        assert r_hc.json()["healthy_count"] == 1
+        r_stats2 = await client.get("/api/stats")
+        mock_health = next(h for h in r_stats2.json()["provider_health"] if h["provider_id"] == mock1_id)
+        assert mock_health["last_health_status"] == "ok"
+
+        # 7. Live Error Code Catalog
+        r_cat = await client.get("/api/diagnostics/error-catalog")
+        assert r_cat.status_code == 200
+        codes = {it["code"] for it in r_cat.json()["items"]}
+        assert {"concurrency_limit_exceeded", "app_key_expired", "ip_not_allowed", "context_window_exceeded"}.issubset(
+            codes
+        )
+
+        # 8. Audit Log Retention & Storage Cleanup
+        r_info = await client.get("/api/maintenance/storage-info")
+        assert r_info.status_code == 200
+        assert r_info.json()["audit_logs_count"] >= 1
+
+        async with AsyncSessionLocal() as db:
+            old_row = AuditLog(
+                request_id="req_expired_90d",
+                key_value="sk-omni-••••0000",
+                logical_model="chat-fast",
+                provider_name="mock",
+                status_code=200,
+                created_at=datetime.now(timezone.utc) - timedelta(days=90),
+            )
+            db.add(old_row)
+            await db.commit()
+
+        r_clean = await client.post(
+            "/api/maintenance/cleanup-logs",
+            json={"retention_days": 30, "include_admin_audit": False, "optimize_db": True},
+        )
+        assert r_clean.status_code == 200
+        assert r_clean.json()["deleted_audit_logs"] >= 1

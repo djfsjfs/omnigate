@@ -49,6 +49,58 @@ async def init_db() -> None:
                 await conn.execute(
                     text("ALTER TABLE virtual_keys ADD COLUMN budget_reset_at DATETIME")
                 )
+            if "department" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN department VARCHAR(80) DEFAULT '默认部门'")
+                )
+            if "owner_email" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN owner_email VARCHAR(120) DEFAULT ''")
+                )
+            if "max_concurrency" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN max_concurrency INTEGER DEFAULT 0")
+                )
+            if "expires_at" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN expires_at DATETIME")
+                )
+            if "ip_whitelist" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN ip_whitelist VARCHAR(512) DEFAULT ''")
+                )
+
+            pm_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_models)"))).fetchall()}
+            if pm_cols and "traffic_weight" not in pm_cols:
+                await conn.execute(
+                    text("ALTER TABLE provider_models ADD COLUMN traffic_weight INTEGER DEFAULT 0")
+                )
+
+            pk_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_api_keys)"))).fetchall()}
+            if pk_cols:
+                if "last_health_status" not in pk_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_api_keys ADD COLUMN last_health_status VARCHAR(24) DEFAULT 'unknown'")
+                    )
+                if "last_health_latency_ms" not in pk_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_api_keys ADD COLUMN last_health_latency_ms INTEGER DEFAULT 0")
+                    )
+                if "last_checked_at" not in pk_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_api_keys ADD COLUMN last_checked_at DATETIME")
+                    )
+
+            al_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(audit_logs)"))).fetchall()}
+            if al_cols:
+                if "department" not in al_cols:
+                    await conn.execute(text("ALTER TABLE audit_logs ADD COLUMN department VARCHAR(80) DEFAULT ''"))
+                if "caller_user" not in al_cols:
+                    await conn.execute(text("ALTER TABLE audit_logs ADD COLUMN caller_user VARCHAR(120) DEFAULT ''"))
+                if "caller_trace_id" not in al_cols:
+                    await conn.execute(
+                        text("ALTER TABLE audit_logs ADD COLUMN caller_trace_id VARCHAR(120) DEFAULT ''")
+                    )
 
             au_cols_res = await conn.execute(text("PRAGMA table_info(admin_users)"))
             au_cols = {row[1] for row in au_cols_res.fetchall()}

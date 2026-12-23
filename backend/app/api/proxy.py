@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,9 +23,17 @@ from app.core.upstream import (
 )
 from app.db.database import get_db
 from app.db.models import Provider, ProviderModel
+from app.plugins import auth_quota_plugin
 from app.schemas.api_schemas import ChatCompletionRequest, PlaygroundChatRequest
 
 router = APIRouter()
+
+
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else ""
 
 
 def _safe_header_val(val: str) -> str:
@@ -151,8 +159,11 @@ def _build_stream_delta_dict(delta: Any) -> dict[str, Any]:
 @router.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
+    request: Request,
     authorization: str | None = Header(default=None),
     x_simulate_429: str | None = Header(default=None, alias="X-Simulate-429"),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
     db: AsyncSession = Depends(get_db),
 ):
     api_key = _extract_bearer(authorization)
@@ -165,13 +176,19 @@ async def chat_completions(
         max_tokens=req.max_tokens,
         extra_params=_extract_extra_params(req),
         simulate_429=(x_simulate_429 or "").lower() in {"1", "true", "yes"},
+        client_ip=_extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip(),
+        caller_trace_id=(x_omnigate_trace_id or "").strip(),
         db=db,
     )
 
     try:
         await plugin_manager.run_before_request(ctx)
     except PluginBlockError as exc:
-        await plugin_manager.run_after_response(ctx)
+        try:
+            await plugin_manager.run_after_response(ctx)
+        finally:
+            auth_quota_plugin.release_for_ctx(ctx)
         retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
         return _openai_error(
             exc.status_code,
@@ -230,7 +247,10 @@ async def chat_completions(
                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
-                await plugin_manager.run_after_response(ctx)
+                try:
+                    await plugin_manager.run_after_response(ctx)
+                finally:
+                    auth_quota_plugin.release_for_ctx(ctx)
 
         headers = {
             "Cache-Control": "no-cache",
@@ -244,7 +264,10 @@ async def chat_completions(
         content = await execute_non_stream_with_fallback(ctx)
     except UpstreamError as exc:
         ctx.status_code = exc.status_code
-        await plugin_manager.run_after_response(ctx)
+        try:
+            await plugin_manager.run_after_response(ctx)
+        finally:
+            auth_quota_plugin.release_for_ctx(ctx)
         return _openai_error(
             exc.status_code,
             "upstream_error",
@@ -254,7 +277,10 @@ async def chat_completions(
             retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
         )
 
-    await plugin_manager.run_after_response(ctx)
+    try:
+        await plugin_manager.run_after_response(ctx)
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
 
     cand = ctx.selected_candidate
     provider_label = "response_cache" if ctx.cache_hit else (cand.provider.name if cand else "unknown")

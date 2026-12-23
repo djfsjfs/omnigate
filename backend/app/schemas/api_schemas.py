@@ -118,6 +118,7 @@ class ModelCreateRequest(BaseModel):
     bound_key_id: int | None = None
     fallback_to_backup_keys: bool = True
     priority: int = Field(default=1, ge=1, le=999)
+    traffic_weight: int = Field(default=0, ge=0, le=1000)
 
     price_in_per_1m: float = Field(default=2.0, ge=0)
     price_out_per_1m: float = Field(default=8.0, ge=0)
@@ -153,6 +154,7 @@ class ModelUpdateRequest(BaseModel):
     clear_bound_key: bool = False
     fallback_to_backup_keys: bool | None = None
     priority: int | None = Field(default=None, ge=1, le=999)
+    traffic_weight: int | None = Field(default=None, ge=0, le=1000)
 
     price_in_per_1m: float | None = Field(default=None, ge=0)
     price_out_per_1m: float | None = Field(default=None, ge=0)
@@ -201,6 +203,11 @@ class VirtualKeyCreateRequest(BaseModel):
     tpm_limit: int = Field(default=0, ge=0)
     budget_cny: float = Field(default=20.0, gt=0)
     budget_period: Literal["total", "daily", "monthly"] = "total"
+    department: str = "默认部门"
+    owner_email: str = ""
+    max_concurrency: int = Field(default=0, ge=0, le=5000)
+    expires_at: str | None = None
+    ip_whitelist: str = ""
 
 
 class VirtualKeyUpdateRequest(BaseModel):
@@ -211,6 +218,12 @@ class VirtualKeyUpdateRequest(BaseModel):
     tpm_limit: int | None = Field(default=None, ge=0)
     budget_cny: float | None = Field(default=None, gt=0)
     budget_period: Literal["total", "daily", "monthly"] | None = None
+    department: str | None = None
+    owner_email: str | None = None
+    max_concurrency: int | None = Field(default=None, ge=0, le=5000)
+    expires_at: str | None = None
+    clear_expires_at: bool = False
+    ip_whitelist: str | None = None
     active: bool | None = None
 
 
@@ -236,3 +249,9 @@ class PluginDryRunRequest(BaseModel):
     app_id: int | None = None
     prompt: str = ""
     messages: list[ChatMessage] | None = None
+
+
+class LogCleanupRequest(BaseModel):
+    retention_days: int = Field(default=30, ge=0, le=3650)
+    include_admin_audit: bool = False
+    optimize_db: bool = True
