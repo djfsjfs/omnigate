@@ -48,21 +48,40 @@ class BatchJobRunner:
         self._cancelled.add(batch_id)
 
     async def _is_off_peak_now(self, db: AsyncSession, model_name: str) -> bool:
-        pm = (
+        from sqlalchemy.orm import selectinload
+        from app.core.providers import provider_registry
+
+        rows = (
             await db.execute(
                 select(ProviderModel)
                 .join(Provider, ProviderModel.provider_id == Provider.id)
+                .options(selectinload(ProviderModel.provider).selectinload(Provider.api_keys))
                 .where(
                     Provider.enabled.is_(True),
                     ProviderModel.model_name == model_name,
                     ProviderModel.enabled.is_(True),
                 )
                 .order_by(ProviderModel.priority, ProviderModel.id)
-                .limit(1)
             )
-        ).scalar_one_or_none()
-        if pm is None:
+        ).scalars().all()
+        if not rows:
             return True
+
+        real_ready: list[ProviderModel] = []
+        mock_ready: list[ProviderModel] = []
+        for row in rows:
+            prov = row.provider
+            adapter = provider_registry.get(prov.adapter_type)
+            if prov.adapter_type == "mock":
+                mock_ready.append(row)
+                continue
+            if not adapter.preset.requires_api_key or any(
+                k.enabled and adapter.is_key_ready(prov, k) for k in (prov.api_keys or [])
+            ):
+                real_ready.append(row)
+
+        effective = real_ready or mock_ready or list(rows)
+        pm = effective[0]
         if not bool(getattr(pm, "off_peak_enabled", False)):
             # No off-peak schedule enabled on model -> eligible immediately
             return True

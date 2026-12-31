@@ -2360,13 +2360,21 @@ const promptForm = ref({
   enabled: true,
 })
 
+function canEditPrompt(pt: PromptTemplateItem): boolean {
+  return can('prompts:write') && (isGlobalScope.value || pt.target_scope.startsWith('app:'))
+}
+
 function openCreatePromptModal() {
+  if (!isGlobalScope.value && !keys.value.length) {
+    showToast('非全局账号仅可创建应用级 Prompt 模板，请先创建或获取可用应用', 'warn')
+    return
+  }
   editingPromptId.value = null
   promptForm.value = {
     name: '企业合规护栏模板',
     description: '统一注入系统提示词，支持 {{app_name}} / {{model}} / {{date}} 变量',
     content: '你是接入 {{app_name}} 的专业 AI 助手（当前日期 {{date}}），请使用清晰简洁的中文作答。',
-    target_scope: 'global',
+    target_scope: isGlobalScope.value ? 'global' : `app:${keys.value[0].id}`,
     inject_mode: 'prepend',
     enabled: true,
   }
@@ -3826,19 +3834,29 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
   items.push(
     { id: 'act-theme', group: '快捷操作', label: themeTooltip.value, hint: '外观', run: () => { toggleTheme() } },
   )
-  const hubTabs: { id: HubTab; label: string; hint: string }[] = [
-    { id: 'routing', label: '规则路由 & 异常熔断', hint: '企业治理' },
-    { id: 'adaptive_shadow', label: '动态路由 & 影子对比', hint: '企业治理' },
-    { id: 'finops', label: '部门预算池 & FinOps 周报', hint: '企业治理' },
-    { id: 'users_invoice', label: '终端用户限额 & 账单核对', hint: '企业治理' },
-    { id: 'approvals', label: '自助申请 & 审批流', hint: '企业治理' },
-    { id: 'quality', label: '线上质量抽检', hint: '企业治理' },
-    { id: 'batches', label: '离线批量任务', hint: '企业治理' },
-    { id: 'mcp', label: 'MCP 工具网关', hint: '企业治理' },
-    { id: 'snapshots', label: '配置快照 & 回滚', hint: '企业治理' },
-    { id: 'sso_otel', label: '企业 SSO & OpenTelemetry', hint: '企业治理' },
+  if (can('models:write')) {
+    items.push({ id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } })
+  }
+  if (can('apps:write')) {
+    items.push({ id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } })
+  }
+  if (can('rbac:manage') && isGlobalScope.value) {
+    items.push({ id: 'act-new-menu', group: '快捷操作', label: '新增动态菜单 / 内嵌页', hint: '权限中心', run: () => { activeTab.value = 'rbac'; rbacSubTab.value = 'menus'; loadRbacData(); openCreateMenuDrawer('menu') } })
+  }
+  const hubTabs: { id: HubTab; label: string; hint: string; allow: boolean }[] = [
+    { id: 'routing', label: '规则路由 & 异常熔断', hint: '企业治理', allow: can('plugins:read') },
+    { id: 'adaptive_shadow', label: '动态路由 & 影子对比', hint: '企业治理', allow: can('plugins:read') && isGlobalScope.value },
+    { id: 'finops', label: '部门预算池 & FinOps 周报', hint: '企业治理', allow: can('overview:read') && isGlobalScope.value },
+    { id: 'users_invoice', label: '终端用户限额 & 账单核对', hint: '企业治理', allow: can('overview:read') && isGlobalScope.value },
+    { id: 'approvals', label: '自助申请 & 审批流', hint: '企业治理', allow: can('apps:read') || can('apps:write') },
+    { id: 'quality', label: '线上质量抽检', hint: '企业治理', allow: can('logs:read') && isGlobalScope.value },
+    { id: 'batches', label: '离线批量任务', hint: '企业治理', allow: can('apps:read') || can('tester:use') },
+    { id: 'mcp', label: 'MCP 工具网关', hint: '企业治理', allow: can('plugins:read') && isGlobalScope.value },
+    { id: 'snapshots', label: '配置快照 & 回滚', hint: '企业治理', allow: can('plugins:read') && can('prompts:read') && isGlobalScope.value },
+    { id: 'sso_otel', label: '企业 SSO & OpenTelemetry', hint: '企业治理', allow: adminIsSuper.value },
   ]
   for (const ht of hubTabs) {
+    if (!ht.allow) continue
     items.push({
       id: `hub-${ht.id}`,
       group: '企业治理中心',
@@ -3846,15 +3864,6 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
       hint: ht.hint,
       run: () => { openEnterpriseHub(ht.id) },
     })
-  }
-  if (can('models:write')) {
-    items.push({ id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } })
-  }
-  if (can('apps:write')) {
-    items.push({ id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } })
-  }
-  if (can('rbac:manage')) {
-    items.push({ id: 'act-new-menu', group: '快捷操作', label: '新增动态菜单 / 内嵌页', hint: '权限中心', run: () => { activeTab.value = 'rbac'; rbacSubTab.value = 'menus'; loadRbacData(); openCreateMenuDrawer('menu') } })
   }
   if (can('providers:read')) {
     for (const p of providers.value) {
@@ -5502,10 +5511,12 @@ async function sendPlayground() {
 }
 
 const editingKeyInitialExpiresDate = ref('')
+const editingKeyInitialIpWhitelist = ref('')
 
 function openCreateKeyModal() {
   editingKeyId.value = null
   editingKeyInitialExpiresDate.value = ''
+  editingKeyInitialIpWhitelist.value = ''
   newKeyForm.value = {
     name: '新接入应用',
     budget_cny: 20,
@@ -5528,6 +5539,7 @@ function openEditKeyModal(k: VirtualKeyItem) {
   editingKeyId.value = k.id
   const initExp = k.expires_at ? k.expires_at.slice(0, 10) : ''
   editingKeyInitialExpiresDate.value = initExp
+  editingKeyInitialIpWhitelist.value = (k.ip_whitelist || '').trim()
   newKeyForm.value = {
     name: k.name,
     budget_cny: k.budget_cny,
@@ -6822,24 +6834,29 @@ onUnmounted(() => {
                           <span
                             class="inline-flex items-center gap-1.5 font-medium"
                             :style="
-                              !k.ready
-                                ? 'color: var(--og-warn-text)'
-                                : k.last_health_status === 'error'
-                                  ? 'color: var(--og-danger-text)'
-                                  : 'color: var(--og-success-text)'
+                              !k.enabled
+                                ? 'color: var(--og-muted)'
+                                : !k.ready
+                                  ? 'color: var(--og-warn-text)'
+                                  : k.last_health_status === 'error'
+                                    ? 'color: var(--og-danger-text)'
+                                    : 'color: var(--og-success-text)'
                             "
                           >
                             <span
                               class="w-1.5 h-1.5 rounded-full"
                               :class="
-                                !k.ready
-                                  ? 'bg-amber-500'
-                                  : k.last_health_status === 'error'
-                                    ? 'bg-rose-500'
-                                    : 'bg-emerald-500'
+                                !k.enabled
+                                  ? 'bg-slate-400'
+                                  : !k.ready
+                                    ? 'bg-amber-500'
+                                    : k.last_health_status === 'error'
+                                      ? 'bg-rose-500'
+                                      : 'bg-emerald-500'
                               "
                             />
-                            <span v-if="!k.ready">未填密钥</span>
+                            <span v-if="!k.enabled">{{ !k.has_api_key && selectedProvider.requires_api_key ? '已停用 · 未填密钥' : '已停用' }}</span>
+                            <span v-else-if="!k.ready">未填密钥</span>
                             <span v-else-if="k.last_health_status === 'error'">探活异常</span>
                             <span v-else-if="k.last_health_status === 'ok'">健康</span>
                             <span v-else>就绪</span>
@@ -8693,7 +8710,7 @@ onUnmounted(() => {
                   <div v-if="pt.description" class="og-muted">{{ pt.description }}</div>
                 </div>
                 <button
-                  v-if="can('prompts:write')"
+                  v-if="canEditPrompt(pt)"
                   type="button"
                   role="switch"
                   :aria-checked="pt.enabled"
@@ -8713,8 +8730,8 @@ onUnmounted(() => {
               <span class="font-mono og-muted text-[11px]">更新于 {{ formatLogTime(pt.updated_at) }}</span>
               <div class="inline-flex items-center gap-1">
                 <button @click="copyTextWithToast(pt.content, '模板内容')" class="og-action-link og-muted hover:text-[var(--og-text)]">复制</button>
-                <button v-if="can('prompts:write')" @click="openEditPromptModal(pt)" class="og-action-link" style="color: var(--og-accent-text)">编辑</button>
-                <button v-if="can('prompts:write')" @click="removePromptTemplate(pt)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
+                <button v-if="canEditPrompt(pt)" @click="openEditPromptModal(pt)" class="og-action-link" style="color: var(--og-accent-text)">编辑</button>
+                <button v-if="canEditPrompt(pt)" @click="removePromptTemplate(pt)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
               </div>
             </div>
           </div>
@@ -10511,13 +10528,14 @@ onUnmounted(() => {
                       v-if="can('apps:write')"
                       type="button"
                       role="switch"
+                      :disabled="!k.active && !isGlobalScope"
                       :aria-checked="k.active"
                       :aria-label="`${k.name} ${k.active ? '已启用' : '已禁用'}`"
-                      @click="toggleKeyActive(k)"
+                      @click="(!k.active && !isGlobalScope) || toggleKeyActive(k)"
                       :data-on="String(k.active)"
                       data-tone="success"
-                      class="og-switch-sm"
-                      :title="k.active ? '已启用，点击禁用' : '已禁用，点击启用'"
+                      class="og-switch-sm disabled:opacity-45 disabled:cursor-not-allowed"
+                      :title="!k.active && !isGlobalScope ? '该应用已停用，仅全局管理员可重新启用' : k.active ? '已启用，点击禁用' : '已禁用，点击启用'"
                     >
                       <span class="og-switch-sm-knob" />
                     </button>
@@ -12547,7 +12565,7 @@ onUnmounted(() => {
 
         <div class="p-5 overflow-y-auto flex-1 space-y-4">
           <div v-if="!isGlobalScope" class="og-badge-warn rounded-xl px-3.5 py-2 text-[11px] leading-relaxed">
-            当前账号数据范围为「个人/指定应用」，仅可调整应用名称、过期日期、IP 白名单与负责人邮箱；如需调额请前往「企业治理中心 → 自助申请」。
+            当前账号数据范围为「个人/指定应用」，仅可调整应用名称、负责人邮箱及未锁定的安全设置（管理员已设的 IP 白名单不可放宽、过期日期仅可提前不可延长）；如需调额请前往「企业治理中心 → 自助申请」。
           </div>
 
           <!-- Section 1: Basic Info -->
@@ -12679,7 +12697,12 @@ onUnmounted(() => {
               </div>
               <div>
                 <label class="block og-muted mb-1">App Key 过期日期（留空永不过期）</label>
-                <input v-model="newKeyForm.expires_at" type="date" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+                <input
+                  v-model="newKeyForm.expires_at"
+                  type="date"
+                  :max="!isGlobalScope && editingKeyId !== null && editingKeyInitialExpiresDate ? editingKeyInitialExpiresDate : undefined"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono"
+                />
               </div>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -12694,7 +12717,12 @@ onUnmounted(() => {
               </div>
               <div>
                 <label class="block og-muted mb-1">IP / CIDR 白名单（逗号分隔，留空不限）</label>
-                <input v-model="newKeyForm.ip_whitelist" placeholder="10.0.0.0/8, 127.0.0.1" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+                <input
+                  v-model="newKeyForm.ip_whitelist"
+                  :disabled="!isGlobalScope && editingKeyId !== null && Boolean(editingKeyInitialIpWhitelist)"
+                  placeholder="10.0.0.0/8, 127.0.0.1"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
               </div>
             </div>
           </div>
@@ -12886,8 +12914,8 @@ onUnmounted(() => {
             <div>
               <label class="block og-muted mb-1">生效作用域</label>
               <select v-model="promptForm.target_scope" class="og-input w-full border rounded-lg px-3 py-2 cursor-pointer">
-                <option value="global">全局默认 (global)</option>
-                <optgroup label="按逻辑模型绑定">
+                <option v-if="isGlobalScope" value="global">全局默认 (global)</option>
+                <optgroup v-if="isGlobalScope" label="按逻辑模型绑定">
                   <option v-for="m in modelsSummary" :key="'pm-' + m.model" :value="`model:${m.model}`">
                     模型 · {{ m.model }}
                   </option>
@@ -12897,6 +12925,17 @@ onUnmounted(() => {
                     应用 · {{ k.name }}
                   </option>
                 </optgroup>
+                <option
+                  v-if="
+                    promptForm.target_scope &&
+                    promptForm.target_scope !== 'global' &&
+                    !modelsSummary.some((m) => `model:${m.model}` === promptForm.target_scope) &&
+                    !keys.some((k) => `app:${k.id}` === promptForm.target_scope)
+                  "
+                  :value="promptForm.target_scope"
+                >
+                  {{ formatPromptScope(promptForm.target_scope) }}
+                </option>
               </select>
             </div>
           </div>
