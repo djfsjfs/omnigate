@@ -47,6 +47,7 @@ export interface ProviderApiKeyItem {
   api_key_masked: string
   encrypted?: boolean
   priority: number
+  weight?: number
   enabled: boolean
   ready: boolean
   circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN'
@@ -64,6 +65,7 @@ export interface ProviderItem {
   requires_api_key: boolean
   extra_headers: Record<string, string>
   timeout_sec: number
+  region_tag?: string
   description: string
   enabled: boolean
   ready: boolean
@@ -95,6 +97,7 @@ export interface ManagedModelItem {
   backup_key_count: number
   priority: number
   traffic_weight?: number
+  ttft_timeout_sec?: number
   price_in_per_1m: number
   price_out_per_1m: number
   price_cache_hit_per_1m: number
@@ -107,6 +110,7 @@ export interface ManagedModelItem {
   off_peak_end: string
   off_peak_discount: number
   currently_off_peak: boolean
+  is_always_free?: boolean
   free_quota_tokens: number
   used_free_tokens: number
   stop_on_free_exhausted: boolean
@@ -116,6 +120,13 @@ export interface ManagedModelItem {
   input_modalities: string[]
   output_modalities: string[]
   capabilities: string[]
+  sunset_at?: string | null
+  sunset_notice_hours?: number
+  sunset_notify_channels?: 'both' | 'in_app' | 'email'
+  sunset_replacement_model?: string
+  sunset_note?: string
+  sunset_notified_at?: string | null
+  sunset_auto_disable?: boolean
   enabled: boolean
   routable: boolean
   run_status: string
@@ -140,9 +151,13 @@ export interface AppModelGrantItem {
 export interface VirtualKeyItem {
   id: number
   key_masked: string
+  has_secondary_key?: boolean
+  secondary_key_masked?: string
+  secondary_key_expires_at?: string | null
   plain_key?: string
   name: string
   allowed_models: string
+  allowed_regions?: string
   model_access_mode: 'all' | 'restricted'
   model_grants: AppModelGrantItem[]
   granted_model_count: number
@@ -153,6 +168,8 @@ export interface VirtualKeyItem {
   current_tpm?: number
   budget_cny: number
   used_cny: number
+  soft_budget_pct?: number
+  downgrade_model?: string
   budget_period?: 'total' | 'daily' | 'monthly'
   budget_reset_at?: string | null
   department?: string
@@ -179,13 +196,22 @@ export interface PlaygroundMessage {
   content: string
 }
 
+export interface PlaygroundToolCall {
+  id?: string
+  type?: string
+  function?: {
+    name?: string
+    arguments?: string | Record<string, unknown>
+  }
+}
+
 export interface PlaygroundResult {
   ok: boolean
   request_id: string
   status_code: number
   content?: string
   reasoning_content?: string | null
-  tool_calls?: Record<string, unknown>[] | null
+  tool_calls?: PlaygroundToolCall[] | null
   error_code?: string
   error_message?: string
   provider_name: string
@@ -197,6 +223,9 @@ export interface PlaygroundResult {
   total_ms: number
   prompt_tokens: number
   completion_tokens: number
+  cached_tokens?: number
+  cache_write_tokens?: number
+  free_tokens_consumed?: number
   cost_cny: number
   pii_diff: { original: string; masked: string; replacements: Record<string, string> } | null
   plugin_trace: PluginTraceItem[]
@@ -217,10 +246,14 @@ export interface AuditLogItem {
   total_ms: number
   prompt_tokens: number
   completion_tokens: number
+  cached_tokens?: number
+  cache_write_tokens?: number
+  free_tokens_consumed?: number
   cost_cny: number
   department?: string
   caller_user?: string
   caller_trace_id?: string
+  cost_tags?: string[]
   prompt_preview: string
   plugin_trace: PluginTraceItem[]
   created_at: string | null
@@ -255,6 +288,7 @@ export interface AdminUserItem {
   id: number
   username: string
   display_name: string
+  email?: string
   role: string
   role_name: string
   data_scope: 'all' | 'own'
@@ -379,11 +413,39 @@ export interface StatsData {
   pii_count: number
   blocked_count: number
   total_cost_cny: number
+  total_prompt_tokens?: number
+  total_completion_tokens?: number
+  total_cached_tokens?: number
+  total_free_tokens_consumed?: number
+  total_tokens?: number
+  timeseries_granularity?: 'hour' | 'day'
+  timezone_offset_hours?: number
   avg_ttft_ms: number
   active_concurrency?: number
-  by_provider: { provider: string; requests: number; cost_cny: number }[]
-  by_model?: { model: string; requests: number; tokens: number; cost_cny: number }[]
-  by_department?: { department: string; requests: number; tokens: number; cost_cny: number }[]
+  by_provider: {
+    provider: string
+    requests: number
+    cost_cny: number
+    prompt_tokens?: number
+    completion_tokens?: number
+    tokens?: number
+  }[]
+  by_model?: {
+    model: string
+    requests: number
+    tokens: number
+    prompt_tokens?: number
+    completion_tokens?: number
+    cost_cny: number
+  }[]
+  by_department?: {
+    department: string
+    requests: number
+    tokens: number
+    prompt_tokens?: number
+    completion_tokens?: number
+    cost_cny: number
+  }[]
   provider_health?: {
     provider_id: number
     provider_name: string
@@ -393,7 +455,82 @@ export interface StatsData {
     last_health_latency_ms: number
     last_checked_at: string | null
   }[]
-  timeseries?: { label: string; requests: number; errors: number; avg_ttft_ms: number; cost_cny: number }[]
+  timeseries?: {
+    label: string
+    requests: number
+    errors: number
+    avg_ttft_ms: number
+    cost_cny: number
+    prompt_tokens?: number
+    completion_tokens?: number
+    tokens?: number
+  }[]
+  latency_percentiles?: {
+    p50_ttft_ms: number
+    p95_ttft_ms: number
+    p99_ttft_ms: number
+    avg_tps: number
+    sample_count: number
+    by_model: {
+      model: string
+      count: number
+      p50_ttft_ms: number
+      p95_ttft_ms: number
+      p99_ttft_ms: number
+      avg_tps: number
+    }[]
+  }
+  error_breakdown?: {
+    status_code: number
+    category: string
+    count: number
+    share_pct: number
+  }[]
+}
+
+export interface InAppNotificationItem {
+  id: number
+  title: string
+  content: string
+  level: 'info' | 'warning' | 'critical' | string
+  category: string
+  related_model: string
+  is_read: boolean
+  created_at: string | null
+}
+
+export interface UpcomingSunsetItem {
+  model_id: number
+  model_name: string
+  provider_name: string
+  sunset_at: string
+  hours_left: number
+  notice_hours: number
+  replacement_model: string
+  note: string
+  notified: boolean
+}
+
+export interface NotificationsResponse {
+  items: InAppNotificationItem[]
+  unread_count: number
+  upcoming_sunsets: UpcomingSunsetItem[]
+}
+
+export interface SmtpSettingsItem {
+  enabled: boolean
+  configured: boolean
+  host: string
+  port: number
+  username: string
+  password?: string
+  has_password?: boolean
+  from_email: string
+  use_tls: boolean
+  use_ssl: boolean
+  extra_recipients: string
+  recipient_count: number
+  recipient_preview: string[]
 }
 
 const ADMIN_TOKEN_KEY = 'omnigate_admin_token'
@@ -420,42 +557,164 @@ export function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
-  const defaultTimeout =
-    url.startsWith('/api/playground/') || url.startsWith('/api/providers/health-check') ? 120_000 : 30_000
-  const effectiveMs = timeoutMs ?? defaultTimeout
-  const controller = !init?.signal ? new AbortController() : null
-  const timer = controller ? setTimeout(() => controller.abort(), effectiveMs) : null
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
+export async function parseErrorResponse(res: Response): Promise<string> {
+  let msg = `HTTP ${res.status}`
+  let raw = ''
+  try {
+    raw = await res.text()
+  } catch {
+    return msg
+  }
+  if (!raw) return msg
+  try {
+    const err = JSON.parse(raw)
+    if (Array.isArray(err.detail)) {
+      msg = err.detail
+        .map((d: { loc?: unknown[]; msg?: string }) => {
+          const loc = Array.isArray(d.loc) ? d.loc.filter((x) => x !== 'body').join('.') : ''
+          return loc ? `${loc}: ${d.msg || '参数不合法'}` : d.msg || '参数不合法'
+        })
+        .join('；')
+    } else if (typeof err.detail === 'string' && err.detail) {
+      msg = err.detail
+    } else if (err.error?.message) {
+      msg = String(err.error.message)
+    } else {
+      msg = raw.slice(0, 240)
+    }
+  } catch {
+    msg = raw.slice(0, 240) || msg
+  }
+  return msg
+}
+
+function buildMergedHeaders(base: Record<string, string>, extra?: HeadersInit): Headers {
+  const headers = new Headers(base)
+  if (extra) {
+    new Headers(extra).forEach((value, key) => {
+      headers.set(key, value)
+    })
+  }
+  return headers
+}
+
+function shouldTriggerUnauthorized(url: string): boolean {
+  const path = url.split('?')[0]
+  return path !== '/api/auth/login' && !path.startsWith('/api/auth/sso/')
+}
+
+let _lastUnauthorizedTs = 0
+function notifyUnauthorizedOnce() {
+  const hadToken = Boolean(getAdminToken())
+  clearAdminToken()
+  const now = Date.now()
+  if (unauthorizedHandler && (hadToken || now - _lastUnauthorizedTs > 1500)) {
+    _lastUnauthorizedTs = now
+    unauthorizedHandler()
+  }
+}
+
+export async function authFetch(url: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
+  const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : null
+  const extSignal = init?.signal
+  const onExtAbort = () => controller?.abort(extSignal?.reason)
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  if (controller) {
+    if (extSignal) {
+      if (extSignal.aborted) controller.abort(extSignal.reason)
+      else extSignal.addEventListener('abort', onExtAbort, { once: true })
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
   let res: Response
   try {
     res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...(init?.headers || {}) },
       ...init,
-      signal: init?.signal ?? controller?.signal,
+      headers: buildMergedHeaders(getAuthHeaders(), init?.headers),
+      signal: controller ? controller.signal : init?.signal,
     })
   } catch (err: unknown) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(`请求超时（超过 ${Math.round(effectiveMs / 1000)} 秒），请检查网关或上游服务状态`)
+    if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(`请求超时（超过 ${Math.round((timeoutMs || 0) / 1000)} 秒），请检查网关服务状态`)
     }
     throw err
   } finally {
     if (timer) clearTimeout(timer)
+    if (controller) extSignal?.removeEventListener('abort', onExtAbort)
+  }
+  if (res.status === 401 && shouldTriggerUnauthorized(url)) {
+    notifyUnauthorizedOnce()
+  }
+  return res
+}
+
+async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  const path = url.split('?')[0]
+  let defaultTimeout = 30_000
+  if (path.endsWith('/run-now')) {
+    defaultTimeout = 300_000
+  } else if (
+    path.startsWith('/api/playground/') ||
+    path.startsWith('/api/providers/health-check') ||
+    path.endsWith('/test') ||
+    path === '/api/quality-evals/run'
+  ) {
+    defaultTimeout = 120_000
+  }
+  const effectiveMs = timeoutMs ?? defaultTimeout
+  const controller = new AbortController()
+  const extSignal = init?.signal
+  const onExtAbort = () => controller.abort(extSignal?.reason)
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort(extSignal.reason)
+    } else {
+      extSignal.addEventListener('abort', onExtAbort, { once: true })
+    }
+  }
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, effectiveMs)
+
+  let res: Response
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: buildMergedHeaders({ 'Content-Type': 'application/json', ...getAuthHeaders() }, init?.headers),
+      signal: controller.signal,
+    })
+  } catch (err: unknown) {
+    if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(`请求超时（超过 ${Math.round(effectiveMs / 1000)} 秒），请检查网关或上游服务状态`)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    extSignal?.removeEventListener('abort', onExtAbort)
   }
 
-  if (res.status === 401 && !url.startsWith('/api/auth/')) {
-    clearAdminToken()
-    if (unauthorizedHandler) unauthorizedHandler()
+  if (res.status === 401 && shouldTriggerUnauthorized(url)) {
+    notifyUnauthorizedOnce()
   }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
-    try {
-      const err = await res.json()
-      msg = err.detail || err.error?.message || msg
-    } catch {
-      msg = (await res.text()) || msg
-    }
-    throw new Error(msg)
+    throw new Error(await parseErrorResponse(res))
   }
   return res.json() as Promise<T>
 }
@@ -475,8 +734,9 @@ export const api = {
       menus?: MenuTreeNode[]
       is_super_admin?: boolean
       is_env_root?: boolean
+      totp_enabled?: boolean
     }>('/api/auth/status'),
-  login: (username: string, password: string) =>
+  login: (username: string, password: string, totp_code = '') =>
     req<{
       access_token: string
       token_type: string
@@ -490,12 +750,27 @@ export const api = {
       menus?: MenuTreeNode[]
       is_super_admin?: boolean
       is_env_root?: boolean
+      totp_enabled?: boolean
     }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, totp_code }),
+    }),
+  setupTotp: () =>
+    req<{ secret: string; otpauth_uri: string; totp_enabled: boolean }>('/api/auth/totp/setup', {
+      method: 'POST',
+    }),
+  enableTotp: (code: string) =>
+    req<{ ok: boolean; totp_enabled: boolean; access_token?: string; expires_in?: number }>('/api/auth/totp/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  disableTotp: (password: string, code = '') =>
+    req<{ ok: boolean; totp_enabled: boolean; access_token?: string; expires_in?: number }>('/api/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password, code }),
     }),
   changePassword: (old_password: string, new_password: string) =>
-    req<{ ok: boolean }>('/api/auth/change-password', {
+    req<{ ok: boolean; access_token?: string; expires_in?: number }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ old_password, new_password }),
     }),
@@ -506,9 +781,9 @@ export const api = {
   updatePlugin: (
     name: string,
     body: Partial<{ enabled: boolean; priority: number; fail_mode: string; config: Record<string, unknown> }>
-  ) => req(`/api/plugins/${name}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  ) => req(`/api/plugins/${encodeURIComponent(name)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   setPluginOverride: (name: string, app_id: number, enabled: boolean | null) =>
-    req(`/api/plugins/${name}/override`, { method: 'PUT', body: JSON.stringify({ app_id, enabled }) }),
+    req(`/api/plugins/${encodeURIComponent(name)}/override`, { method: 'PUT', body: JSON.stringify({ app_id, enabled }) }),
   clearCache: () => req('/api/plugins/cache/clear', { method: 'POST' }),
   reloadExternalPlugins: () =>
     req<{
@@ -518,8 +793,8 @@ export const api = {
       errors: { file: string; error: string }[]
     }>('/api/plugins/reload', { method: 'POST' }),
 
-  playgroundChat: (body: Record<string, unknown>) =>
-    req<PlaygroundResult>('/api/playground/chat', { method: 'POST', body: JSON.stringify(body) }),
+  playgroundChat: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    req<PlaygroundResult>('/api/playground/chat', { method: 'POST', body: JSON.stringify(body), signal }),
 
   getProviderPresets: () => req<ProviderPreset[]>('/api/providers/presets'),
   getProviders: () => req<ProviderItem[]>('/api/providers'),
@@ -565,6 +840,43 @@ export const api = {
   updateModel: (modelId: number, body: Record<string, unknown>) =>
     req<ManagedModelItem>(`/api/models/${modelId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteModel: (modelId: number) => req(`/api/models/${modelId}`, { method: 'DELETE' }),
+  triggerModelSunsetNotify: (modelId: number) =>
+    req<{
+      ok: boolean
+      model_name: string
+      in_app_created: boolean
+      email_sent: boolean
+      email_recipients: string[]
+      email_detail: string
+      title: string
+    }>(`/api/models/${modelId}/sunset-notify`, { method: 'POST' }),
+
+  getNotifications: (limit = 40) => req<NotificationsResponse>(`/api/notifications?limit=${limit}`),
+  markNotificationRead: (id: number) => req<{ ok: boolean }>(`/api/notifications/${id}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () => req<{ ok: boolean; marked: number }>('/api/notifications/read-all', { method: 'POST' }),
+  checkModelSunsetsNow: () =>
+    req<{ checked_at: string; scanned_models: number; notified: unknown[]; disabled: unknown[] }>(
+      '/api/notifications/check-sunsets',
+      { method: 'POST' }
+    ),
+
+  getSmtpSettings: () => req<SmtpSettingsItem>('/api/settings/smtp'),
+  updateSmtpSettings: (body: {
+    enabled: boolean
+    host: string
+    port: number
+    username: string
+    password?: string
+    from_email: string
+    use_tls: boolean
+    use_ssl: boolean
+    extra_recipients: string
+  }) => req<SmtpSettingsItem>('/api/settings/smtp', { method: 'PUT', body: JSON.stringify(body) }),
+  testSmtpSettings: (to_email = '') =>
+    req<{ ok: boolean; detail: string; recipients: string[] }>('/api/settings/smtp/test', {
+      method: 'POST',
+      body: JSON.stringify({ to_email }),
+    }),
   batchImportModels: (body: {
     provider_id: number
     bound_key_id?: number | null
@@ -591,6 +903,9 @@ export const api = {
     max_concurrency?: number
     expires_at?: string | null
     ip_whitelist?: string
+    allowed_regions?: string
+    soft_budget_pct?: number
+    downgrade_model?: string
   }) => req<VirtualKeyItem>('/api/keys', { method: 'POST', body: JSON.stringify(body) }),
   updateKey: (
     id: number,
@@ -605,6 +920,9 @@ export const api = {
       expires_at: string | null
       clear_expires_at: boolean
       ip_whitelist: string
+      allowed_regions: string
+      soft_budget_pct: number
+      downgrade_model: string
     }>
   ) => req<VirtualKeyItem>(`/api/keys/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   updateKeyGrants: (
@@ -619,7 +937,14 @@ export const api = {
       }[]
     }
   ) => req<VirtualKeyItem>(`/api/keys/${id}/grants`, { method: 'PUT', body: JSON.stringify(body) }),
-  rotateKey: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/rotate`, { method: 'POST' }),
+  rotateKey: (id: number, grace_hours = 0) =>
+    req<VirtualKeyItem>(`/api/keys/${id}/rotate`, {
+      method: 'POST',
+      body: JSON.stringify({ grace_hours }),
+    }),
+  revokeSecondaryKey: (id: number) =>
+    req<VirtualKeyItem>(`/api/keys/${id}/revoke-secondary`, { method: 'POST' }),
+  deleteKey: (id: number) => req<{ ok: boolean; id: number; name: string }>(`/api/keys/${id}`, { method: 'DELETE' }),
   resetKeyBudget: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/reset-budget`, { method: 'POST' }),
 
   getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
@@ -710,11 +1035,11 @@ export const api = {
   deleteMenu: (id: number) => req(`/api/rbac/menus/${id}`, { method: 'DELETE' }),
 
   getUsers: () => req<AdminUserItem[]>('/api/users'),
-  createUser: (body: { username: string; display_name?: string; password: string; role: string; allowed_app_ids?: number[] }) =>
+  createUser: (body: { username: string; display_name?: string; email?: string; password: string; role: string; allowed_app_ids?: number[] }) =>
     req<AdminUserItem>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
   updateUser: (
     id: number,
-    body: Partial<{ display_name: string; password: string; role: string; allowed_app_ids: number[]; active: boolean }>
+    body: Partial<{ display_name: string; email: string; password: string; role: string; allowed_app_ids: number[]; active: boolean }>
   ) => req<AdminUserItem>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteUser: (id: number) => req(`/api/users/${id}`, { method: 'DELETE' }),
 
@@ -725,7 +1050,13 @@ export const api = {
     req<{
       ok: boolean
       dry_run: boolean
-      summary: { plugins_updated: number; prompts_upserted: number; roles_upserted: number; menus_upserted: number }
+      summary: {
+        plugins_updated: number
+        prompts_upserted: number
+        routing_rules_upserted?: number
+        roles_upserted: number
+        menus_upserted: number
+      }
     }>('/api/config/import', { method: 'POST', body: JSON.stringify({ bundle, dry_run }) }),
 
   getErrorCatalog: () =>
@@ -749,4 +1080,463 @@ export const api = {
     ),
   deleteExternalPluginFile: (filename: string) =>
     req(`/api/plugins/external-files/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
+
+  // ---------- Enterprise Governance & MCP Gateway (#3 - #10) ----------
+  getRoutingRules: () => req<{ items: RoutingRuleItem[] }>('/api/routing-rules'),
+  createRoutingRule: (body: Record<string, unknown>) =>
+    req<{ item: RoutingRuleItem }>('/api/routing-rules', { method: 'POST', body: JSON.stringify(body) }),
+  updateRoutingRule: (id: number, body: Record<string, unknown>) =>
+    req<{ item: RoutingRuleItem }>(`/api/routing-rules/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteRoutingRule: (id: number) => req(`/api/routing-rules/${id}`, { method: 'DELETE' }),
+
+  getAnomalyFrozen: () => req<{ items: AnomalyFrozenItem[] }>('/api/anomaly/frozen'),
+  unfreezeAnomalyApp: (appId: number) =>
+    req<{ ok: boolean; unfrozen: boolean; app_id: number }>(`/api/anomaly/unfreeze/${appId}`, { method: 'POST' }),
+
+  getDepartmentBudgets: (days = 7) => req<{ items: DepartmentBudgetItem[] }>(`/api/department-budgets?days=${days}`),
+  createDepartmentBudget: (body: Record<string, unknown>) =>
+    req<{ item: DepartmentBudgetItem }>('/api/department-budgets', { method: 'POST', body: JSON.stringify(body) }),
+  updateDepartmentBudget: (id: number, body: Record<string, unknown>) =>
+    req<{ item: DepartmentBudgetItem }>(`/api/department-budgets/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteDepartmentBudget: (id: number) => req(`/api/department-budgets/${id}`, { method: 'DELETE' }),
+  sendDepartmentReport: (id: number, days = 7) =>
+    req<{ ok: boolean; email_sent: boolean; email_detail: string; recipients: string[] }>(
+      `/api/department-budgets/${id}/send-report?days=${days}`,
+      { method: 'POST' }
+    ),
+
+  getApprovals: (status?: string) =>
+    req<{ items: ApprovalRequestItem[]; pending_count: number; can_review: boolean }>(
+      status ? `/api/approvals?status=${encodeURIComponent(status)}` : '/api/approvals'
+    ),
+  createApproval: (body: {
+    request_type: 'model_grant' | 'budget_increase'
+    app_id: number
+    requested_models?: string[]
+    requested_budget_cny?: number | null
+    reason?: string
+  }) => req<{ item: ApprovalRequestItem }>('/api/approvals', { method: 'POST', body: JSON.stringify(body) }),
+  reviewApproval: (id: number, action: 'approve' | 'reject', note = '') =>
+    req<{ item: ApprovalRequestItem }>(`/api/approvals/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ action, note }),
+    }),
+
+  getPublicSsoProviders: () =>
+    req<{ enabled: boolean; provider_type: string; display_name: string; presets: Record<string, SsoPreset> }>(
+      '/api/auth/sso/providers'
+    ),
+  startSsoLogin: () => req<{ authorize_url: string; state: string }>('/api/auth/sso/login'),
+  getSsoSettings: () => req<{ config: SsoConfigItem; presets: Record<string, SsoPreset> }>('/api/settings/sso'),
+  updateSsoSettings: (body: Record<string, unknown>) =>
+    req<{ config: SsoConfigItem }>('/api/settings/sso', { method: 'PUT', body: JSON.stringify(body) }),
+
+  getOtelSettings: () => req<{ config: OtelConfigItem }>('/api/settings/otel'),
+  updateOtelSettings: (body: Record<string, unknown>) =>
+    req<{ config: OtelConfigItem }>('/api/settings/otel', { method: 'PUT', body: JSON.stringify(body) }),
+
+  getQualityEvalSettings: () => req<{ config: QualityEvalConfig }>('/api/settings/quality-eval'),
+  updateQualityEvalSettings: (body: Record<string, unknown>) =>
+    req<{ config: QualityEvalConfig }>('/api/settings/quality-eval', { method: 'PUT', body: JSON.stringify(body) }),
+  getQualityEvals: (limit = 50) =>
+    req<{ items: QualityEvalItem[]; by_model: QualityModelSummary[]; config: QualityEvalConfig }>(
+      `/api/quality-evals?limit=${limit}`
+    ),
+  runManualQualityEval: (body: { logical_model: string; provider_name?: string; prompt: string; response: string }) =>
+    req<{ ok: boolean; request_id: string }>('/api/quality-evals/run', { method: 'POST', body: JSON.stringify(body) }),
+
+  getMcpServers: () => req<{ items: McpServerItem[] }>('/api/mcp-servers'),
+  createMcpServer: (body: Record<string, unknown>) =>
+    req<{ item: McpServerItem }>('/api/mcp-servers', { method: 'POST', body: JSON.stringify(body) }),
+  updateMcpServer: (id: number, body: Record<string, unknown>) =>
+    req<{ item: McpServerItem }>(`/api/mcp-servers/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteMcpServer: (id: number) => req(`/api/mcp-servers/${id}`, { method: 'DELETE' }),
+  probeMcpServer: (id: number) =>
+    req<{ ok: boolean; tools: { name: string; description: string }[]; item: McpServerItem }>(
+      `/api/mcp-servers/${id}/probe`,
+      { method: 'POST' }
+    ),
+
+  // ---------- Governance V2 (#1, #2, #6, #7, #8, #9, #10) ----------
+  getAdaptiveRoutingMetrics: () => req<{ items: AdaptiveNodeMetric[] }>('/api/adaptive-routing/metrics'),
+  resetAdaptiveRoutingMetrics: () => req<{ ok: boolean }>('/api/adaptive-routing/reset', { method: 'POST' }),
+
+  getShadowCompares: (limit = 40) =>
+    req<{ items: ShadowCompareItem[]; by_pair: ShadowPairSummary[]; config: ShadowConfigItem }>(
+      `/api/shadow-compares?limit=${limit}`
+    ),
+  updateShadowConfig: (body: ShadowConfigItem) =>
+    req<{ config: ShadowConfigItem }>('/api/shadow-compares/config', { method: 'PUT', body: JSON.stringify(body) }),
+
+  getEndUserQuotas: () => req<{ items: EndUserQuotaItem[] }>('/api/end-user-quotas'),
+  createEndUserQuota: (body: Record<string, unknown>) =>
+    req<{ item: EndUserQuotaItem }>('/api/end-user-quotas', { method: 'POST', body: JSON.stringify(body) }),
+  updateEndUserQuota: (id: number, body: Record<string, unknown>) =>
+    req<{ item: EndUserQuotaItem }>(`/api/end-user-quotas/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteEndUserQuota: (id: number) => req(`/api/end-user-quotas/${id}`, { method: 'DELETE' }),
+  getCostAllocationByTags: (days = 30) =>
+    req<{ days: number; by_tag: CostTagBucket[]; by_user: CostUserBucket[] }>(`/api/finops/cost-tags?days=${days}`),
+
+  previewReconciliation: (body: {
+    provider_name: string
+    period_start: string
+    period_end: string
+    official_cost_cny: number
+  }) => req<{ preview: ReconciliationPreview }>('/api/finops/reconciliations/preview', { method: 'POST', body: JSON.stringify(body) }),
+  getReconciliations: () => req<{ items: ProviderInvoiceItem[] }>('/api/finops/reconciliations'),
+  createReconciliation: (body: {
+    provider_name: string
+    period_start: string
+    period_end: string
+    official_cost_cny: number
+    note?: string
+  }) => req<{ item: ProviderInvoiceItem }>('/api/finops/reconciliations', { method: 'POST', body: JSON.stringify(body) }),
+  deleteReconciliation: (id: number) => req(`/api/finops/reconciliations/${id}`, { method: 'DELETE' }),
+
+  getReplayCaptureSettings: () => req<{ config: ReplayCaptureConfig }>('/api/settings/replay-capture'),
+  updateReplayCaptureSettings: (body: ReplayCaptureConfig) =>
+    req<{ config: ReplayCaptureConfig }>('/api/settings/replay-capture', { method: 'PUT', body: JSON.stringify(body) }),
+  getLogReplayPayload: (logId: number) =>
+    req<{
+      full_captured: boolean
+      payload: {
+        model: string
+        messages: {
+          role: string
+          content: unknown
+          tool_calls?: unknown[]
+          tool_call_id?: string
+          name?: string
+        }[]
+        temperature?: number | null
+        max_tokens?: number | null
+      }
+    }>(`/api/logs/${logId}/replay-payload`),
+
+  getBatchJobs: () => req<{ items: BatchJobItem[] }>('/api/batches'),
+  createBatchJob: (body: {
+    name?: string
+    app_id: number
+    model_name: string
+    off_peak_only?: boolean
+    concurrency?: number
+    items: { custom_id?: string; prompt?: string; messages?: { role: string; content: string }[] }[]
+    run_immediately?: boolean
+  }) => req<{ item: BatchJobItem }>('/api/batches', { method: 'POST', body: JSON.stringify(body) }),
+  runBatchJobNow: (batchId: string) =>
+    req<{ ok: boolean; item: BatchJobItem | null }>(`/api/batches/${encodeURIComponent(batchId)}/run-now`, { method: 'POST' }),
+  cancelBatchJob: (batchId: string) =>
+    req<{ ok: boolean; item: BatchJobItem }>(`/api/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST' }),
+  deleteBatchJob: (batchId: string) =>
+    req<{ ok: boolean }>(`/api/batches/${encodeURIComponent(batchId)}`, { method: 'DELETE' }),
+
+  getConfigSnapshots: () => req<{ items: ConfigSnapshotItem[] }>('/api/config/snapshots'),
+  createConfigSnapshot: (change_summary: string) =>
+    req<{ item: ConfigSnapshotItem }>('/api/config/snapshots', { method: 'POST', body: JSON.stringify({ change_summary }) }),
+  diffConfigSnapshot: (id: number) =>
+    req<{ snapshot: ConfigSnapshotItem; diff: { changed_count: number; changes: ConfigSnapshotDiffChange[] } }>(
+      `/api/config/snapshots/${id}/diff`
+    ),
+  rollbackConfigSnapshot: (id: number) =>
+    req<{ ok: boolean; restored_version: string; restored_plugins: number; restored_rules: number; restored_prompts: number }>(
+      `/api/config/snapshots/${id}/rollback`,
+      { method: 'POST' }
+    ),
+}
+
+export interface RoutingRuleItem {
+  id: number
+  name: string
+  description: string
+  priority: number
+  enabled: boolean
+  match_model: string
+  match_department: string
+  match_app_id: number | null
+  min_chars: number
+  require_tools: boolean
+  require_media: boolean
+  target_models: string[]
+  created_at: string | null
+}
+
+export interface AnomalyFrozenItem {
+  app_id: number
+  app_name: string
+  reason: string
+  remaining_seconds: number
+}
+
+export interface DepartmentBudgetItem {
+  id: number
+  department: string
+  budget_cny: number
+  used_cny: number
+  soft_budget_pct?: number
+  downgrade_model?: string
+  remaining_cny: number
+  usage_pct: number
+  budget_period: 'daily' | 'monthly' | 'total'
+  owner_email: string
+  report_schedule: 'none' | 'weekly' | 'monthly'
+  enabled: boolean
+  last_report_sent_at: string | null
+  window_days: number
+  window_requests: number
+  window_tokens: number
+  window_cost_cny: number
+  daily_burn_cny: number
+  projected_days_left: number | null
+}
+
+export interface ApprovalRequestItem {
+  id: number
+  applicant_username: string
+  request_type: 'model_grant' | 'budget_increase'
+  app_id: number
+  app_name: string
+  requested_models: string[]
+  requested_budget_cny: number | null
+  reason: string
+  status: 'pending' | 'approved' | 'rejected'
+  reviewer_username: string
+  review_note: string
+  reviewed_at: string | null
+  created_at: string | null
+}
+
+export interface SsoPreset {
+  label: string
+  authorize_url: string
+  token_url: string
+  userinfo_url: string
+  scope: string
+}
+
+export interface SsoConfigItem {
+  enabled: boolean
+  configured: boolean
+  provider_type: string
+  display_name: string
+  client_id: string
+  client_secret: string
+  has_secret?: boolean
+  authorize_url: string
+  token_url: string
+  userinfo_url: string
+  redirect_uri: string
+  scope: string
+  default_role: string
+  auto_create_user: boolean
+}
+
+export interface OtelConfigItem {
+  enabled: boolean
+  endpoint: string
+  service_name: string
+  headers: string
+  exported_spans: number
+  export_errors: number
+  last_error: string
+}
+
+export interface QualityEvalConfig {
+  enabled: boolean
+  sample_rate: number
+  judge_model: string
+  min_score_alert: number
+}
+
+export interface QualityEvalItem {
+  id: number
+  request_id: string
+  logical_model: string
+  provider_name: string
+  judge_model: string
+  score: number
+  dimensions: Record<string, number>
+  reason: string
+  prompt_preview: string
+  response_preview: string
+  created_at: string | null
+}
+
+export interface QualityModelSummary {
+  logical_model: string
+  sample_count: number
+  avg_score: number
+  min_score: number
+}
+
+export interface McpServerItem {
+  id: number
+  name: string
+  title: string
+  description: string
+  transport: 'streamable_http' | 'sse'
+  upstream_url: string
+  has_auth_header: boolean
+  allowed_tools: string[]
+  allowed_app_ids: number[]
+  cached_tools: { name: string; description: string }[]
+  call_count: number
+  enabled: boolean
+  endpoint_path: string
+  created_at: string | null
+}
+
+export interface AdaptiveNodeMetric {
+  provider_model_id: number
+  label: string
+  samples: number
+  ewma_ms: number
+  p95_ms: number
+  error_rate: number
+  health_score: number
+}
+
+export interface ShadowConfigItem {
+  enabled: boolean
+  source_model: string
+  target_model: string
+  sample_rate: number
+}
+
+export interface ShadowPairSummary {
+  primary_model: string
+  shadow_model: string
+  sample_count: number
+  avg_primary_ms: number
+  avg_shadow_ms: number
+  total_primary_cost_cny: number
+  total_shadow_cost_cny: number
+  cost_savings_pct: number
+  avg_primary_score: number
+  avg_shadow_score: number
+}
+
+export interface ShadowCompareItem {
+  id: number
+  primary_request_id: string
+  primary_model: string
+  shadow_model: string
+  primary_ms: number
+  shadow_ms: number
+  primary_cost_cny: number
+  shadow_cost_cny: number
+  primary_tokens: number
+  shadow_tokens: number
+  primary_score: number
+  shadow_score: number
+  shadow_status: number
+  prompt_preview: string
+  primary_preview: string
+  shadow_preview: string
+  created_at: string | null
+}
+
+export interface EndUserQuotaItem {
+  id: number
+  user_id: string
+  display_name: string
+  department: string
+  daily_budget_cny: number
+  monthly_budget_cny: number
+  used_daily_cny: number
+  used_monthly_cny: number
+  rpm_limit: number
+  enabled: boolean
+  created_at: string | null
+}
+
+export interface CostTagBucket {
+  tag: string
+  requests: number
+  tokens: number
+  cost_cny: number
+}
+
+export interface CostUserBucket {
+  user_id: string
+  requests: number
+  tokens: number
+  cost_cny: number
+}
+
+export interface ReconciliationPreview {
+  provider_name: string
+  period_start: string
+  period_end: string
+  official_cost_cny: number
+  gateway_cost_cny: number
+  diff_cny: number
+  diff_pct: number
+  gateway_requests: number
+  gateway_tokens: number
+  cached_tokens: number
+  free_tokens_consumed: number
+  diagnosis: string
+  by_model: { logical_model: string; requests: number; tokens: number; cached_tokens: number; gateway_cost_cny: number }[]
+}
+
+export interface ProviderInvoiceItem {
+  id: number
+  provider_name: string
+  period_start: string
+  period_end: string
+  official_cost_cny: number
+  gateway_cost_cny: number
+  diff_cny: number
+  diff_pct: number
+  gateway_requests: number
+  gateway_tokens: number
+  diagnosis: string
+  note: string
+  created_by: string
+  created_at: string | null
+}
+
+export interface ReplayCaptureConfig {
+  enabled: boolean
+  max_bytes: number
+  mask_pii: boolean
+}
+
+export interface BatchJobItem {
+  id: number
+  batch_id: string
+  name: string
+  app_id: number
+  app_name: string
+  model_name: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'paused_peak'
+  off_peak_only: boolean
+  concurrency: number
+  total_items: number
+  completed_items: number
+  failed_items: number
+  total_tokens: number
+  total_cost_cny: number
+  error_message: string
+  created_by: string
+  created_at: string | null
+  finished_at: string | null
+}
+
+export interface ConfigSnapshotItem {
+  id: number
+  version_tag: string
+  actor_username: string
+  change_summary: string
+  plugin_count: number
+  rule_count: number
+  prompt_count: number
+  created_at: string | null
+}
+
+export interface ConfigSnapshotDiffChange {
+  section: string
+  name: string
+  current: unknown
+  snapshot: unknown
 }

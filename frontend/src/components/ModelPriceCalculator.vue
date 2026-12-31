@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = defineProps<{
   priceIn: number
@@ -15,6 +15,13 @@ const outputK = ref(200) // 200K output tokens
 const cacheHitPct = ref(40) // 40% cached input
 const simulateOffPeak = ref(props.offPeakEnabled)
 
+watch(
+  () => props.offPeakEnabled,
+  (enabled) => {
+    simulateOffPeak.value = enabled
+  }
+)
+
 const calc = computed(() => {
   const inM = Math.max(0, Number(inputK.value) || 0) / 1000
   const outM = Math.max(0, Number(outputK.value) || 0) / 1000
@@ -22,16 +29,21 @@ const calc = computed(() => {
   const cachedInM = inM * hitRatio
   const freshInM = inM - cachedInM
 
-  const baseCost = inM * props.priceIn + outM * props.priceOut
-  const rawWithCache = freshInM * props.priceIn + cachedInM * props.priceCacheHit + outM * props.priceOut
-  const effectiveMultiplier =
-    props.offPeakEnabled && simulateOffPeak.value
-      ? props.discountRate * props.offPeakDiscount
-      : props.discountRate
+  const pIn = Number.isFinite(Number(props.priceIn)) ? Math.max(0, Number(props.priceIn)) : 0
+  const pOut = Number.isFinite(Number(props.priceOut)) ? Math.max(0, Number(props.priceOut)) : 0
+  const pCache = Number.isFinite(Number(props.priceCacheHit)) ? Math.max(0, Number(props.priceCacheHit)) : 0
+  const disc = Number.isFinite(Number(props.discountRate)) && Number(props.discountRate) > 0 ? Number(props.discountRate) : 1
+  const offDisc =
+    Number.isFinite(Number(props.offPeakDiscount)) && Number(props.offPeakDiscount) > 0 ? Number(props.offPeakDiscount) : 1
+
+  const baseCost = inM * pIn + outM * pOut
+  const rawWithCache = freshInM * pIn + cachedInM * pCache + outM * pOut
+  const effectiveMultiplier = props.offPeakEnabled && simulateOffPeak.value ? disc * offDisc : disc
+  const offPeakFold = (disc * offDisc * 10).toFixed(1)
   const finalCost = rawWithCache * effectiveMultiplier
   const saved = Math.max(0, baseCost - finalCost)
   const savedPct = baseCost > 0 ? Math.round((saved / baseCost) * 100) : 0
-  return { baseCost, finalCost, saved, savedPct, effectiveMultiplier }
+  return { baseCost, finalCost, saved, savedPct, effectiveMultiplier, offPeakFold }
 })
 </script>
 
@@ -41,7 +53,7 @@ const calc = computed(() => {
       <div class="font-semibold">实时成本试算器（验证缓存命中与高低峰折扣）</div>
       <label v-if="offPeakEnabled" class="inline-flex items-center gap-1.5 cursor-pointer">
         <input v-model="simulateOffPeak" type="checkbox" />
-        <span>按低峰期折上折 ({{ (discountRate * offPeakDiscount * 10).toFixed(1) }}折)</span>
+        <span>按低峰期折上折 ({{ calc.offPeakFold }}折)</span>
       </label>
     </div>
 

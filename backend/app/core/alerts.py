@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.http_client import get_http_client
+from app.core.security import validate_upstream_base_url_async
 from app.db.database import AsyncSessionLocal
 from app.db.models import AlertWebhook
 
@@ -58,10 +59,13 @@ def format_webhook_payload(
 class AlertDispatcher:
     """Webhook 实时告警派发器（内置防抖冷却，避免告警风暴）"""
 
+    _MAX_IN_FLIGHT = 16
+
     def __init__(self) -> None:
         # (webhook_id, dedupe_key) -> last_sent_monotonic
         self._last_sent: dict[tuple[int, str], float] = {}
         self._enabled_count: int = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def reset_cooldowns(self) -> None:
         self._last_sent.clear()
@@ -96,6 +100,11 @@ class AlertDispatcher:
         title: str,
         detail: str,
     ) -> tuple[bool, str]:
+        url = hook.webhook_url.strip()
+        try:
+            await validate_upstream_base_url_async(url, "custom_openai")
+        except Exception as exc:
+            return False, f"Webhook 地址被安全策略拦截: {exc}"
         payload = format_webhook_payload(
             hook.channel_type,
             event=event,
@@ -105,9 +114,21 @@ class AlertDispatcher:
         )
         try:
             client = get_http_client()
-            resp = await client.post(hook.webhook_url.strip(), json=payload, timeout=httpx.Timeout(8.0))
+            resp = await client.post(url, json=payload, timeout=httpx.Timeout(8.0))
             if resp.status_code >= 400:
                 return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+            # Feishu / DingTalk / WeCom return HTTP 200 with non-zero JSON business error codes
+            if hook.channel_type in {"feishu", "dingtalk", "wecom"}:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict):
+                    for key in ("errcode", "code", "StatusCode"):
+                        val = body.get(key)
+                        if isinstance(val, int) and val != 0:
+                            err_msg = body.get("errmsg") or body.get("msg") or body.get("StatusMessage") or str(body)[:140]
+                            return False, f"Webhook 业务报错 ({key}={val}): {err_msg}"
             return True, f"推送成功（HTTP {resp.status_code}）"
         except Exception as exc:
             return False, f"推送失败: {exc}"
@@ -131,17 +152,23 @@ class AlertDispatcher:
                 stale = [k for k, ts in list(self._last_sent.items()) if now - ts > 86400]
                 for sk in stale:
                     self._last_sent.pop(sk, None)
+                if len(self._last_sent) > 1000:
+                    overflow = len(self._last_sent) - 1000
+                    for sk, _ in sorted(self._last_sent.items(), key=lambda kv: kv[1])[:overflow]:
+                        self._last_sent.pop(sk, None)
 
-            candidates: list[tuple[AlertWebhook, tuple[int, str]]] = []
+            candidates: list[tuple[AlertWebhook, tuple[int, str], float | None]] = []
             for hook in hooks:
                 if not self._matches_event(hook, event):
                     continue
                 cd = max(10, int(hook.cooldown_seconds or 300))
                 ckey = (hook.id, f"{event}:{dedupe_key}")
-                last = self._last_sent.get(ckey, 0.0)
-                if now - last < cd:
+                last = self._last_sent.get(ckey)
+                if last is not None and (now - last) < cd:
                     continue
-                candidates.append((hook, ckey))
+                # Reserve cooldown slot BEFORE awaiting network I/O to prevent concurrent alert storms
+                self._last_sent[ckey] = now
+                candidates.append((hook, ckey, last))
 
             if not candidates:
                 return 0
@@ -150,24 +177,33 @@ class AlertDispatcher:
             results = await asyncio.gather(
                 *(
                     self.send_single(hook, event=event, severity=severity, title=title, detail=detail)
-                    for hook, _ in candidates
+                    for hook, _, _ in candidates
                 ),
                 return_exceptions=True,
             )
             sent_count = 0
             dirty = False
             ts_utc = datetime.now(timezone.utc)
-            for (hook, ckey), res in zip(candidates, results):
+            for (hook, ckey, prev_ts), res in zip(candidates, results):
                 if isinstance(res, Exception):
+                    if self._last_sent.get(ckey) == now:
+                        if prev_ts is not None:
+                            self._last_sent[ckey] = prev_ts
+                        else:
+                            self._last_sent.pop(ckey, None)
                     logger.warning("[OmniGate Alert] Webhook %s exception: %s", hook.name, res)
                     continue
                 ok, msg = res
                 if ok:
-                    self._last_sent[ckey] = now
                     hook.last_triggered_at = ts_utc
                     dirty = True
                     sent_count += 1
                 else:
+                    if self._last_sent.get(ckey) == now:
+                        if prev_ts is not None:
+                            self._last_sent[ckey] = prev_ts
+                        else:
+                            self._last_sent.pop(ckey, None)
                     logger.warning("[OmniGate Alert] Webhook %s failed: %s", hook.name, msg)
             if dirty:
                 await session.commit()
@@ -189,17 +225,27 @@ class AlertDispatcher:
     ) -> None:
         if self._enabled_count <= 0:
             return
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(
-                self.dispatch_event(
+        if len(self._bg_tasks) >= self._MAX_IN_FLIGHT:
+            logger.debug("[OmniGate Alert] background queue saturated, dropping alert %s:%s", event, dedupe_key)
+            return
+
+        async def _safe_dispatch() -> None:
+            try:
+                await self.dispatch_event(
                     event=event,
                     dedupe_key=dedupe_key,
                     severity=severity,
                     title=title,
                     detail=detail,
                 )
-            )
+            except Exception as exc:
+                logger.warning("[OmniGate Alert] background dispatch failed (%s:%s): %s", event, dedupe_key, exc)
+
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(_safe_dispatch())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         except RuntimeError:
             pass
 

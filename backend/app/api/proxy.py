@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncGenerator
@@ -8,32 +9,46 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import settings
 from app.core.errors import build_error_payload, build_openai_error_response
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
-from app.core.security import AuthPrincipal, require_perm
+from app.core.security import AuthPrincipal, extract_client_ip, hash_app_key, require_perm
 from app.core.providers import provider_registry
 from app.core.upstream import (
     UpstreamError,
     execute_non_stream_with_fallback,
     execute_stream_with_fallback,
 )
-from app.db.database import get_db
-from app.db.models import Provider, ProviderModel
+from app.db.database import AsyncSessionLocal, get_db
+from app.db.models import Provider, ProviderModel, utc_now
 from app.plugins import auth_quota_plugin
 from app.schemas.api_schemas import ChatCompletionRequest, PlaygroundChatRequest
 
 router = APIRouter()
+_DETACHED_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _run_stream_after_response(ctx: PluginContext, *, release_after: bool = False) -> None:
+    """Run post-response plugins (billing/audit/cache) on a dedicated AsyncSession.
+
+    FastAPI closes ``Depends(get_db)`` as soon as a route returns ``StreamingResponse``,
+    so streaming generators must never reuse the route's request-scoped session.
+    """
+    try:
+        async with AsyncSessionLocal() as stream_db:
+            ctx.db = stream_db
+            await plugin_manager.run_after_response(ctx)
+    finally:
+        if release_after:
+            auth_quota_plugin.release_for_ctx(ctx)
 
 
 def _extract_client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for") or ""
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else ""
+    return extract_client_ip(request)
 
 
 def _safe_header_val(val: str) -> str:
@@ -74,9 +89,64 @@ def _openai_error(
 
 @router.get("/v1/models")
 async def list_models(
+    request: Request,
     authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    from app.plugins.auth_quota import _is_ip_allowed
+
+    api_key = _extract_bearer(authorization)
+    vk = None
+    allowed_regions: set[str] | None = None
+    if api_key:
+        from app.db.models import VirtualKey
+
+        if api_key.startswith("sha256:"):
+            return _openai_error(401, "invalid_api_key", "无效的 App Key 格式")
+        key_h = hash_app_key(api_key)
+        vk_res = await db.execute(
+            select(VirtualKey)
+            .options(selectinload(VirtualKey.model_grants))
+            .where(
+                or_(
+                    VirtualKey.key_hash == key_h,
+                    VirtualKey.secondary_key_hash == key_h,
+                    VirtualKey.key_value == api_key,
+                )
+            )
+        )
+        vk = vk_res.scalar_one_or_none()
+        if vk is None:
+            return _openai_error(401, "invalid_api_key", "无效的 App Key")
+        is_primary_m = (vk.key_hash and vk.key_hash == key_h) or vk.key_value == api_key
+        if not is_primary_m and getattr(vk, "secondary_key_hash", "") == key_h:
+            sec_exp = getattr(vk, "secondary_key_expires_at", None)
+            now_dt = utc_now()
+            if sec_exp is None:
+                return _openai_error(401, "secondary_key_expired", "旧 App Key 已失效")
+            if sec_exp.tzinfo is None:
+                sec_exp = sec_exp.replace(tzinfo=now_dt.tzinfo)
+            if sec_exp <= now_dt:
+                return _openai_error(401, "secondary_key_expired", "旧 App Key 宽限期已过")
+        if not vk.active:
+            return _openai_error(401, "key_disabled", "该 App Key 已被停用")
+        if vk.expires_at is not None:
+            exp = vk.expires_at
+            now_dt = utc_now()
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=now_dt.tzinfo)
+            if exp <= now_dt:
+                return _openai_error(401, "key_expired", "该 App Key 已过期")
+        if (vk.ip_whitelist or "").strip():
+            client_ip = _extract_client_ip(request)
+            if not _is_ip_allowed(client_ip, vk.ip_whitelist):
+                return _openai_error(403, "ip_not_allowed", f"来源 IP ({client_ip or 'unknown'}) 不在应用白名单内")
+        raw_regs = (getattr(vk, "allowed_regions", "") or "").strip()
+        if raw_regs:
+            rset = {r.strip().lower() for r in raw_regs.replace(";", ",").split(",") if r.strip() and r.strip() != "*"}
+            if rset:
+                allowed_regions = rset
+
     result = await db.execute(
         select(ProviderModel)
         .join(Provider, ProviderModel.provider_id == Provider.id)
@@ -86,36 +156,46 @@ async def list_models(
     model_ids: set[str] = set()
     for pm in result.scalars().all():
         p = pm.provider
+        if allowed_regions is not None:
+            preg = (getattr(p, "region_tag", "") or "").strip().lower()
+            if not preg or preg not in allowed_regions:
+                continue
+        if pm.stop_on_free_exhausted and pm.free_quota_tokens > 0 and pm.used_free_tokens >= pm.free_quota_tokens:
+            continue
         adapter = provider_registry.get(p.adapter_type)
         ready_keys = [k for k in p.api_keys if k.enabled and adapter.is_key_ready(p, k)]
-        if adapter.preset.requires_api_key and not ready_keys:
-            continue
+        if adapter.preset.requires_api_key:
+            if not ready_keys:
+                continue
+            if pm.bound_key_id and not pm.fallback_to_backup_keys:
+                if not any(k.id == pm.bound_key_id for k in ready_keys):
+                    continue
         model_ids.add(pm.model_name)
 
-    # Expose smart_router virtual model (default 'auto-route') when enabled
-    sr_resolved = next((r for r in plugin_manager.resolve_active(None, phase="pre") if r.plugin.name == "smart_router"), None)
+    # Filter by app authorization grants
+    if vk is not None:
+        if (vk.model_access_mode or "all") == "restricted":
+            granted = {g.model_name for g in (vk.model_grants or []) if g.enabled}
+            model_ids = model_ids & granted
+        else:
+            legacy_raw = (vk.allowed_models or "*").strip()
+            if legacy_raw and legacy_raw != "*":
+                allowed_set = {m.strip() for m in legacy_raw.split(",") if m.strip()}
+                enabled_grants = {g.model_name for g in (vk.model_grants or []) if g.enabled}
+                if allowed_set or enabled_grants:
+                    model_ids = model_ids & (allowed_set | enabled_grants)
+
+    # Expose smart_router virtual model when enabled AND at least one target model is actually
+    # available to this caller (keep restricted-app contract returning only explicitly granted models)
+    scope_key = vk.key_value if vk is not None else None
+    sr_resolved = next((r for r in plugin_manager.resolve_active(scope_key, phase="pre") if r.plugin.name == "smart_router"), None)
     if sr_resolved is not None:
         trig = str(sr_resolved.config.get("trigger_model") or "auto-route").strip()
-        if trig:
+        simple_m = str(sr_resolved.config.get("simple_model") or sr_resolved.config.get("fast_model") or "chat-fast").strip()
+        complex_m = str(sr_resolved.config.get("complex_model") or sr_resolved.config.get("smart_model") or "chat-smart").strip()
+        has_reachable_target = bool({simple_m, complex_m} & model_ids)
+        if trig and has_reachable_target and (vk is None or (vk.model_access_mode or "all") != "restricted"):
             model_ids.add(trig)
-
-    # If caller supplies a Bearer App Key, filter returned models by that app's authorization grants
-    api_key = _extract_bearer(authorization)
-    if api_key:
-        from app.db.models import VirtualKey
-
-        vk_res = await db.execute(
-            select(VirtualKey)
-            .options(selectinload(VirtualKey.model_grants))
-            .where(VirtualKey.key_value == api_key)
-        )
-        vk = vk_res.scalar_one_or_none()
-        if vk is not None:
-            if not vk.active:
-                model_ids = set()
-            elif (vk.model_access_mode or "all") == "restricted":
-                granted = {g.model_name for g in (vk.model_grants or []) if g.enabled}
-                model_ids = model_ids & granted
 
     now = int(time.time())
     return {
@@ -130,7 +210,7 @@ async def list_models(
 def _extract_extra_params(req: ChatCompletionRequest | PlaygroundChatRequest) -> dict[str, Any]:
     raw = req.model_dump(exclude_none=True)
     reserved = {"api_key", "app_id", "model", "prompt", "messages", "stream", "temperature", "max_tokens", "simulate_429"}
-    return {k: v for k, v in raw.items() if k not in reserved}
+    return {k: v for k, v in raw.items() if k not in reserved and not str(k).startswith("_")}
 
 
 def _build_assistant_message(ctx: PluginContext, content: str) -> dict[str, Any]:
@@ -164,9 +244,22 @@ async def chat_completions(
     x_simulate_429: str | None = Header(default=None, alias="X-Simulate-429"),
     x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
     x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
+    x_omnigate_tags: str | None = Header(default=None, alias="X-OmniGate-Tags"),
+    x_omnigate_project: str | None = Header(default=None, alias="X-OmniGate-Project"),
+    x_omnigate_allowed_regions: str | None = Header(default=None, alias="X-OmniGate-Allowed-Regions"),
+    traceparent: str | None = Header(default=None, alias="traceparent"),
     db: AsyncSession = Depends(get_db),
 ):
     api_key = _extract_bearer(authorization)
+    raw_tags = [t.strip() for t in (x_omnigate_tags or "").split(",") if t.strip()]
+    if x_omnigate_project and x_omnigate_project.strip():
+        proj_tag = f"project:{x_omnigate_project.strip()}"
+        if proj_tag not in raw_tags:
+            raw_tags.insert(0, proj_tag)
+    allow_sim = settings.omnigate_debug or not settings.omnigate_admin_auth_enabled
+    extra_params = _extract_extra_params(req)
+    if x_omnigate_allowed_regions and x_omnigate_allowed_regions.strip():
+        extra_params["_allowed_regions"] = x_omnigate_allowed_regions.strip()
     ctx = PluginContext(
         api_key=api_key,
         logical_model=req.model,
@@ -174,11 +267,12 @@ async def chat_completions(
         stream=req.stream,
         temperature=req.temperature,
         max_tokens=req.max_tokens,
-        extra_params=_extract_extra_params(req),
-        simulate_429=(x_simulate_429 or "").lower() in {"1", "true", "yes"},
+        extra_params=extra_params,
+        simulate_429=allow_sim and ((x_simulate_429 or "").lower() in {"1", "true", "yes"}),
         client_ip=_extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip(),
-        caller_trace_id=(x_omnigate_trace_id or "").strip(),
+        caller_trace_id=(x_omnigate_trace_id or traceparent or "").strip(),
+        cost_tags=",".join(raw_tags)[:255],
         db=db,
     )
 
@@ -198,11 +292,24 @@ async def chat_completions(
             source="gateway",
             retry_after=retry_after,
         )
+    except BaseException:
+        auth_quota_plugin.release_for_ctx(ctx)
+        raise
 
     created_ts = int(time.time())
 
     if req.stream:
         async def sse_generator() -> AsyncGenerator[str, None]:
+            after_done = False
+            released_via_task = False
+
+            async def _finalize_once() -> None:
+                nonlocal after_done
+                if after_done:
+                    return
+                after_done = True
+                await _run_stream_after_response(ctx)
+
             try:
                 async for delta in execute_stream_with_fallback(ctx):
                     chunk_payload = {
@@ -220,22 +327,39 @@ async def chat_completions(
                     }
                     yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
 
-                end_payload = {
+                end_payload: dict[str, Any] = {
                     "id": ctx.request_id,
                     "object": "chat.completion.chunk",
                     "created": created_ts,
                     "model": ctx.logical_model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": ctx.finish_reason or "stop"}],
-                    "usage": {
+                }
+                if not ctx.extra_params.get("_client_suppress_stream_usage"):
+                    end_payload["usage"] = {
                         "prompt_tokens": ctx.prompt_tokens,
                         "completion_tokens": ctx.completion_tokens,
                         "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
-                    },
-                }
+                    }
                 yield f"data: {json.dumps(end_payload, ensure_ascii=False)}\n\n"
+                # Persist billing & audit BEFORE sending [DONE] so clients closing immediately
+                # on [DONE] cannot cancel the DB commit.
+                await _finalize_once()
+                yield "data: [DONE]\n\n"
+            except PluginBlockError as exc:
+                ctx.status_code = exc.status_code
+                await _finalize_once()
+                err_payload = build_error_payload(
+                    status_code=exc.status_code,
+                    code=exc.error_code,
+                    message=exc.message,
+                    request_id=ctx.request_id,
+                    source="gateway",
+                )
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
             except UpstreamError as exc:
                 ctx.status_code = exc.status_code
+                await _finalize_once()
                 err_payload = build_error_payload(
                     status_code=exc.status_code,
                     code="upstream_error",
@@ -246,10 +370,36 @@ async def chat_completions(
                 )
                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
+            except (asyncio.CancelledError, GeneratorExit):
+                if not after_done and ctx.status_code == 200:
+                    ctx.status_code = 499
+                    ctx.add_tag("client_disconnected")
+                raise
+            except Exception as exc:
+                ctx.status_code = 500
+                ctx.add_tag("internal_error")
+                await _finalize_once()
+                err_payload = build_error_payload(
+                    status_code=500,
+                    code="internal_stream_error",
+                    message=str(exc) or "流式响应发生内部异常",
+                    request_id=ctx.request_id,
+                    source="gateway",
+                )
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
             finally:
-                try:
-                    await plugin_manager.run_after_response(ctx)
-                finally:
+                if not after_done:
+                    after_done = True
+                    released_via_task = True
+                    task = asyncio.create_task(_run_stream_after_response(ctx, release_after=True))
+                    _DETACHED_FINALIZE_TASKS.add(task)
+                    task.add_done_callback(_DETACHED_FINALIZE_TASKS.discard)
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        pass
+                if not released_via_task:
                     auth_quota_plugin.release_for_ctx(ctx)
 
         headers = {
@@ -261,24 +411,42 @@ async def chat_completions(
         return StreamingResponse(sse_generator(), media_type="text/event-stream", headers=headers)
 
     try:
-        content = await execute_non_stream_with_fallback(ctx)
-    except UpstreamError as exc:
-        ctx.status_code = exc.status_code
+        try:
+            content = await execute_non_stream_with_fallback(ctx)
+        except PluginBlockError as exc:
+            ctx.status_code = exc.status_code
+            await plugin_manager.run_after_response(ctx)
+            return _openai_error(
+                exc.status_code,
+                exc.error_code,
+                exc.message,
+                request_id=ctx.request_id,
+                source="gateway",
+            )
+        except UpstreamError as exc:
+            ctx.status_code = exc.status_code
+            await plugin_manager.run_after_response(ctx)
+            return _openai_error(
+                exc.status_code,
+                "upstream_error",
+                exc.message,
+                request_id=ctx.request_id,
+                source="upstream",
+                retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
+            )
+
         try:
             await plugin_manager.run_after_response(ctx)
-        finally:
-            auth_quota_plugin.release_for_ctx(ctx)
-        return _openai_error(
-            exc.status_code,
-            "upstream_error",
-            exc.message,
-            request_id=ctx.request_id,
-            source="upstream",
-            retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
-        )
-
-    try:
-        await plugin_manager.run_after_response(ctx)
+        except PluginBlockError as exc:
+            retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
+            return _openai_error(
+                exc.status_code,
+                exc.error_code,
+                exc.message,
+                request_id=ctx.request_id,
+                source="gateway",
+                retry_after=retry_after,
+            )
     finally:
         auth_quota_plugin.release_for_ctx(ctx)
 
@@ -286,6 +454,7 @@ async def chat_completions(
     provider_label = "response_cache" if ctx.cache_hit else (cand.provider.name if cand else "unknown")
     key_label = "" if ctx.cache_hit or not cand else cand.key_label
 
+    final_content = ctx.response_text if ctx.output_guard_hit else content
     resp_body = {
         "id": ctx.request_id,
         "object": "chat.completion",
@@ -294,7 +463,7 @@ async def chat_completions(
         "choices": [
             {
                 "index": 0,
-                "message": _build_assistant_message(ctx, content),
+                "message": _build_assistant_message(ctx, final_content),
                 "finish_reason": ctx.finish_reason or "stop",
             }
         ],
@@ -322,18 +491,52 @@ async def _build_playground_ctx(
     *,
     stream: bool,
     principal: AuthPrincipal | None = None,
+    request: Request | None = None,
 ) -> PluginContext:
-    resolved_api_key = req.api_key
-    if req.app_id is not None and not resolved_api_key:
-        from fastapi import HTTPException
-        from app.db.models import VirtualKey
+    from fastapi import HTTPException
+    from app.db.models import VirtualKey
 
-        vk = await db.get(VirtualKey, req.app_id)
-        if vk is not None:
-            if principal is not None and not principal.can_access_app(vk):
+    resolved_api_key = (req.api_key or "").strip()
+    internal_trusted = False
+    vk_by_id: VirtualKey | None = None
+    if req.app_id is not None:
+        vk_by_id = await db.get(VirtualKey, req.app_id)
+        if vk_by_id is not None:
+            if principal is not None and not principal.can_access_app(vk_by_id):
                 raise HTTPException(status_code=403, detail="权限不足：当前角色数据范围不允许使用该应用发起调试")
-            resolved_api_key = vk.key_value
+            if not resolved_api_key:
+                resolved_api_key = vk_by_id.key_value
+                internal_trusted = True
 
+    if resolved_api_key and not internal_trusted:
+        key_h = hash_app_key(resolved_api_key)
+        vk_by_key = (
+            await db.execute(
+                select(VirtualKey).where(
+                    or_(
+                        VirtualKey.key_hash == key_h,
+                        VirtualKey.secondary_key_hash == key_h,
+                        VirtualKey.key_value == resolved_api_key,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if vk_by_id is not None and vk_by_key is not None and vk_by_key.id != vk_by_id.id:
+            raise HTTPException(status_code=403, detail="app_id 与 api_key 归属不一致，拒绝跨应用调试")
+        if (
+            vk_by_key is not None
+            and principal is not None
+            and not principal.is_super_admin
+            and principal.data_scope != "all"
+            and not principal.can_access_app(vk_by_key)
+        ):
+            raise HTTPException(status_code=403, detail="权限不足：当前角色数据范围不允许使用该 App Key 发起调试")
+
+    allow_sim = (
+        settings.omnigate_debug
+        or not settings.omnigate_admin_auth_enabled
+        or bool(principal and principal.is_super_admin)
+    )
     messages = (
         [m.model_dump(exclude_none=True) for m in req.messages]
         if req.messages
@@ -347,7 +550,9 @@ async def _build_playground_ctx(
         temperature=req.temperature,
         max_tokens=req.max_tokens,
         extra_params=_extract_extra_params(req),
-        simulate_429=req.simulate_429,
+        simulate_429=bool(req.simulate_429) and allow_sim,
+        client_ip=_extract_client_ip(request) if request is not None else "",
+        internal_trusted=internal_trusted,
         db=db,
     )
 
@@ -389,78 +594,114 @@ def _playground_response_headers(ctx: PluginContext, content_type: str = "applic
 @router.post("/api/playground/chat")
 async def playground_chat(
     req: PlaygroundChatRequest,
+    request: Request,
     principal: AuthPrincipal = Depends(require_perm("tester:use")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    ctx = await _build_playground_ctx(req, db, stream=False, principal=principal)
+    ctx = await _build_playground_ctx(req, db, stream=False, principal=principal, request=request)
     created_ts = int(time.time())
 
     try:
-        await plugin_manager.run_before_request(ctx)
-        content = await execute_non_stream_with_fallback(ctx)
-    except PluginBlockError as exc:
-        await plugin_manager.run_after_response(ctx)
-        retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
-        raw_err = build_error_payload(
-            status_code=exc.status_code,
-            code=exc.error_code,
-            message=exc.message,
-            request_id=ctx.request_id,
-            source="gateway",
-            retry_after=retry_after,
-        )
-        return {
-            "ok": False,
-            "request_id": ctx.request_id,
-            "status_code": exc.status_code,
-            "error_code": exc.error_code,
-            "error_message": exc.message,
-            "provider_name": exc.plugin_name,
-            "provider_key_label": "",
-            "tags": ctx.tags,
-            "ttft_ms": ctx.ttft_ms,
-            "total_ms": ctx.total_ms,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cost_cny": 0.0,
-            "pii_diff": None,
-            "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
-            "raw_response": raw_err,
-            "response_headers": _playground_response_headers(ctx),
-        }
-    except UpstreamError as exc:
-        ctx.status_code = exc.status_code
-        await plugin_manager.run_after_response(ctx)
-        raw_err = build_error_payload(
-            status_code=exc.status_code,
-            code="upstream_error",
-            message=exc.message,
-            request_id=ctx.request_id,
-            source="upstream",
-            retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
-        )
-        return {
-            "ok": False,
-            "request_id": ctx.request_id,
-            "status_code": exc.status_code,
-            "error_code": "upstream_error",
-            "error_message": exc.message,
-            "provider_name": exc.provider_name,
-            "provider_key_label": "",
-            "tags": ctx.tags,
-            "ttft_ms": ctx.ttft_ms,
-            "total_ms": ctx.total_ms,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cost_cny": 0.0,
-            "pii_diff": None,
-            "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
-            "raw_response": raw_err,
-            "response_headers": _playground_response_headers(ctx),
-        }
+        try:
+            await plugin_manager.run_before_request(ctx)
+            content = await execute_non_stream_with_fallback(ctx)
+        except PluginBlockError as exc:
+            ctx.status_code = exc.status_code
+            await plugin_manager.run_after_response(ctx)
+            retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
+            raw_err = build_error_payload(
+                status_code=exc.status_code,
+                code=exc.error_code,
+                message=exc.message,
+                request_id=ctx.request_id,
+                source="gateway",
+                retry_after=retry_after,
+            )
+            return {
+                "ok": False,
+                "request_id": ctx.request_id,
+                "status_code": exc.status_code,
+                "error_code": exc.error_code,
+                "error_message": exc.message,
+                "provider_name": exc.plugin_name,
+                "provider_key_label": "",
+                "tags": ctx.tags,
+                "ttft_ms": ctx.ttft_ms,
+                "total_ms": ctx.total_ms,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_cny": 0.0,
+                "pii_diff": None,
+                "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
+                "raw_response": raw_err,
+                "response_headers": _playground_response_headers(ctx),
+            }
+        except UpstreamError as exc:
+            ctx.status_code = exc.status_code
+            await plugin_manager.run_after_response(ctx)
+            raw_err = build_error_payload(
+                status_code=exc.status_code,
+                code="upstream_error",
+                message=exc.message,
+                request_id=ctx.request_id,
+                source="upstream",
+                retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
+            )
+            return {
+                "ok": False,
+                "request_id": ctx.request_id,
+                "status_code": exc.status_code,
+                "error_code": "upstream_error",
+                "error_message": exc.message,
+                "provider_name": exc.provider_name,
+                "provider_key_label": "",
+                "tags": ctx.tags,
+                "ttft_ms": ctx.ttft_ms,
+                "total_ms": ctx.total_ms,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_cny": 0.0,
+                "pii_diff": None,
+                "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
+                "raw_response": raw_err,
+                "response_headers": _playground_response_headers(ctx),
+            }
 
-    await plugin_manager.run_after_response(ctx)
+        try:
+            await plugin_manager.run_after_response(ctx)
+        except PluginBlockError as exc:
+            retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
+            raw_err = build_error_payload(
+                status_code=exc.status_code,
+                code=exc.error_code,
+                message=exc.message,
+                request_id=ctx.request_id,
+                source="gateway",
+                retry_after=retry_after,
+            )
+            return {
+                "ok": False,
+                "request_id": ctx.request_id,
+                "status_code": exc.status_code,
+                "error_code": exc.error_code,
+                "error_message": exc.message,
+                "provider_name": exc.plugin_name,
+                "provider_key_label": "",
+                "tags": ctx.tags,
+                "ttft_ms": ctx.ttft_ms,
+                "total_ms": ctx.total_ms,
+                "prompt_tokens": ctx.prompt_tokens,
+                "completion_tokens": ctx.completion_tokens,
+                "cost_cny": ctx.cost_cny,
+                "pii_diff": _extract_pii_diff(ctx),
+                "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
+                "raw_response": raw_err,
+                "response_headers": _playground_response_headers(ctx),
+            }
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
 
+    final_content = ctx.response_text if ctx.output_guard_hit else content
     cand = ctx.selected_candidate
     provider_label = "response_cache 命中" if ctx.cache_hit else (cand.provider.name if cand else "unknown")
     key_label = "" if ctx.cache_hit or not cand else cand.key_label
@@ -473,7 +714,7 @@ async def playground_chat(
         "choices": [
             {
                 "index": 0,
-                "message": _build_assistant_message(ctx, content),
+                "message": _build_assistant_message(ctx, final_content),
                 "finish_reason": ctx.finish_reason or "stop",
             }
         ],
@@ -488,7 +729,7 @@ async def playground_chat(
         "ok": True,
         "request_id": ctx.request_id,
         "status_code": 200,
-        "content": content,
+        "content": final_content,
         "reasoning_content": ctx.response_reasoning,
         "tool_calls": ctx.response_tool_calls,
         "provider_name": provider_label,
@@ -511,122 +752,188 @@ async def playground_chat(
 @router.post("/api/playground/stream")
 async def playground_stream(
     req: PlaygroundChatRequest,
+    request: Request,
     principal: AuthPrincipal = Depends(require_perm("tester:use")),
     db: AsyncSession = Depends(get_db),
 ):
-    ctx = await _build_playground_ctx(req, db, stream=True, principal=principal)
+    ctx = await _build_playground_ctx(req, db, stream=True, principal=principal, request=request)
     created_ts = int(time.time())
 
     async def sse_gen() -> AsyncGenerator[str, None]:
-        try:
-            await plugin_manager.run_before_request(ctx)
-        except PluginBlockError as exc:
-            await plugin_manager.run_after_response(ctx)
-            retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
-            raw_err = build_error_payload(
-                status_code=exc.status_code,
-                code=exc.error_code,
-                message=exc.message,
-                request_id=ctx.request_id,
-                source="gateway",
-                retry_after=retry_after,
-            )
-            yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
-            meta = {
-                "ok": False,
-                "request_id": ctx.request_id,
-                "status_code": exc.status_code,
-                "error_code": exc.error_code,
-                "error_message": exc.message,
-                "provider_name": exc.plugin_name,
-                "provider_key_label": "",
-                "tags": ctx.tags,
-                "ttft_ms": ctx.ttft_ms,
-                "total_ms": ctx.total_ms,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "cost_cny": 0.0,
-                "pii_diff": None,
-                "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
-                "raw_response": raw_err,
-                "response_headers": _playground_response_headers(ctx, "text/event-stream"),
-            }
-            yield f"event: omnigate_meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+        after_done = False
+        released_via_task = False
 
-        err_state: dict[str, Any] | None = None
+        async def _finalize_once() -> None:
+            nonlocal after_done
+            if after_done:
+                return
+            after_done = True
+            await _run_stream_after_response(ctx)
+
         try:
-            async for delta in execute_stream_with_fallback(ctx):
-                chunk_payload = {
+            try:
+                async with AsyncSessionLocal() as pre_db:
+                    ctx.db = pre_db
+                    await plugin_manager.run_before_request(ctx)
+            except PluginBlockError as exc:
+                ctx.status_code = exc.status_code
+                await _finalize_once()
+                retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
+                raw_err = build_error_payload(
+                    status_code=exc.status_code,
+                    code=exc.error_code,
+                    message=exc.message,
+                    request_id=ctx.request_id,
+                    source="gateway",
+                    retry_after=retry_after,
+                )
+                yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
+                meta = {
+                    "ok": False,
+                    "request_id": ctx.request_id,
+                    "status_code": exc.status_code,
+                    "error_code": exc.error_code,
+                    "error_message": exc.message,
+                    "provider_name": exc.plugin_name,
+                    "provider_key_label": "",
+                    "tags": ctx.tags,
+                    "ttft_ms": ctx.ttft_ms,
+                    "total_ms": ctx.total_ms,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cost_cny": 0.0,
+                    "pii_diff": None,
+                    "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
+                    "raw_response": raw_err,
+                    "response_headers": _playground_response_headers(ctx, "text/event-stream"),
+                }
+                yield f"event: omnigate_meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            err_state: dict[str, Any] | None = None
+            try:
+                async for delta in execute_stream_with_fallback(ctx):
+                    chunk_payload = {
+                        "id": ctx.request_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": ctx.logical_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": _build_stream_delta_dict(delta),
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+
+                end_payload = {
                     "id": ctx.request_id,
                     "object": "chat.completion.chunk",
                     "created": created_ts,
                     "model": ctx.logical_model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": _build_stream_delta_dict(delta),
-                            "finish_reason": None,
-                        }
-                    ],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": ctx.finish_reason or "stop"}],
                 }
-                yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(end_payload, ensure_ascii=False)}\n\n"
+            except PluginBlockError as exc:
+                ctx.status_code = exc.status_code
+                err_state = {
+                    "status_code": exc.status_code,
+                    "code": exc.error_code,
+                    "message": exc.message,
+                    "provider_name": "gateway",
+                }
+                raw_err = build_error_payload(
+                    status_code=exc.status_code,
+                    code=exc.error_code,
+                    message=exc.message,
+                    request_id=ctx.request_id,
+                    source="gateway",
+                )
+                yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
+            except UpstreamError as exc:
+                ctx.status_code = exc.status_code
+                err_state = {
+                    "status_code": exc.status_code,
+                    "code": "upstream_error",
+                    "message": exc.message,
+                    "provider_name": exc.provider_name,
+                }
+                raw_err = build_error_payload(
+                    status_code=exc.status_code,
+                    code="upstream_error",
+                    message=exc.message,
+                    request_id=ctx.request_id,
+                    source="upstream",
+                    retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
+                )
+                yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                ctx.status_code = 500
+                ctx.add_tag("internal_error")
+                err_state = {
+                    "status_code": 500,
+                    "code": "internal_stream_error",
+                    "message": str(exc) or "流式响应发生内部异常",
+                    "provider_name": "gateway",
+                }
+                raw_err = build_error_payload(
+                    status_code=500,
+                    code="internal_stream_error",
+                    message=err_state["message"],
+                    request_id=ctx.request_id,
+                    source="gateway",
+                )
+                yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
 
-            end_payload = {
-                "id": ctx.request_id,
-                "object": "chat.completion.chunk",
-                "created": created_ts,
-                "model": ctx.logical_model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": ctx.finish_reason or "stop"}],
+            await _finalize_once()
+
+            cand = ctx.selected_candidate
+            provider_label = "response_cache 命中" if ctx.cache_hit else (cand.provider.name if cand else "unknown")
+            key_label = "" if ctx.cache_hit or not cand else cand.key_label
+
+            meta = {
+                "ok": err_state is None,
+                "request_id": ctx.request_id,
+                "status_code": err_state["status_code"] if err_state else 200,
+                "error_code": err_state["code"] if err_state else None,
+                "error_message": err_state["message"] if err_state else None,
+                "provider_name": err_state["provider_name"] if err_state else provider_label,
+                "provider_key_label": "" if err_state else key_label,
+                "cache_hit": ctx.cache_hit,
+                "fallback_triggered": ctx.fallback_triggered,
+                "tags": ctx.tags,
+                "ttft_ms": ctx.ttft_ms,
+                "total_ms": ctx.total_ms,
+                "prompt_tokens": ctx.prompt_tokens,
+                "completion_tokens": ctx.completion_tokens,
+                "cost_cny": ctx.cost_cny,
+                "pii_diff": _extract_pii_diff(ctx),
+                "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
+                "response_headers": _playground_response_headers(ctx, "text/event-stream"),
             }
-            yield f"data: {json.dumps(end_payload, ensure_ascii=False)}\n\n"
-        except UpstreamError as exc:
-            ctx.status_code = exc.status_code
-            err_state = {
-                "status_code": exc.status_code,
-                "code": "upstream_error",
-                "message": exc.message,
-                "provider_name": exc.provider_name,
-            }
-            raw_err = build_error_payload(
-                status_code=exc.status_code,
-                code="upstream_error",
-                message=exc.message,
-                request_id=ctx.request_id,
-                source="upstream",
-                retry_after=10 if exc.status_code in {429, 502, 503, 504} else None,
-            )
-            yield f"data: {json.dumps(raw_err, ensure_ascii=False)}\n\n"
+            yield f"event: omnigate_meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            if not after_done and ctx.status_code == 200:
+                ctx.status_code = 499
+                ctx.add_tag("client_disconnected")
+            raise
         finally:
-            await plugin_manager.run_after_response(ctx)
-
-        cand = ctx.selected_candidate
-        provider_label = "response_cache 命中" if ctx.cache_hit else (cand.provider.name if cand else "unknown")
-        key_label = "" if ctx.cache_hit or not cand else cand.key_label
-
-        meta = {
-            "ok": err_state is None,
-            "request_id": ctx.request_id,
-            "status_code": err_state["status_code"] if err_state else 200,
-            "error_code": err_state["code"] if err_state else None,
-            "error_message": err_state["message"] if err_state else None,
-            "provider_name": err_state["provider_name"] if err_state else provider_label,
-            "provider_key_label": "" if err_state else key_label,
-            "cache_hit": ctx.cache_hit,
-            "fallback_triggered": ctx.fallback_triggered,
-            "tags": ctx.tags,
-            "ttft_ms": ctx.ttft_ms,
-            "total_ms": ctx.total_ms,
-            "prompt_tokens": ctx.prompt_tokens,
-            "completion_tokens": ctx.completion_tokens,
-            "cost_cny": ctx.cost_cny,
-            "pii_diff": _extract_pii_diff(ctx),
-            "plugin_trace": [t.to_dict() for t in ctx.plugin_trace],
-            "response_headers": _playground_response_headers(ctx, "text/event-stream"),
-        }
-        yield f"event: omnigate_meta\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
+            if not after_done:
+                after_done = True
+                released_via_task = True
+                task = asyncio.create_task(_run_stream_after_response(ctx, release_after=True))
+                _DETACHED_FINALIZE_TASKS.add(task)
+                task.add_done_callback(_DETACHED_FINALIZE_TASKS.discard)
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    pass
+            if not released_via_task:
+                auth_quota_plugin.release_for_ctx(ctx)
 
     return StreamingResponse(
         sse_gen(),

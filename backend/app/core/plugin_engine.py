@@ -83,15 +83,18 @@ class PluginContext:
     client_ip: str = ""
     caller_user: str = ""
     caller_trace_id: str = ""
+    cost_tags: str = ""
     db: AsyncSession | None = None
 
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:12]}")
     started_at: float = field(default_factory=time.monotonic)
+    original_model: str = ""
     original_messages: list[dict[str, Any]] = field(default_factory=list)
 
     key_record: VirtualKey | None = None
     model_grant: Any = None
     rate_limit_tpm_bucket: str = ""
+    rate_limit_tpm_req_id: str = ""
     reserved_budget_cny: float = 0.0
     pii_map: dict[str, str] = field(default_factory=dict)
     pii_hit: bool = False
@@ -110,15 +113,20 @@ class PluginContext:
 
     status_code: int = 200
     raw_response_text: str = ""
+    raw_response_reasoning: str = ""
     response_text: str = ""
     response_reasoning: str = ""
     response_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    internal_trusted: bool = False
     finish_reason: str = "stop"
     prompt_tokens: int = 0
     cached_tokens: int = 0
     cache_write_tokens: int = 0
     completion_tokens: int = 0
     cost_cny: float = 0.0
+    _cached_active_plugins: list[Any] | None = field(default=None, repr=False)
+    _on_error_dispatched: bool = field(default=False, repr=False)
+    _after_response_dispatched: bool = field(default=False, repr=False)
     ttft_ms: int = 0
     total_ms: int = 0
 
@@ -128,6 +136,8 @@ class PluginContext:
     blocked_message: str = ""
 
     def __post_init__(self) -> None:
+        if not self.original_model:
+            self.original_model = self.logical_model
         if not self.original_messages:
             self.original_messages = copy.deepcopy(self.messages)
 
@@ -218,10 +228,18 @@ class PluginManager:
                 "config": copy.deepcopy(plugin.default_config),
             }
 
-    def unregister_external(self) -> None:
+    def unregister_external(self, *, preserve_configs: bool = False) -> None:
         for name in list(self._external_names):
             self._plugins.pop(name, None)
+            if not preserve_configs:
+                self._global_configs.pop(name, None)
         self._external_names.clear()
+
+    def prune_orphaned_configs(self) -> None:
+        """Drop in-memory configs for plugins that are no longer registered after hot-reload."""
+        for name in list(self._global_configs.keys()):
+            if name not in self._plugins:
+                self._global_configs.pop(name, None)
 
     def is_external(self, plugin_name: str) -> bool:
         return plugin_name in self._external_names
@@ -246,11 +264,18 @@ class PluginManager:
                 )
                 db.add(row)
                 dirty = True
+            try:
+                saved_cfg = json.loads(row.config_json or "{}")
+                if not isinstance(saved_cfg, dict):
+                    saved_cfg = {}
+            except json.JSONDecodeError:
+                saved_cfg = {}
+            merged_cfg = {**copy.deepcopy(plugin.default_config), **saved_cfg}
             self._global_configs[plugin.name] = {
                 "enabled": row.enabled,
                 "priority": row.priority,
                 "fail_mode": row.fail_mode,
-                "config": json.loads(row.config_json or "{}"),
+                "config": merged_cfg,
             }
 
         if dirty:
@@ -264,7 +289,13 @@ class PluginManager:
 
     def resolve_all(self, key_value: str | None = None) -> list[ResolvedPlugin]:
         resolved: list[ResolvedPlugin] = []
-        key_ov = self._overrides.get(key_value or "", {})
+        raw_k = (key_value or "").strip()
+        key_ov = self._overrides.get(raw_k)
+        if key_ov is None and raw_k and not raw_k.startswith("sha256:"):
+            from app.core.security import hash_app_key
+
+            key_ov = self._overrides.get(f"sha256:{hash_app_key(raw_k)}")
+        key_ov = key_ov or {}
         for name, plugin in self._plugins.items():
             cfg = self._global_configs.get(name, {})
             enabled = bool(cfg.get("enabled", plugin.default_enabled))
@@ -292,8 +323,18 @@ class PluginManager:
         return items
 
     async def run_before_request(self, ctx: PluginContext) -> None:
-        active = self.resolve_active(ctx.api_key, phase="pre")
-        for item in active:
+        # B5: Re-resolve active pre-plugins dynamically if a plugin (e.g. auth_quota normalizing
+        # a grace-period secondary key) updates ctx.api_key mid-pipeline so KeyPluginOverride applies!
+        resolved_key = ctx.api_key
+        active = self.resolve_active(resolved_key, phase="pre")
+        executed: set[str] = set()
+        idx = 0
+        while idx < len(active):
+            item = active[idx]
+            idx += 1
+            if item.plugin.name in executed:
+                continue
+            executed.add(item.plugin.name)
             t0 = time.monotonic()
             try:
                 detail = await item.plugin.before_request(ctx, item.config)
@@ -303,6 +344,10 @@ class PluginManager:
                     ctx.add_trace(item.plugin.name, item.priority, "pre", status, detail, elapsed)
                 if ctx.short_circuit_text is not None:
                     break
+                if ctx.api_key != resolved_key:
+                    resolved_key = ctx.api_key
+                    active = [p for p in self.resolve_active(resolved_key, phase="pre") if p.plugin.name not in executed]
+                    idx = 0
             except PluginBlockError as exc:
                 elapsed = (time.monotonic() - t0) * 1000
                 custom_code = str(item.config.get("custom_error_code") or "").strip()
@@ -338,22 +383,42 @@ class PluginManager:
                     elapsed,
                 )
 
+    def _resolve_for_ctx(self, ctx: PluginContext) -> list[ResolvedPlugin]:
+        cached = getattr(ctx, "_cached_active_plugins", None)
+        if cached is not None:
+            return cached
+        resolved = self.resolve_active(ctx.api_key)
+        ctx._cached_active_plugins = resolved
+        return resolved
+
     def run_on_stream_chunk(self, ctx: PluginContext, chunk_text: str, *, channel: str = "content") -> str:
         text = chunk_text
-        for item in self.resolve_active(ctx.api_key):
+        # Onion order: post-stage guards (e.g. output_guard=85) inspect raw upstream output
+        # BEFORE pre-stage restorers (e.g. pii_guard=30) restore caller placeholders.
+        for item in reversed(self._resolve_for_ctx(ctx)):
             try:
                 fn = getattr(item.plugin, "on_stream_chunk_channel", None)
                 if callable(fn):
                     text = fn(ctx, text, item.config, channel=channel)
                 else:
                     text = item.plugin.on_stream_chunk(ctx, text, item.config)
-            except Exception:
+            except PluginBlockError:
+                raise
+            except Exception as exc:
+                if item.fail_mode == "closed":
+                    custom_code = str(item.config.get("custom_error_code") or "").strip()
+                    custom_msg = str(item.config.get("custom_error_message") or "").strip()
+                    final_code = custom_code or item.plugin.default_error_code or "plugin_error"
+                    final_msg = custom_msg or item.plugin.default_error_message or f"策略 {item.plugin.title} 流式执行异常: {exc}"
+                    ctx.status_code = 500
+                    ctx.add_tag("blocked")
+                    raise PluginBlockError(500, final_code, final_msg, item.plugin.name) from exc
                 continue
         return text
 
     def flush_stream_chunks(self, ctx: PluginContext, *, channel: str = "content") -> str:
         text = ""
-        for item in self.resolve_active(ctx.api_key):
+        for item in reversed(self._resolve_for_ctx(ctx)):
             try:
                 if text:
                     fn = getattr(item.plugin, "on_stream_chunk_channel", None)
@@ -364,30 +429,104 @@ class PluginManager:
                 tail = item.plugin.on_stream_flush(ctx, item.config, channel=channel)
                 if tail:
                     text += tail
-            except Exception:
+            except PluginBlockError:
+                raise
+            except Exception as exc:
+                if item.fail_mode == "closed":
+                    custom_code = str(item.config.get("custom_error_code") or "").strip()
+                    custom_msg = str(item.config.get("custom_error_message") or "").strip()
+                    final_code = custom_code or item.plugin.default_error_code or "plugin_error"
+                    final_msg = custom_msg or item.plugin.default_error_message or f"策略 {item.plugin.title} 流式刷新异常: {exc}"
+                    ctx.status_code = 500
+                    ctx.add_tag("blocked")
+                    raise PluginBlockError(500, final_code, final_msg, item.plugin.name) from exc
                 continue
         return text
 
+    @staticmethod
+    def _resolve_custom_error(
+        item: ResolvedPlugin,
+        default_code: str,
+        default_msg: str,
+    ) -> tuple[str, str]:
+        custom_code = str(item.config.get("custom_error_code") or "").strip()
+        custom_msg = str(item.config.get("custom_error_message") or "").strip()
+        final_code = custom_code or default_code or item.plugin.default_error_code or "plugin_error"
+        final_msg = custom_msg or default_msg or item.plugin.default_error_message or f"策略 {item.plugin.title} 执行异常"
+        return final_code, final_msg
+
     async def run_after_response(self, ctx: PluginContext) -> None:
-        for item in self.resolve_active(ctx.api_key):
+        if ctx._after_response_dispatched:
+            return
+        ctx._after_response_dispatched = True
+        # Ordering guarantees:
+        # 0: rate_limit/cache/output_guard (produce tags/cache/reconcile TPM)
+        # 1: billing_audit (computes ctx.cost_cny & commits DB used_cny + AuditLog)
+        # 2: cost_anomaly_guard (reads real ctx.cost_cny to detect spend bursts)
+        # 3: auth_quota (releases concurrency slot & inflight budget AFTER DB commit)
+        def _post_order(item: ResolvedPlugin) -> tuple[int, int]:
+            n = item.plugin.name
+            if n == "auth_quota":
+                return (3, -item.priority)
+            if n in {"cost_anomaly_guard", "agent_loop_guard"}:
+                return (2, -item.priority)
+            if n == "billing_audit":
+                return (1, item.priority)
+            return (0, item.priority)
+
+        ordered = sorted(self.resolve_active(ctx.api_key), key=_post_order)
+        deferred_block: PluginBlockError | None = None
+        for item in ordered:
             t0 = time.monotonic()
             try:
                 detail = await item.plugin.after_response(ctx, item.config)
                 elapsed = (time.monotonic() - t0) * 1000
                 if detail:
                     ctx.add_trace(item.plugin.name, item.priority, "post", "ok", detail, elapsed)
+            except PluginBlockError as exc:
+                elapsed = (time.monotonic() - t0) * 1000
+                final_code, final_msg = self._resolve_custom_error(item, exc.error_code, exc.message)
+                ctx.status_code = exc.status_code
+                ctx.blocked_code = final_code
+                ctx.blocked_message = final_msg
+                ctx.add_tag("blocked")
+                ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"{final_code}: {final_msg}", elapsed)
+                if deferred_block is None:
+                    deferred_block = PluginBlockError(exc.status_code, final_code, final_msg, item.plugin.name)
             except Exception as exc:
                 elapsed = (time.monotonic() - t0) * 1000
-                ctx.add_trace(
-                    item.plugin.name,
-                    item.priority,
-                    "post",
-                    "warn",
-                    f"后置插件 Fail-Open 跳过: {exc}",
-                    elapsed,
-                )
+                if ctx.db is not None:
+                    try:
+                        await ctx.db.rollback()
+                    except Exception:
+                        pass
+                if item.fail_mode == "closed" and item.plugin.name != "auth_quota":
+                    final_code, final_msg = self._resolve_custom_error(
+                        item, "plugin_internal_error", f"后置插件 {item.plugin.name} 执行异常（Fail-Closed 阻断）"
+                    )
+                    ctx.status_code = 500
+                    ctx.blocked_code = final_code
+                    ctx.blocked_message = final_msg
+                    ctx.add_tag("blocked")
+                    ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"Fail-Closed 阻断: {exc}", elapsed)
+                    if deferred_block is None:
+                        deferred_block = PluginBlockError(500, final_code, final_msg, item.plugin.name)
+                else:
+                    ctx.add_trace(
+                        item.plugin.name,
+                        item.priority,
+                        "post",
+                        "warn",
+                        f"后置插件 Fail-Open 跳过: {exc}",
+                        elapsed,
+                    )
+        if deferred_block is not None and not ctx.stream:
+            raise deferred_block
 
     async def run_on_error(self, ctx: PluginContext, error: Exception) -> None:
+        if ctx._on_error_dispatched:
+            return
+        ctx._on_error_dispatched = True
         for item in self.resolve_active(ctx.api_key):
             try:
                 await item.plugin.on_error(ctx, error, item.config)

@@ -11,7 +11,14 @@ _MAX_LABEL_SERIES = 2000
 
 
 def _esc(val: str) -> str:
-    return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\n")
+        .replace("\r", "")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
 
 
 class PrometheusMetricsCollector:

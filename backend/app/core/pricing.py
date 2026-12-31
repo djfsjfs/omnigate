@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any
 
+from app.config import settings
 from app.db.models import ProviderModel
+
+
+def _to_business_tz(dt: datetime | None) -> datetime:
+    tz = timezone(timedelta(hours=int(settings.omnigate_timezone_offset_hours)))
+    if dt is None:
+        return datetime.now(tz)
+    if dt.tzinfo is not None:
+        return dt.astimezone(tz)
+    return dt
 
 
 @dataclass
@@ -28,8 +38,14 @@ def _parse_hhmm(raw: str, fallback: dt_time) -> dt_time:
         return fallback
 
 
+def _is_full_day_range(start_str: str, end_str: str) -> bool:
+    return start_str.strip() in {"00:00", "0:00"} and end_str.strip() in {"24:00", "23:59:59"}
+
+
 def is_in_off_peak(now_time: dt_time, start_str: str, end_str: str) -> bool:
-    """支持普通时段（如 00:30-08:30）与跨午夜时段（如 22:00-06:00）"""
+    """支持普通时段（如 00:30-08:30）、全天时段（00:00-24:00）与跨午夜时段（如 22:00-06:00）"""
+    if _is_full_day_range(start_str, end_str):
+        return True
     start = _parse_hhmm(start_str, dt_time(0, 30))
     end = _parse_hhmm(end_str, dt_time(8, 30))
     if start == end:
@@ -40,14 +56,16 @@ def is_in_off_peak(now_time: dt_time, start_str: str, end_str: str) -> bool:
 
 
 def matches_schedule_rule(now_dt: datetime, days: list[int], start_str: str, end_str: str) -> bool:
-    """判断时间是否命中按周+时段规则（days: 1=周一 .. 7=周日；支持跨午夜时段）"""
+    """判断时间是否命中按周+时段规则（days: 1=周一 .. 7=周日；支持 00:00-24:00 与跨午夜时段）"""
     valid_days = {int(d) for d in days if 1 <= int(d) <= 7} if days else {1, 2, 3, 4, 5, 6, 7}
+    weekday = now_dt.isoweekday()
+    if _is_full_day_range(start_str, end_str):
+        return weekday in valid_days
     start = _parse_hhmm(start_str, dt_time(0, 0))
     end = _parse_hhmm(end_str, dt_time(0, 0))
     if start == end:
         return False
     now_time = now_dt.time()
-    weekday = now_dt.isoweekday()
     if start < end:
         return weekday in valid_days and start <= now_time < end
     prev_weekday = 7 if weekday == 1 else weekday - 1
@@ -74,7 +92,7 @@ def is_model_in_off_peak(pm: ProviderModel, now_dt: datetime | None = None) -> b
     """
     if not pm.off_peak_enabled:
         return False
-    cur = now_dt or datetime.now()
+    cur = _to_business_tz(now_dt)
     mode = (getattr(pm, "off_peak_mode", None) or "off_peak").strip().lower()
     rules = parse_schedule_rules(getattr(pm, "off_peak_rules_json", None))
 
@@ -83,10 +101,10 @@ def is_model_in_off_peak(pm: ProviderModel, now_dt: datetime | None = None) -> b
             matches_schedule_rule(cur, r.get("days", []), str(r.get("start", "")), str(r.get("end", "")))
             for r in rules
         )
-    else:
-        matched = is_in_off_peak(cur.time(), pm.off_peak_start or "00:30", pm.off_peak_end or "08:30")
+        return (not matched) if mode == "peak" else matched
 
-    return (not matched) if mode == "peak" else matched
+    # Legacy off_peak_start / off_peak_end always defines an off-peak window directly
+    return is_in_off_peak(cur.time(), pm.off_peak_start or "00:30", pm.off_peak_end or "08:30")
 
 
 def calculate_model_cost(
@@ -97,7 +115,19 @@ def calculate_model_cost(
     cache_write_tokens: int = 0,
     now: datetime | None = None,
 ) -> CostBreakdown:
-    """多维计费：免费额度优先抵扣 -> 缓存命中/未命中分价 -> 常规折扣 & 高低峰分时折扣"""
+    """多维计费：始终免费 -> 免费额度优先抵扣 -> 缓存命中/未命中分价 -> 常规折扣 & 高低峰分时折扣"""
+    if getattr(pm, "is_always_free", False):
+        return CostBreakdown(
+            cost_cny=0.0,
+            free_tokens_consumed=0,
+            billable_prompt_tokens=0,
+            billable_cached_tokens=0,
+            billable_completion_tokens=0,
+            applied_discount=0.0,
+            in_off_peak=False,
+            summary="始终免费（¥0）",
+        )
+
     total_tokens = max(0, prompt_tokens) + max(0, completion_tokens)
     safe_cached = min(max(0, cached_tokens), max(0, prompt_tokens))
     uncached_prompt = max(0, prompt_tokens - safe_cached)
@@ -107,7 +137,7 @@ def calculate_model_cost(
     free_remaining = max(0, (pm.free_quota_tokens or 0) - (pm.used_free_tokens or 0))
     free_consumed = min(free_remaining, total_tokens)
 
-    if free_consumed >= total_tokens:
+    if total_tokens > 0 and free_consumed >= total_tokens and safe_cache_write == 0:
         return CostBreakdown(
             cost_cny=0.0,
             free_tokens_consumed=free_consumed,
@@ -119,12 +149,14 @@ def calculate_model_cost(
             summary=f"免费额度全额抵扣 {free_consumed} tok（¥0）",
         )
 
-    # Partial free quota deduction (deduct proportionally across prompt/completion)
+    # Partial free quota deduction (deduct proportionally across prompt/completion;
+    # cache_write_tokens are not covered by free_quota_tokens so keep b_write unscaled)
+    safe_comp = max(0, completion_tokens)
     billable_ratio = (total_tokens - free_consumed) / total_tokens if total_tokens > 0 else 1.0
     b_uncached = uncached_prompt * billable_ratio
     b_cached = safe_cached * billable_ratio
-    b_write = safe_cache_write * billable_ratio
-    b_comp = completion_tokens * billable_ratio
+    b_write = safe_cache_write
+    b_comp = safe_comp * billable_ratio
 
     # 2. Base cost before discounts
     cache_hit_price = (
@@ -142,7 +174,7 @@ def calculate_model_cost(
     )
 
     # 3. Discount & Off-Peak multiplier
-    cur_dt = now or datetime.now()
+    cur_dt = _to_business_tz(now)
     in_off_peak = is_model_in_off_peak(pm, cur_dt)
     discount = pm.discount_rate if pm.discount_rate and pm.discount_rate > 0 else 1.0
     if in_off_peak and pm.off_peak_discount and pm.off_peak_discount > 0:

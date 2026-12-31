@@ -3,7 +3,17 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
+from app.core.security import hash_app_key, is_hashed_app_key
 from app.core.storage import RateLimitBackend, create_rate_limit_backend
+
+
+def _canonical_bucket_key(api_key: str | None) -> str:
+    raw = (api_key or "").strip()
+    if not raw or raw == "anonymous":
+        return "anonymous"
+    if is_hashed_app_key(raw) or "::model::" in raw:
+        return raw
+    return f"sha256:{hash_app_key(raw)}"
 
 
 def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
@@ -108,22 +118,24 @@ class RateLimitPlugin(BasePlugin):
 
     def get_usage(self, api_key: str, window_sec: int = 60) -> tuple[int, int]:
         """返回指定应用在当前滑动窗口内的 (已用请求数, 已用 Token 数)"""
-        return self._backend.get_usage_sync(api_key, window_sec)
+        return self._backend.get_usage_sync(_canonical_bucket_key(api_key), window_sec)
 
     def get_model_usage(self, api_key: str, model_name: str, window_sec: int = 60) -> tuple[int, int]:
         """返回指定 (应用, 模型) 在当前滑动窗口内的 (已用请求数, 已用 Token 数)"""
-        bucket = f"{api_key}::model::{model_name}"
+        bucket = f"{_canonical_bucket_key(api_key)}::model::{model_name}"
         return self.get_usage(bucket, window_sec)
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        window_sec = int(config.get("window_seconds", 60))
-        burst = float(config.get("burst_factor", 1.0))
+        if ctx.extra_params.get("_is_shadow"):
+            return "限流跳过（影子流量对比请求）"
+        window_sec = max(1, int(config.get("window_seconds") or 60))
+        burst = max(0.1, float(config.get("burst_factor") or 1.0))
         enable_rpm = bool(config.get("enable_rpm", True))
         enable_tpm = bool(config.get("enable_tpm", True))
-        default_rpm = int(config.get("default_rpm", 0) or 0)
-        default_tpm = int(config.get("default_tpm", 0) or 0)
+        default_rpm = max(0, int(config.get("default_rpm", 0) or 0))
+        default_tpm = max(0, int(config.get("default_tpm", 0) or 0))
 
-        key = ctx.api_key or "anonymous"
+        key = _canonical_bucket_key(ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key)
         grant = ctx.model_grant
         model_bucket = f"{key}::model::{ctx.logical_model}"
 
@@ -156,8 +168,8 @@ class RateLimitPlugin(BasePlugin):
             base_tpm = ctx.key_record.tpm_limit if ctx.key_record else 0
             tpm_tag = ""
 
-        max_rpm = int(base_rpm * burst) if (enable_rpm and base_rpm > 0) else 0
-        max_tpm = int(base_tpm * burst) if (enable_tpm and base_tpm > 0) else 0
+        max_rpm = max(1, int(base_rpm * burst)) if (enable_rpm and base_rpm > 0) else 0
+        max_tpm = max(1, int(base_tpm * burst)) if (enable_tpm and base_tpm > 0) else 0
 
         est_tokens = _estimate_messages_tokens(ctx.messages)
         allowed, reject_kind, cur_rpm, cur_tpm = await self._backend.check_and_reserve(
@@ -186,6 +198,7 @@ class RateLimitPlugin(BasePlugin):
             )
 
         ctx.rate_limit_tpm_bucket = tpm_bucket
+        ctx.rate_limit_tpm_req_id = ctx.request_id
 
         parts: list[str] = []
         if max_rpm > 0:
@@ -198,25 +211,117 @@ class RateLimitPlugin(BasePlugin):
             parts.append(f"{tpm_tag}TPM 不限")
         return f"限流放行（{self._backend.backend_name}）：{' · '.join(parts)}（窗口 {window_sec}s）"
 
+    async def enforce_rerouted_model_limit(self, ctx: PluginContext) -> None:
+        """Enforce target model's per-model RPM/TPM overrides when context_guard or router_fallback rewrites ctx.logical_model."""
+        if ctx.extra_params.get("_is_shadow") or ctx.extra_params.get("_is_dry_run"):
+            return
+        from app.core.plugin_engine import plugin_manager as _pm
+
+        active_rl = next((r for r in _pm.resolve_active(ctx.api_key, phase="pre") if r.plugin.name == self.name), None)
+        if active_rl is None:
+            return
+        config = active_rl.config or {}
+        grant = ctx.model_grant
+        rpm_override = grant.rpm_limit_override if grant is not None else None
+        tpm_override = grant.tpm_limit_override if grant is not None else None
+        default_rpm = int(config.get("default_rpm", 0) or 0)
+        default_tpm = int(config.get("default_tpm", 0) or 0)
+        if rpm_override is None and tpm_override is None and default_rpm <= 0 and default_tpm <= 0:
+            return
+
+        key = _canonical_bucket_key(ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key)
+        model_bucket = f"{key}::model::{ctx.logical_model}"
+        if ctx.rate_limit_tpm_bucket == model_bucket:
+            return
+
+        window_sec = max(1, int(config.get("window_seconds") or 60))
+        burst = max(0.1, float(config.get("burst_factor") or 1.0))
+        enable_rpm = bool(config.get("enable_rpm", True))
+        enable_tpm = bool(config.get("enable_tpm", True))
+
+        # Resolve RPM and TPM buckets independently so partial grant override (RPM only) never drops app-level TPM
+        has_model_rpm = rpm_override is not None or default_rpm > 0
+        has_model_tpm = tpm_override is not None or default_tpm > 0
+        rpm_bucket = model_bucket if has_model_rpm else key
+        base_rpm = (rpm_override if rpm_override is not None else default_rpm) if has_model_rpm else 0
+        tpm_bucket = model_bucket if has_model_tpm else key
+        base_tpm = (tpm_override if tpm_override is not None else default_tpm) if has_model_tpm else 0
+
+        max_rpm = max(1, int(base_rpm * burst)) if (enable_rpm and base_rpm > 0) else 0
+        prev_bucket = ctx.rate_limit_tpm_bucket
+        switching_tpm_bucket = has_model_tpm and (tpm_bucket != prev_bucket)
+        max_tpm = max(1, int(base_tpm * burst)) if (enable_tpm and switching_tpm_bucket and base_tpm > 0) else 0
+        if max_rpm <= 0 and max_tpm <= 0:
+            return
+
+        est_tokens = _estimate_messages_tokens(ctx.messages)
+        reroute_req_id = f"{ctx.request_id}_reroute"
+        allowed, reject_kind, cur_rpm, cur_tpm = await self._backend.check_and_reserve(
+            rpm_bucket=rpm_bucket if max_rpm > 0 else "",
+            tpm_bucket=tpm_bucket if max_tpm > 0 else "",
+            max_rpm=max_rpm,
+            max_tpm=max_tpm,
+            est_tokens=est_tokens if max_tpm > 0 else 0,
+            window_sec=window_sec,
+            request_id=reroute_req_id,
+        )
+        if not allowed and reject_kind == "rpm":
+            raise PluginBlockError(
+                429,
+                "rpm_limit_exceeded",
+                f"触发改道目标模型「{ctx.logical_model}」RPM 限流：{cur_rpm}/{max_rpm} 次/{window_sec}s，请稍后重试",
+                self.name,
+            )
+        if not allowed and reject_kind == "tpm":
+            raise PluginBlockError(
+                429,
+                "tpm_limit_exceeded",
+                f"触发改道目标模型「{ctx.logical_model}」TPM 限流：{cur_tpm}+{est_tokens}/{max_tpm} tokens/{window_sec}s，请稍后重试",
+                self.name,
+            )
+        # Refund superseded pre-reroute TPM reservation ONLY when switching to a distinct model TPM bucket
+        if switching_tpm_bucket:
+            prev_req_id = ctx.rate_limit_tpm_req_id or ctx.request_id
+            if prev_bucket and prev_bucket != tpm_bucket:
+                await self._backend.reconcile_tpm(
+                    bucket=prev_bucket,
+                    request_id=prev_req_id,
+                    actual_tokens=0,
+                    window_sec=window_sec,
+                )
+            ctx.rate_limit_tpm_bucket = tpm_bucket
+            ctx.rate_limit_tpm_req_id = reroute_req_id
+
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        bucket = ctx.rate_limit_tpm_bucket or ctx.api_key or "anonymous"
-        window_sec = int(config.get("window_seconds", 60))
+        if ctx.extra_params.get("_is_shadow"):
+            return None
+        bucket = ctx.rate_limit_tpm_bucket or _canonical_bucket_key(
+            ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key
+        )
+        req_id = ctx.rate_limit_tpm_req_id or ctx.request_id
+        window_sec = max(1, int(config.get("window_seconds") or 60))
         actual_tokens = 0 if ctx.cache_hit else max(0, ctx.prompt_tokens + ctx.completion_tokens)
         await self._backend.reconcile_tpm(
             bucket=bucket,
-            request_id=ctx.request_id,
+            request_id=req_id,
             actual_tokens=actual_tokens,
             window_sec=window_sec,
         )
         return None
 
     async def on_error(self, ctx: PluginContext, error: Exception, config: dict[str, Any]) -> str | None:
-        bucket = ctx.rate_limit_tpm_bucket or ctx.api_key or "anonymous"
-        window_sec = int(config.get("window_seconds", 60))
+        if ctx.extra_params.get("_is_shadow"):
+            return None
+        bucket = ctx.rate_limit_tpm_bucket or _canonical_bucket_key(
+            ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key
+        )
+        req_id = ctx.rate_limit_tpm_req_id or ctx.request_id
+        window_sec = max(1, int(config.get("window_seconds") or 60))
+        actual_tokens = max(0, int(ctx.prompt_tokens or 0) + int(ctx.completion_tokens or 0))
         await self._backend.reconcile_tpm(
             bucket=bucket,
-            request_id=ctx.request_id,
-            actual_tokens=0,
+            request_id=req_id,
+            actual_tokens=actual_tokens,
             window_sec=window_sec,
         )
         return None

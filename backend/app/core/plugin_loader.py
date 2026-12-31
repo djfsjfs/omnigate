@@ -27,20 +27,30 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
     单个插件语法/运行异常不会拖垮网关，而是收集到 errors 列表中返回。
     """
     target_dir = resolve_plugins_dir(custom_dir)
-    plugin_manager.unregister_external()
+    # Preserve existing _global_configs across reload so DB-synced enabled/priority/config values
+    # do not momentarily revert to plugin class defaults before sync_from_db() completes.
+    plugin_manager.unregister_external(preserve_configs=True)
+    # Purge stale omnigate_ext.* module cache entries so deleted files never linger in sys.modules
+    for mod_key in [k for k in list(sys.modules.keys()) if k.startswith("omnigate_ext.")]:
+        sys.modules.pop(mod_key, None)
 
     loaded: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
 
     if not target_dir.exists() or not target_dir.is_dir():
+        plugin_manager.prune_orphaned_configs()
         return {
             "plugins_dir": str(target_dir),
             "loaded": loaded,
             "errors": errors,
         }
 
+    resolved_root = target_dir.resolve()
     for py_file in sorted(target_dir.glob("*.py")):
         if py_file.name.startswith("_"):
+            continue
+        if py_file.is_symlink() or py_file.resolve().parent != resolved_root:
+            errors.append({"file": py_file.name, "error": "安全策略拦截：禁止加载符号链接或越界插件文件"})
             continue
         mod_name = f"omnigate_ext.{py_file.stem}"
         try:
@@ -62,6 +72,16 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
                     and getattr(obj, "name", "")
                 ):
                     instance = obj()
+                    existing_names = {p.name for p in plugin_manager.all_plugins()}
+                    if instance.name in existing_names:
+                        conflict_kind = "已加载扩展插件" if plugin_manager.is_external(instance.name) else "内置核心插件"
+                        errors.append(
+                            {
+                                "file": py_file.name,
+                                "error": f"插件名 '{instance.name}' 与{conflict_kind}冲突，禁止覆盖",
+                            }
+                        )
+                        continue
                     if not instance.file_path:
                         instance.file_path = f"plugins_ext/{py_file.name}"
                     plugin_manager.register(instance, external=True)
@@ -77,8 +97,10 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
             if found_in_file == 0:
                 errors.append({"file": py_file.name, "error": "未发现继承 BasePlugin 的有效插件类"})
         except Exception as exc:
+            sys.modules.pop(mod_name, None)
             errors.append({"file": py_file.name, "error": str(exc)})
 
+    plugin_manager.prune_orphaned_configs()
     return {
         "plugins_dir": str(target_dir),
         "loaded": loaded,

@@ -10,7 +10,7 @@ def resolve_openai_error_type(status_code: int, code: str = "") -> str:
     c = (code or "").lower()
     if status_code == 400 or status_code == 422 or "invalid_request" in c:
         return "invalid_request_error"
-    if status_code == 401 or "key" in c and "auth" in c:
+    if status_code == 401 or "api_key" in c or ("key" in c and "auth" in c):
         return "authentication_error"
     if status_code == 402 or "budget" in c or "quota" in c:
         return "insufficient_quota"
@@ -20,7 +20,7 @@ def resolve_openai_error_type(status_code: int, code: str = "") -> str:
         return "not_found_error"
     if status_code == 429 or "rate_limit" in c or "rpm" in c or "tpm" in c:
         return "rate_limit_error"
-    if status_code in {502, 504}:
+    if status_code in {408, 502, 504}:
         return "upstream_error"
     if status_code == 503:
         return "service_unavailable_error"
@@ -65,8 +65,11 @@ def build_openai_error_response(
     request_id: str | None = None,
     source: str = "gateway",
     retry_after: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     headers: dict[str, str] = {}
+    if extra_headers:
+        headers.update({str(k): str(v) for k, v in extra_headers.items()})
     if request_id:
         headers["X-OmniGate-Request-Id"] = request_id
     if retry_after is not None:

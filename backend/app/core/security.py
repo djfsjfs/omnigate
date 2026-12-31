@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass, field
 import hashlib
@@ -8,10 +9,11 @@ import ipaddress
 import json
 import os
 import secrets
+import struct
 import time
 from collections import deque
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy import select
@@ -111,6 +113,8 @@ def decrypt_secret(stored: str | None) -> str:
     if s.startswith(_FALLBACK_PREFIX):
         try:
             blob = base64.urlsafe_b64decode(s[len(_FALLBACK_PREFIX) :].encode("ascii"))
+            if len(blob) < 32:
+                return ""
             nonce, tag, ct = blob[:16], blob[16:32], blob[32:]
             enc_key = _derive_bytes("fallback-enc")
             mac_key = _derive_bytes("fallback-mac")
@@ -184,13 +188,14 @@ def revoke_admin_token(token: str) -> bool:
     return False
 
 
-def create_admin_token(username: str, role: str = "super_admin") -> tuple[str, int]:
+def create_admin_token(username: str, role: str = "super_admin", token_version: int = 1) -> tuple[str, int]:
     now = int(time.time())
     expires_in = max(300, int(settings.omnigate_jwt_expire_hours) * 3600)
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
         "sub": username,
         "role": role,
+        "tv": int(token_version or 1),
         "jti": secrets.token_hex(12),
         "iat": now,
         "exp": now + expires_in,
@@ -208,6 +213,9 @@ def verify_admin_token(token: str) -> dict[str, Any]:
         if len(parts) != 3:
             raise ValueError("invalid token format")
         h_b64, p_b64, s_b64 = parts
+        header = json.loads(_b64url_decode(h_b64).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            raise ValueError("unsupported jwt alg")
         signing_input = f"{h_b64}.{p_b64}".encode("ascii")
         expected_sig = hmac.new(_derive_bytes("jwt-hs256"), signing_input, hashlib.sha256).digest()
         actual_sig = _b64url_decode(s_b64)
@@ -246,6 +254,7 @@ class AuthPrincipal:
     menus: list[dict[str, Any]] = field(default_factory=list)
     is_super_admin: bool = False
     is_env_root: bool = False
+    totp_enabled: bool = False
 
     def has_perm(self, perm: str) -> bool:
         if self.is_super_admin or "*" in self.permissions:
@@ -272,6 +281,7 @@ class AuthPrincipal:
             "menus": self.menus,
             "is_super_admin": self.is_super_admin,
             "is_env_root": self.is_env_root,
+            "totp_enabled": self.totp_enabled,
         }
 
 
@@ -287,8 +297,25 @@ async def resolve_principal_from_username(
     db: AsyncSession,
     *,
     is_env_root: bool = False,
+    token_version: int | None = None,
+    require_token_version: bool = False,
 ) -> AuthPrincipal:
+    if not username:
+        raise HTTPException(status_code=401, detail="无效的管理员登录凭证")
     db_user = (await db.execute(select(AdminUser).where(AdminUser.username == username))).scalar_one_or_none()
+    if db_user is None and not is_env_root:
+        raise HTTPException(status_code=401, detail="账号不存在或已被删除，请重新登录")
+    if db_user is not None:
+        current_tv = int(getattr(db_user, "token_version", 1) or 1)
+        if token_version is not None:
+            try:
+                claimed_tv = int(token_version)
+            except (TypeError, ValueError):
+                claimed_tv = -1
+            if claimed_tv != current_tv:
+                raise HTTPException(status_code=401, detail="登录凭证已失效（密码、角色或 MFA 安全设置已变更），请重新登录")
+        elif require_token_version and current_tv > 1:
+            raise HTTPException(status_code=401, detail="旧版登录凭证已失效（账号安全状态已变更），请重新登录")
     role_code = db_user.role if db_user is not None else fallback_role
     display_name = (db_user.display_name or db_user.username) if db_user is not None else username
     user_id = db_user.id if db_user is not None else None
@@ -307,6 +334,7 @@ async def resolve_principal_from_username(
 
     menu_rows, extra_codes = await get_all_menus_and_perm_codes(db)
     role_row = (await db.execute(select(Role).where(Role.code == role_code))).scalar_one_or_none()
+    has_totp = bool(db_user is not None and getattr(db_user, "totp_enabled", False) and (getattr(db_user, "totp_secret_enc", "") or "").strip())
     if role_code in {"super_admin", "admin"}:
         all_perms = expand_permissions(["*"], extra_codes)
         return AuthPrincipal(
@@ -321,6 +349,7 @@ async def resolve_principal_from_username(
             menus=build_user_sidebar_tree(menu_rows, all_perms, is_super_admin=True),
             is_super_admin=True,
             is_env_root=is_env_root and db_user is None,
+            totp_enabled=has_totp,
         )
 
     if role_row is not None:
@@ -343,6 +372,7 @@ async def resolve_principal_from_username(
             menus=build_user_sidebar_tree(menu_rows, perms, is_super_admin=is_super),
             is_super_admin=is_super,
             is_env_root=False,
+            totp_enabled=has_totp,
         )
 
     return AuthPrincipal(
@@ -357,6 +387,7 @@ async def resolve_principal_from_username(
         menus=build_user_sidebar_tree(menu_rows, [], is_super_admin=False),
         is_super_admin=False,
         is_env_root=False,
+        totp_enabled=has_totp,
     )
 
 
@@ -386,9 +417,19 @@ async def get_current_principal(
     token = authorization[7:].strip()
     payload = verify_admin_token(token)
     username = str(payload.get("sub") or "")
-    token_role = str(payload.get("role") or "super_admin")
-    is_env_root = username == settings.omnigate_admin_user
-    principal = await resolve_principal_from_username(username, token_role, db, is_env_root=is_env_root)
+    token_role = str(payload.get("role") or "")
+    is_env_root = bool(username) and username == settings.omnigate_admin_user
+    if is_env_root and not token_role:
+        token_role = "super_admin"
+    raw_tv = payload.get("tv")
+    principal = await resolve_principal_from_username(
+        username,
+        token_role,
+        db,
+        is_env_root=is_env_root,
+        token_version=raw_tv if raw_tv is not None else None,
+        require_token_version=True,
+    )
     request.state.principal = principal
     return principal
 
@@ -427,10 +468,11 @@ async def record_admin_audit(
     resource_name: str = "",
     detail: str = "",
     request: Request | None = None,
+    client_ip: str = "",
 ) -> None:
     actor = principal.username if principal else "system"
     role = principal.role_code if principal else "system"
-    ip = request.client.host if (request and request.client) else ""
+    ip = client_ip or (extract_client_ip(request) if request is not None else "")
     db.add(
         AdminAuditLog(
             actor_username=actor,
@@ -464,24 +506,195 @@ def hash_app_key(raw: str) -> str:
     return hashlib.sha256(raw.strip().encode("utf-8")).hexdigest()
 
 
+def is_hashed_app_key(value: str | None) -> bool:
+    return bool(value and value.startswith("sha256:") and len(value) == 71)
+
+
+def make_stored_app_key(plain: str) -> tuple[str, str, str]:
+    """Return (stored_key_value, key_hash, key_masked) so plaintext App Keys are never stored at rest."""
+    raw = (plain or "").strip()
+    if is_hashed_app_key(raw):
+        h = raw.split(":", 1)[1]
+        return raw, h, f"sk-omni-••••{h[-4:]}"
+    h = hash_app_key(raw)
+    return f"sha256:{h}", h, mask_app_key(raw)
+
+
+def _ip_matches_trusted(ip_str: str, trusted_spec: str) -> bool:
+    entries = [e.strip() for e in (trusted_spec or "").split(",") if e.strip()]
+    if not entries:
+        return False
+    if "*" in entries:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def extract_client_ip(request: Request) -> str:
+    """
+    Extract client IP safely. Only honors X-Forwarded-For when the direct peer
+    (request.client.host) belongs to OMNIGATE_TRUSTED_PROXIES, picking the
+    rightmost untrusted hop to prevent header spoofing.
+    """
+    peer = (request.client.host if request.client else "") or ""
+    trusted_spec = settings.omnigate_trusted_proxies
+    if peer and _ip_matches_trusted(peer, trusted_spec):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if not _ip_matches_trusted(hop, trusted_spec):
+                    return hop
+            if hops:
+                return hops[0]
+    return peer
+
+
+# ==================== RFC 6238 TOTP MFA (Zero External Deps) ====================
+
+
+def generate_totp_secret(n_bytes: int = 20) -> str:
+    """Generate a Base32-encoded 160-bit TOTP secret compatible with Google/Microsoft Authenticator."""
+    return base64.b32encode(os.urandom(n_bytes)).decode("ascii").rstrip("=")
+
+
+def _normalize_b32_secret(secret: str) -> bytes:
+    cleaned = secret.strip().replace(" ", "").upper()
+    pad = "=" * (-len(cleaned) % 8)
+    return base64.b32decode((cleaned + pad).encode("ascii"), casefold=True)
+
+
+def generate_totp_code(secret: str, *, for_time: int | None = None, step: int = 30, digits: int = 6) -> str:
+    key = _normalize_b32_secret(secret)
+    ts = int(time.time()) if for_time is None else int(for_time)
+    counter = ts // step
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10**digits)
+    return f"{code_int:0{digits}d}"
+
+
+_TOTP_LAST_STEP: dict[str, int] = {}
+_MAX_TOTP_TRACKED = 10_000
+
+
+def verify_totp_code_step(
+    secret: str,
+    code: str,
+    *,
+    for_time: int | None = None,
+    step: int = 30,
+    digits: int = 6,
+    skew: int = 1,
+) -> int | None:
+    """Return the matched TOTP time-step counter if valid, else None."""
+    cleaned = "".join(ch for ch in (code or "") if ch.isdigit())
+    if len(cleaned) != digits or not (secret or "").strip():
+        return None
+    ts = int(time.time()) if for_time is None else int(for_time)
+    try:
+        for delta in range(-skew, skew + 1):
+            target_ts = ts + delta * step
+            expected = generate_totp_code(secret, for_time=target_ts, step=step, digits=digits)
+            if hmac.compare_digest(cleaned, expected):
+                return target_ts // step
+    except Exception:
+        return None
+    return None
+
+
+def verify_totp_code(
+    secret: str,
+    code: str,
+    *,
+    for_time: int | None = None,
+    step: int = 30,
+    digits: int = 6,
+    skew: int = 1,
+) -> bool:
+    return verify_totp_code_step(secret, code, for_time=for_time, step=step, digits=digits, skew=skew) is not None
+
+
+def verify_and_consume_totp_code(
+    user_key: str,
+    secret: str,
+    code: str,
+    *,
+    for_time: int | None = None,
+    step: int = 30,
+    digits: int = 6,
+    skew: int = 1,
+) -> bool:
+    """Verify TOTP code AND enforce RFC 6238 §5.2 monotonic replay protection per user."""
+    matched_step = verify_totp_code_step(secret, code, for_time=for_time, step=step, digits=digits, skew=skew)
+    if matched_step is None:
+        return False
+    uk = (user_key or "").strip().lower()
+    if uk:
+        last_step = _TOTP_LAST_STEP.get(uk, -1)
+        if matched_step <= last_step:
+            return False
+        if len(_TOTP_LAST_STEP) >= _MAX_TOTP_TRACKED:
+            _TOTP_LAST_STEP.pop(next(iter(_TOTP_LAST_STEP)), None)
+        _TOTP_LAST_STEP[uk] = matched_step
+    return True
+
+
+def clear_totp_replay_for_user(user_key: str) -> None:
+    _TOTP_LAST_STEP.pop((user_key or "").strip().lower(), None)
+
+
+def reset_totp_replay_cache() -> None:
+    _TOTP_LAST_STEP.clear()
+
+
+def build_totp_uri(username: str, secret: str, issuer: str = "OmniGate") -> str:
+    label = quote(f"{issuer}:{username}", safe=":")
+    iss = quote(issuer, safe="")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={iss}&algorithm=SHA1&digits=6&period=30"
+
+
 # ==================== Login Brute-Force Rate Limiter ====================
 
 
 class LoginRateLimiter:
-    """登录接口防暴力破解滑动窗口限流器"""
+    """登录接口防暴力破解限流与渐进锁定器（支持账号+IP 与单 IP 双维度）"""
 
     def __init__(self, max_attempts: int = 5, window_seconds: int = 300) -> None:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
         self._failures: dict[str, deque[float]] = {}
+        self._lockouts: dict[str, float] = {}  # key -> monotonic unlock timestamp
+
+    _MAX_TRACKED_KEYS = 10_000
 
     def _prune(self, key: str, now: float) -> deque[float]:
         if len(self._failures) > 1000:
             stale_keys = [
-                k for k, q in list(self._failures.items()) if not q or now - q[-1] > self.window_seconds
+                k for k, q in list(self._failures.items()) if not q or now - q[-1] > self.window_seconds * 4
             ]
             for sk in stale_keys:
                 self._failures.pop(sk, None)
+                self._lockouts.pop(sk, None)
+            if len(self._failures) > self._MAX_TRACKED_KEYS:
+                overflow = len(self._failures) - self._MAX_TRACKED_KEYS
+                oldest = sorted(self._failures.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:overflow]
+                for ok, _ in oldest:
+                    self._failures.pop(ok, None)
+                    self._lockouts.pop(ok, None)
         dq = self._failures.get(key)
         if dq is None:
             return deque()
@@ -491,25 +704,40 @@ class LoginRateLimiter:
             self._failures.pop(key, None)
         return dq
 
-    def check_allowed(self, key: str) -> tuple[bool, int]:
+    def check_allowed(self, key: str, *, max_attempts: int | None = None) -> tuple[bool, int]:
         now = time.monotonic()
+        locked_until = self._lockouts.get(key, 0.0)
+        if locked_until > now:
+            return False, max(1, int(locked_until - now))
+        elif locked_until > 0.0:
+            self._lockouts.pop(key, None)
+        limit = max_attempts if max_attempts is not None else self.max_attempts
         dq = self._prune(key, now)
-        if len(dq) >= self.max_attempts:
+        if len(dq) >= limit:
             retry_after = max(1, int(self.window_seconds - (now - dq[0])))
             return False, retry_after
         return True, 0
 
-    def record_failure(self, key: str) -> None:
+    def record_failure(self, key: str, *, max_attempts: int | None = None) -> int:
         now = time.monotonic()
         dq = self._prune(key, now)
         dq.append(now)
         self._failures[key] = dq
+        limit = max_attempts if max_attempts is not None else self.max_attempts
+        if len(dq) >= limit:
+            # Progressive lockout: 5m -> 10m -> 20m -> 30m max
+            over = len(dq) - limit
+            lock_sec = min(1800, self.window_seconds * (2 ** min(over, 3)))
+            self._lockouts[key] = max(self._lockouts.get(key, 0.0), now + lock_sec)
+        return len(dq)
 
     def clear(self, key: str) -> None:
         self._failures.pop(key, None)
+        self._lockouts.pop(key, None)
 
     def reset_all(self) -> None:
         self._failures.clear()
+        self._lockouts.clear()
 
 
 login_rate_limiter = LoginRateLimiter()
@@ -519,6 +747,8 @@ login_rate_limiter = LoginRateLimiter()
 
 _BLOCKED_METADATA_HOSTS = {
     "169.254.169.254",
+    "169.254.170.2",
+    "fd00:ec2::254",
     "metadata.google.internal",
     "metadata.goog",
     "metadata.aliyuncs.com",
@@ -541,31 +771,95 @@ def validate_upstream_base_url(url: str, adapter_type: str = "custom_openai") ->
     if parsed.scheme not in {"http", "https"}:
         raise HTTPException(status_code=400, detail="供应商 Base URL 仅支持 http 或 https 协议")
 
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise HTTPException(status_code=400, detail="供应商 Base URL 缺少有效主机名")
 
     if host in _BLOCKED_METADATA_HOSTS:
         raise HTTPException(status_code=400, detail=f"安全策略拦截：禁止将云元数据地址 ({host}) 配置为上游供应商")
 
-    if settings.omnigate_allow_private_upstream_urls:
-        return cleaned
-
+    ip = None
     try:
         ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Also catch integer/hex/octal/shorthand IPv4 encodings (e.g. 2852039166, 0xa9fea9fe, 127.1)
+        import socket
+
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            ip = None
+
+    if ip is not None:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if str(ip) in _BLOCKED_METADATA_HOSTS:
+            raise HTTPException(status_code=400, detail=f"安全策略拦截：禁止将云元数据地址 ({host}) 配置为上游供应商")
         if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
             raise HTTPException(status_code=400, detail=f"安全策略拦截：禁止将链路本地或保留地址 ({host}) 配置为上游供应商")
-        if ip.is_loopback and adapter_type != "ollama":
+        if settings.omnigate_allow_private_upstream_urls:
+            return cleaned
+        if ip.is_loopback:
+            if adapter_type != "ollama":
+                raise HTTPException(
+                    status_code=400,
+                    detail="安全策略拦截：仅本地 Ollama 适配器默认允许 loopback 地址（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+                )
+        elif ip.is_private or ip.is_reserved or not ip.is_global:
             raise HTTPException(
                 status_code=400,
-                detail="安全策略拦截：仅本地 Ollama 适配器默认允许 loopback 地址（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+                detail=f"安全策略拦截：禁止将内网或保留地址 ({host}) 配置为上游供应商（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
             )
-    except ValueError:
-        # Hostname (not literal IP)
-        if host == "localhost" and adapter_type != "ollama":
-            raise HTTPException(
-                status_code=400,
-                detail="安全策略拦截：仅本地 Ollama 适配器默认允许 localhost（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
-            )
+    else:
+        # Hostname (not literal IP) — block localhost and *.localhost (RFC 6761) when private URLs are disallowed
+        if not settings.omnigate_allow_private_upstream_urls:
+            if (host == "localhost" or host.endswith(".localhost")) and adapter_type != "ollama":
+                raise HTTPException(
+                    status_code=400,
+                    detail="安全策略拦截：仅本地 Ollama 适配器默认允许 localhost（如需放开请设置 OMNIGATE_ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+                )
+        # B17/D9: Guard against DNS rebinding / wildcard DNS (e.g. 169.254.169.254.nip.io, 100.100.100.200.nip.io)
+        # Cloud metadata and link-local/unspecified/multicast targets are ALWAYS blocked even when private URLs are allowed.
+        # Allow 198.18.0.0/15 (RFC 2544) which is standard Fake-IP range for Clash/Mihomo/Surge TUN proxies.
+        import socket
+
+        _fake_ip_net = ipaddress.ip_network("198.18.0.0/15")
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr_str = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped is not None:
+                resolved_ip = resolved_ip.ipv4_mapped
+            if isinstance(resolved_ip, ipaddress.IPv4Address) and resolved_ip in _fake_ip_net:
+                continue
+            if str(resolved_ip) in _BLOCKED_METADATA_HOSTS or resolved_ip.is_link_local or resolved_ip.is_unspecified or resolved_ip.is_multicast:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：域名 {host} 解析到保留/元数据地址 ({resolved_ip})",
+                )
+            if settings.omnigate_allow_private_upstream_urls:
+                continue
+            if resolved_ip.is_loopback:
+                if adapter_type != "ollama":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"安全策略拦截：域名 {host} 解析到本地回环地址 ({resolved_ip})",
+                    )
+            elif resolved_ip.is_private or resolved_ip.is_reserved or not resolved_ip.is_global:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：域名 {host} 解析到内网或保留地址 ({resolved_ip})",
+                )
 
     return cleaned
+
+
+async def validate_upstream_base_url_async(url: str, adapter_type: str = "custom_openai") -> str:
+    """Async wrapper around validate_upstream_base_url so DNS resolution never blocks the event loop."""
+    return await asyncio.to_thread(validate_upstream_base_url, url, adapter_type)

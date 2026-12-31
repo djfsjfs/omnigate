@@ -19,6 +19,9 @@
   --og-accent-soft: #eef2ff;
   --og-accent-text: #4338ca;
   --og-accent-border: #c7d2fe;
+  --og-info-text: #0e7490;
+  --og-selection-bg: rgba(79, 70, 229, 0.24);
+  --og-selection-text: #1e1b4b;
   --og-success-soft: #ecfdf5;
   --og-success-text: #047857;
   --og-success-border: #a7f3d0;
@@ -54,6 +57,9 @@
   --og-accent-soft: rgba(99, 102, 241, 0.16);
   --og-accent-text: #a5b4fc;
   --og-accent-border: rgba(129, 140, 248, 0.36);
+  --og-info-text: #22d3ee;
+  --og-selection-bg: rgba(129, 140, 248, 0.38);
+  --og-selection-text: #ffffff;
   --og-success-soft: rgba(16, 185, 129, 0.14);
   --og-success-text: #6ee7b7;
   --og-success-border: rgba(52, 211, 153, 0.32);
@@ -84,12 +90,13 @@ code, pre, .font-mono {
 }
 
 ::selection {
-  background-color: var(--og-accent-soft);
-  color: var(--og-accent-text);
+  background-color: var(--og-selection-bg);
+  color: var(--og-selection-text);
 }
 
 input[type="checkbox"],
-input[type="radio"] {
+input[type="radio"],
+input[type="range"] {
   accent-color: var(--og-accent);
 }
 
@@ -113,6 +120,7 @@ input[type="radio"] {
   background-color: var(--og-scroll-thumb-hover);
 }
 
+@layer components {
 .og-page { background-color: var(--og-bg); color: var(--og-text); }
 .og-sidebar {
   background-color: var(--og-sidebar);
@@ -141,6 +149,25 @@ input[type="radio"] {
   border-color: var(--og-accent);
   box-shadow: 0 0 0 3px var(--og-accent-soft);
 }
+.og-input::placeholder {
+  color: var(--og-muted);
+  opacity: 0.72;
+}
+.og-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+[data-theme="dark"] input[type="datetime-local"]::-webkit-calendar-picker-indicator,
+[data-theme="dark"] input[type="time"]::-webkit-calendar-picker-indicator,
+[data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator {
+  opacity: 0.85;
+  cursor: pointer;
+}
+[data-theme="dark"] input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover,
+[data-theme="dark"] input[type="time"]::-webkit-calendar-picker-indicator:hover,
+[data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
+}
 .og-code {
   background-color: var(--og-code-bg);
   border-color: var(--og-border);
@@ -162,6 +189,13 @@ table thead th {
 }
 table tbody td {
   vertical-align: middle;
+}
+.og-table-sticky thead th {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background-color: var(--og-surface);
+  box-shadow: inset 0 -1px 0 var(--og-border);
 }
 
 .og-model-card {
@@ -457,6 +491,7 @@ button.og-badge-danger:active:not(:disabled) {
     radial-gradient(var(--og-border) 1px, transparent 1px);
   background-size: 100% 100%, 100% 100%, 24px 24px;
 }
+} /* end @layer components */
 
 /* Smooth entry animations */
 @keyframes ogSectionIn {
@@ -467,22 +502,19 @@ button.og-badge-danger:active:not(:disabled) {
   animation: ogSectionIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-@keyframes ogDrawerIn {
-  from { transform: translateX(100%); opacity: 0.85; }
-  to { transform: translateX(0); opacity: 1; }
-}
 .og-drawer-panel {
-  animation: ogDrawerIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   box-shadow: var(--og-shadow-elevated);
 }
 
-@keyframes ogModalIn {
-  from { transform: translateY(8px) scale(0.98); opacity: 0; }
-  to { transform: translateY(0) scale(1); opacity: 1; }
-}
 .og-modal-panel {
-  animation: ogModalIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   box-shadow: var(--og-shadow-elevated);
+}
+
+/* Unified accent segmented-control active pill (consistent contrast in light & dark mode) */
+.og-seg-active {
+  background-color: var(--og-accent);
+  color: #ffffff;
+  border-color: var(--og-accent);
 }
 
 @keyframes ogToastIn {
@@ -498,4 +530,139 @@ button.og-badge-danger:active:not(:disabled) {
 .og-skeleton {
   background-color: var(--og-surface);
   animation: ogShimmer 1.4s ease-in-out infinite;
+}
+
+/* Global top subtle loading progress bar */
+@keyframes ogTopProgress {
+  0% { transform: translateX(-100%); }
+  50% { transform: translateX(45%); }
+  100% { transform: translateX(190%); }
+}
+.og-top-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 60;
+  overflow: hidden;
+  pointer-events: none;
+  background-color: var(--og-accent-soft);
+}
+.og-top-progress::after {
+  content: "";
+  display: block;
+  width: 55%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--og-accent), #38bdf8, transparent);
+  animation: ogTopProgress 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Form error state & required marker */
+.og-input-error {
+  border-color: var(--og-danger-text) !important;
+  box-shadow: 0 0 0 2px var(--og-danger-soft);
+}
+.og-required {
+  color: var(--og-danger-text);
+  margin-left: 2px;
+}
+
+/* Horizontal scrollable nav edge fade affordance */
+.og-scroll-fade-x {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%);
+}
+@media (min-width: 768px) {
+  .og-scroll-fade-x.md\:no-fade {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+@media (min-width: 1024px) {
+  .og-scroll-fade-x.lg\:no-fade {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+
+/* Vue Transition enter/leave animations for modals, drawers & stacked toasts */
+.og-modal-enter-active,
+.og-modal-leave-active {
+  transition: opacity 0.16s ease;
+}
+.og-modal-enter-active .og-modal-panel,
+.og-modal-leave-active .og-modal-panel {
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.16s ease;
+}
+.og-modal-enter-from,
+.og-modal-leave-to {
+  opacity: 0;
+}
+.og-modal-enter-from .og-modal-panel,
+.og-modal-leave-to .og-modal-panel {
+  transform: translateY(8px) scale(0.98);
+  opacity: 0;
+}
+
+.og-drawer-enter-active,
+.og-drawer-leave-active {
+  transition: opacity 0.18s ease;
+}
+.og-drawer-enter-active .og-drawer-panel,
+.og-drawer-leave-active .og-drawer-panel {
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.og-drawer-enter-from,
+.og-drawer-leave-to {
+  opacity: 0;
+}
+.og-drawer-enter-from .og-drawer-panel,
+.og-drawer-leave-to .og-drawer-panel {
+  transform: translateX(100%);
+}
+
+.og-toast-list-enter-active,
+.og-toast-list-leave-active {
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.og-toast-list-enter-from {
+  opacity: 0;
+  transform: translateY(-8px) scale(0.96);
+}
+.og-toast-list-leave-to {
+  opacity: 0;
+  transform: translateX(16px) scale(0.96);
+}
+.og-toast-list-move {
+  transition: transform 0.2s ease;
+}
+
+@keyframes ogToastBar {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+.og-toast-bar {
+  transform-origin: left center;
+  animation: ogToastBar linear forwards;
+}
+
+/* Accessible keyboard focus rings */
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible,
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--og-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

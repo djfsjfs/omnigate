@@ -3,12 +3,25 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from app.core.http_client import get_http_client
-from app.core.security import decrypt_secret
+from app.core.security import decrypt_secret, validate_upstream_base_url_async
 from app.db.models import Provider, ProviderApiKey
+
+_BLOCKED_TRANSPORT_HEADERS = {
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+}
 
 
 def breaker_key_for_api_key(provider_name: str, key_label: str) -> str:
@@ -48,23 +61,61 @@ class BaseProviderAdapter:
 
     def build_headers(self, provider: Provider, api_key_str: str) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
+
+        def _set_header_ci(name: str, val: str) -> None:
+            clean_name = name.replace("\r", "").replace("\n", "").strip()
+            clean_val = val.replace("\r", "").replace("\n", "").strip()
+            if not clean_name:
+                return
+            nl = clean_name.lower()
+            if nl in _BLOCKED_TRANSPORT_HEADERS:
+                return
+            for existing in list(headers.keys()):
+                if existing.lower() == nl:
+                    del headers[existing]
+            headers[clean_name] = clean_val
+
+        for dk, dv in (self.preset.default_headers or {}).items():
+            if dk and dv is not None:
+                _set_header_ci(str(dk), str(dv))
         if api_key_str and api_key_str.strip():
-            headers["Authorization"] = f"Bearer {api_key_str.strip()}"
+            _set_header_ci("Authorization", f"Bearer {api_key_str.strip()}")
         try:
             extra = json.loads(provider.extra_headers_json or "{}")
             if isinstance(extra, dict):
                 for k, v in extra.items():
                     if k and v is not None:
-                        headers[str(k)] = str(v)
+                        _set_header_ci(str(k), str(v))
         except json.JSONDecodeError:
             pass
         return headers
 
+    @staticmethod
+    def normalize_base_url(raw_url: str) -> str:
+        raw = (raw_url or "").strip()
+        if not raw:
+            return ""
+        parts = urlsplit(raw)
+        path = (parts.path or "").rstrip("/")
+        for suffix in ("/chat/completions", "/embeddings", "/models"):
+            if path.lower().endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+        return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment)).rstrip("/")
+
+    def _append_endpoint(self, base_url: str, endpoint: str) -> str:
+        base = self.normalize_base_url(base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        new_path = (parts.path or "").rstrip("/") + endpoint
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
     def chat_endpoint(self, provider: Provider) -> str:
-        return provider.base_url.rstrip("/") + "/chat/completions"
+        return self._append_endpoint(provider.base_url, "/chat/completions")
 
     def models_endpoint(self, provider: Provider) -> str:
-        return provider.base_url.rstrip("/") + "/models"
+        return self._append_endpoint(provider.base_url, "/models")
+
+    def embeddings_endpoint(self, provider: Provider) -> str:
+        return self._append_endpoint(provider.base_url, "/embeddings")
 
     def is_mock_mode(self, provider: Provider) -> bool:
         return provider.adapter_type == "mock"
@@ -88,11 +139,17 @@ class BaseProviderAdapter:
         if not provider.base_url.strip():
             return False, "未配置 Base URL", []
 
+        try:
+            await validate_upstream_base_url_async(provider.base_url, provider.adapter_type)
+        except Exception as exc:
+            detail = getattr(exc, "detail", str(exc))
+            return False, str(detail), list(self.preset.suggested_models)
+
         use_key = key
         if use_key is None and provider.api_keys:
-            use_key = next((k for k in provider.api_keys if k.enabled and decrypt_secret(k.api_key).strip()), provider.api_keys[0])
+            use_key = next((k for k in provider.api_keys if k.enabled and decrypt_secret(k.api_key).strip()), None)
 
-        api_key_str = decrypt_secret(use_key.api_key).strip() if use_key else ""
+        api_key_str = decrypt_secret(use_key.api_key).strip() if (use_key and (key is not None or use_key.enabled)) else ""
         if self.preset.requires_api_key and not api_key_str:
             return False, "该供应商尚未填写任何有效 API Key，请先添加 Key 后再测试", list(self.preset.suggested_models)
 
@@ -106,17 +163,35 @@ class BaseProviderAdapter:
                     f"HTTP {resp.status_code}: {resp.text[:180]}",
                     list(self.preset.suggested_models),
                 )
-            data = resp.json()
-            raw_list = data.get("data") or data.get("models") or []
+            try:
+                data = resp.json()
+            except ValueError:
+                return (
+                    False,
+                    f"上游返回非 JSON 响应（HTTP {resp.status_code}）: {resp.text[:140]}",
+                    list(self.preset.suggested_models),
+                )
+            if isinstance(data, list):
+                raw_list = data
+            elif isinstance(data, dict):
+                raw_list = data.get("data") or data.get("models") or []
+            else:
+                raw_list = []
             discovered: list[str] = []
+            seen_ids: set[str] = set()
             for item in raw_list:
+                mid = ""
                 if isinstance(item, dict) and item.get("id"):
-                    discovered.append(str(item["id"]))
+                    mid = str(item["id"]).strip()
                 elif isinstance(item, dict) and item.get("name"):
-                    discovered.append(str(item["name"]))
-            if not discovered:
-                discovered = list(self.preset.suggested_models)
+                    mid = str(item["name"]).strip()
+                if mid and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    discovered.append(mid)
             key_hint = f"（使用 Key: {use_key.label}）" if use_key else ""
+            if not discovered:
+                fallback_models = list(self.preset.suggested_models)
+                return True, f"连通成功{key_hint}，但上游未返回模型目录（展示预设参考模型）", fallback_models[:50]
             return True, f"连通成功{key_hint}，拉取到 {len(discovered)} 个模型", discovered[:50]
         except Exception as exc:
             return False, f"连接失败: {exc}", list(self.preset.suggested_models)

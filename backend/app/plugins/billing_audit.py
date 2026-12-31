@@ -4,14 +4,37 @@ import json
 import time
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import case, select, update
 
+from app.core.adaptive_router import adaptive_router
 from app.core.alerts import alert_dispatcher
+from app.core.finops_reports import deduct_department_budget
 from app.core.metrics import metrics_collector
+from app.core.otel_exporter import otel_exporter
 from app.core.plugin_engine import BasePlugin, PluginContext
 from app.core.pricing import calculate_model_cost
+from app.core.quality_judge import quality_judge
+from app.core.replay_capture import replay_capture
 from app.core.security import mask_app_key
-from app.db.models import AuditLog, ProviderModel, VirtualKey
+from app.db.models import AuditLog, ProviderModel, ShadowCompareRecord, VirtualKey
+from app.plugins.end_user_quota import deduct_end_user_quota
+
+import weakref
+
+_SHADOW_SEMAPHORES: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+_SHADOW_TASKS: set[Any] = set()
+_MAX_SHADOW_TASKS = 32
+
+
+def _get_shadow_semaphore():
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    sem = _SHADOW_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(5)
+        _SHADOW_SEMAPHORES[loop] = sem
+    return sem
 
 
 class BillingAuditPlugin(BasePlugin):
@@ -55,9 +78,31 @@ class BillingAuditPlugin(BasePlugin):
         cost_summary = "¥0.000000"
         free_consumed = 0
 
-        if ctx.cache_hit or ctx.status_code != 200 or cand is None:
+        # Snapshot VirtualKey fields BEFORE any DB query/bulk SQL update so we never
+        # touch expired ORM attributes on an AsyncSession (avoids MissingGreenlet).
+        key_id = ctx.key_record.id if ctx.key_record is not None else None
+        key_name = ctx.key_record.name if ctx.key_record is not None else ""
+        key_budget_cny = float(ctx.key_record.budget_cny or 0.0) if ctx.key_record is not None else 0.0
+        key_prev_used_cny = float(ctx.key_record.used_cny or 0.0) if ctx.key_record is not None else 0.0
+        key_masked = (
+            (getattr(ctx.key_record, "key_masked", "") or "")
+            if ctx.key_record is not None
+            else ""
+        ) or mask_app_key(ctx.api_key)
+        key_department = (getattr(ctx.key_record, "department", "") if ctx.key_record is not None else "") or "默认部门"
+
+        has_billable_tokens = (ctx.prompt_tokens + ctx.completion_tokens) > 0
+        if ctx.cache_hit or cand is None or (ctx.status_code != 200 and not has_billable_tokens):
             ctx.cost_cny = 0.0
         else:
+            # Z11: Refresh free quota balance from DB (no_autoflush) to avoid stale snapshot over-granting
+            if ctx.db is not None and int(getattr(cand.provider_model, "free_quota_tokens", 0) or 0) > 0:
+                with ctx.db.no_autoflush:
+                    fresh_used = await ctx.db.scalar(
+                        select(ProviderModel.used_free_tokens).where(ProviderModel.id == cand.provider_model.id)
+                    )
+                if fresh_used is not None:
+                    cand.provider_model.used_free_tokens = int(fresh_used)
             breakdown = calculate_model_cost(
                 pm=cand.provider_model,
                 prompt_tokens=ctx.prompt_tokens,
@@ -72,35 +117,57 @@ class BillingAuditPlugin(BasePlugin):
         if ctx.db is None:
             return f"已计量：{cost_summary}"
 
-        # Deduct model free quota tokens if used
+        # Deduct model free quota tokens if used (clamped to free_quota_tokens to prevent concurrent overspend)
         if cand is not None and free_consumed > 0:
+            from sqlalchemy import case
+
             await ctx.db.execute(
                 update(ProviderModel)
                 .where(ProviderModel.id == cand.provider_model.id)
-                .values(used_free_tokens=ProviderModel.used_free_tokens + free_consumed)
+                .values(
+                    used_free_tokens=case(
+                        (
+                            ProviderModel.used_free_tokens + free_consumed > ProviderModel.free_quota_tokens,
+                            ProviderModel.free_quota_tokens,
+                        ),
+                        else_=ProviderModel.used_free_tokens + free_consumed,
+                    )
+                )
+                .execution_options(synchronize_session=False)
             )
 
-        # Deduct virtual key budget
-        if ctx.key_record is not None and ctx.cost_cny > 0:
+        is_shadow = bool(ctx.extra_params.get("_is_shadow"))
+
+        # Deduct virtual key budget, shared department budget pool (#5) & end-user quota (#6)
+        # Shadow requests are never billed against primary app/dept/user quotas.
+        if key_id is not None and ctx.cost_cny > 0 and not is_shadow:
             await ctx.db.execute(
                 update(VirtualKey)
-                .where(VirtualKey.id == ctx.key_record.id)
+                .where(VirtualKey.id == key_id)
                 .values(used_cny=VirtualKey.used_cny + ctx.cost_cny)
+                .execution_options(synchronize_session=False)
             )
+            await deduct_department_budget(ctx.db, key_department, ctx.cost_cny)
+            await deduct_end_user_quota(ctx.db, ctx.caller_user, ctx.cost_cny)
 
         def _extract_preview(content: Any) -> str:
             if isinstance(content, list):
                 return " ".join(
-                    str(part.get("text", "[媒体]")) if part.get("type") == "text" else f"[{part.get('type', 'media')}]"
+                    str(part.get("text", "[媒体]"))
+                    if part.get("type") in {"text", "input_text"}
+                    else f"[{part.get('type', 'media')}]"
                     for part in content
                     if isinstance(part, dict)
                 )
             return str(content or "")
 
-        first_user_msg = next(
-            (_extract_preview(m.get("content")) for m in ctx.original_messages if m.get("role") == "user"),
+        preview_src_msgs = ctx.messages if ctx.pii_hit else (ctx.original_messages or ctx.messages)
+        raw_first_user_msg = next(
+            (_extract_preview(m.get("content")) for m in preview_src_msgs if m.get("role") == "user"),
             "",
-        )[:220]
+        )
+        first_user_msg = replay_capture.sanitize_text(raw_first_user_msg)[:220]
+        sanitized_resp_preview = replay_capture.sanitize_text(ctx.raw_response_text or ctx.response_text or "")
 
         provider_label = (
             "response_cache 命中"
@@ -123,25 +190,41 @@ class BillingAuditPlugin(BasePlugin):
 
         log = AuditLog(
             request_id=ctx.request_id,
-            key_value=mask_app_key(ctx.api_key),
-            logical_model=ctx.logical_model,
-            provider_name=provider_label,
-            provider_key_label=key_label,
+            key_value=key_masked,
+            logical_model=(ctx.logical_model or "")[:120],
+            provider_name=(provider_label or "")[:100],
+            provider_key_label=(key_label or "")[:80],
             status_code=ctx.status_code,
-            tags=",".join(ctx.tags),
+            tags=",".join(ctx.tags)[:255],
             ttft_ms=ctx.ttft_ms,
             total_ms=ctx.total_ms,
             prompt_tokens=ctx.prompt_tokens,
             completion_tokens=ctx.completion_tokens,
+            cached_tokens=ctx.cached_tokens,
+            cache_write_tokens=ctx.cache_write_tokens,
+            free_tokens_consumed=free_consumed,
             cost_cny=ctx.cost_cny,
-            department=(getattr(ctx.key_record, "department", "") if ctx.key_record else "") or "默认部门",
+            department=key_department,
             caller_user=(ctx.caller_user or "")[:120],
             caller_trace_id=(ctx.caller_trace_id or "")[:120],
+            cost_tags=(ctx.cost_tags or "")[:255],
             prompt_preview=first_user_msg,
+            request_payload_json=replay_capture.build_snapshot_json(ctx) if not is_shadow else "",
             plugin_trace_json=json.dumps(trace_snapshot, ensure_ascii=False),
         )
         ctx.db.add(log)
         await ctx.db.commit()
+
+        # Feed adaptive EWMA latency & health router (#1) on success only; failures are recorded
+        # per-candidate in upstream.py / protocols.py (avoids double-counting and avoids blaming
+        # healthy upstreams for client 400/422/499 disconnects).
+        if cand is not None and not ctx.cache_hit and ctx.status_code == 200:
+            adaptive_router.record_outcome(
+                cand.provider_model.id,
+                float(ctx.ttft_ms or ctx.total_ms or 1),
+                True,
+                label=f"{cand.provider.name} / {cand.provider_model.model_name}",
+            )
 
         # Feed Prometheus metrics
         metrics_collector.record_request(
@@ -155,28 +238,47 @@ class BillingAuditPlugin(BasePlugin):
             cache_hit=ctx.cache_hit,
             fallback_triggered=ctx.fallback_triggered,
             blocked="blocked" in ctx.tags,
-            department=(getattr(ctx.key_record, "department", "") if ctx.key_record else "") or "默认部门",
+            department=key_department,
         )
 
-        # Fire non-blocking Webhook alerts for budget thresholds & security blocks
-        if ctx.key_record is not None and ctx.key_record.budget_cny > 0 and ctx.cost_cny > 0:
-            new_used = ctx.key_record.used_cny + ctx.cost_cny
-            ratio = new_used / ctx.key_record.budget_cny
+        # Export OpenTelemetry OTLP/HTTP trace span asynchronously (#8)
+        otel_exporter.export_async(ctx, provider_label)
+
+        # Optional online traffic quality sampling (#9) — skip shadow, embeddings & pure tool_calls responses
+        if (
+            not ctx.extra_params.get("_is_shadow")
+            and not ctx.extra_params.get("_skip_quality_eval")
+            and "embeddings" not in ctx.tags
+            and (ctx.response_text or not ctx.response_tool_calls)
+        ):
+            quality_judge.maybe_schedule(
+                request_id=ctx.request_id,
+                logical_model=ctx.logical_model,
+                provider_name=provider_label,
+                prompt=first_user_msg,
+                response=sanitized_resp_preview,
+                status_code=ctx.status_code,
+            )
+
+        # Fire non-blocking Webhook alerts for budget thresholds & security blocks (never for shadow traffic)
+        if not is_shadow and key_id is not None and key_budget_cny > 0 and ctx.cost_cny > 0:
+            new_used = key_prev_used_cny + ctx.cost_cny
+            ratio = new_used / key_budget_cny
             if ratio >= 1.0:
                 alert_dispatcher.fire_and_forget(
                     event="budget_exhausted",
-                    dedupe_key=f"app:{ctx.key_record.id}",
+                    dedupe_key=f"app:{key_id}",
                     severity="critical",
-                    title=f"应用「{ctx.key_record.name}」预算已耗尽",
-                    detail=f"累计消耗 ¥{new_used:.4f} / 上限 ¥{ctx.key_record.budget_cny:.2f}",
+                    title=f"应用「{key_name}」预算已耗尽",
+                    detail=f"累计消耗 ¥{new_used:.4f} / 上限 ¥{key_budget_cny:.2f}",
                 )
             elif ratio >= 0.8:
                 alert_dispatcher.fire_and_forget(
                     event="budget_warn",
-                    dedupe_key=f"app:{ctx.key_record.id}",
+                    dedupe_key=f"app:{key_id}",
                     severity="warning",
-                    title=f"应用「{ctx.key_record.name}」预算使用超 80%",
-                    detail=f"当前已用 ¥{new_used:.4f} / 上限 ¥{ctx.key_record.budget_cny:.2f}（{ratio * 100:.1f}%）",
+                    title=f"应用「{key_name}」预算使用超 80%",
+                    detail=f"当前已用 ¥{new_used:.4f} / 上限 ¥{key_budget_cny:.2f}（{ratio * 100:.1f}%）",
                 )
         if "blocked" in ctx.tags and ctx.status_code in {400, 403, 429}:
             alert_dispatcher.fire_and_forget(
@@ -187,37 +289,131 @@ class BillingAuditPlugin(BasePlugin):
                 detail=f"模型 {ctx.logical_model} · 错误码 {ctx.blocked_code} · {ctx.blocked_message}",
             )
 
-        # Fire async shadow traffic mirror if sampled by router_fallback
+        # Fire async shadow traffic mirror if sampled by router_fallback (#2)
         shadow_target = ctx.extra_params.pop("_shadow_target_model", None)
-        if shadow_target and ctx.status_code == 200 and not ctx.extra_params.get("_is_shadow"):
+        if shadow_target and ctx.status_code == 200 and not is_shadow and len(_SHADOW_TASKS) < _MAX_SHADOW_TASKS:
             import asyncio
             import copy
             from app.core.plugin_engine import PluginContext as _PC, plugin_manager as _pm
             from app.core.upstream import execute_non_stream_with_fallback as _exec_ns
             from app.db.database import AsyncSessionLocal as _ASL
 
+            primary_req_id = ctx.request_id
+            primary_model = ctx.logical_model
+            primary_ms = ctx.total_ms
+            primary_cost = float(ctx.cost_cny or 0.0)
+            primary_toks = int(ctx.prompt_tokens or 0) + int(ctx.completion_tokens or 0)
+            primary_resp = sanitized_resp_preview
+            primary_prompt = first_user_msg
+            shadow_msgs = copy.deepcopy(ctx.original_messages)
+            shadow_allowed_regions = str(ctx.extra_params.get("_allowed_regions") or "").strip()
+            shadow_extra_base = {
+                k: copy.deepcopy(v)
+                for k, v in (ctx.extra_params or {}).items()
+                if not str(k).startswith("_")
+            }
+
             async def _run_shadow() -> None:
-                try:
-                    async with _ASL() as sdb:
-                        s_ctx = _PC(
-                            api_key=ctx.api_key,
-                            logical_model=str(shadow_target),
-                            messages=copy.deepcopy(ctx.original_messages),
-                            stream=False,
-                            temperature=ctx.temperature,
-                            max_tokens=ctx.max_tokens,
-                            extra_params={"_is_shadow": True},
-                            db=sdb,
-                        )
-                        s_ctx.add_tag("shadow")
-                        await _pm.run_before_request(s_ctx)
-                        await _exec_ns(s_ctx)
-                        await _pm.run_after_response(s_ctx)
-                except Exception:
-                    pass
+                from app.plugins import auth_quota_plugin as _aqp
+
+                sem = _get_shadow_semaphore()
+                async with sem:
+                    s_ctx = None
+                    try:
+                        async with _ASL() as sdb:
+                            shadow_extra: dict[str, Any] = copy.deepcopy(shadow_extra_base)
+                            shadow_extra["_is_shadow"] = True
+                            if shadow_allowed_regions:
+                                shadow_extra["_allowed_regions"] = shadow_allowed_regions
+                            s_ctx = _PC(
+                                api_key=ctx.api_key,
+                                logical_model=str(shadow_target),
+                                messages=shadow_msgs,
+                                stream=False,
+                                temperature=ctx.temperature,
+                                max_tokens=ctx.max_tokens,
+                                extra_params=shadow_extra,
+                                internal_trusted=True,
+                                db=sdb,
+                            )
+                            s_ctx.add_tag("shadow")
+                            await _pm.run_before_request(s_ctx)
+                            await _exec_ns(s_ctx)
+                            await _pm.run_after_response(s_ctx)
+
+                            shadow_resp_safe = replay_capture.sanitize_text(
+                                s_ctx.raw_response_text or s_ctx.response_text or ""
+                            )
+                            p_score, _, _ = quality_judge._heuristic_score(primary_prompt, primary_resp)
+                            s_score, _, _ = quality_judge._heuristic_score(primary_prompt, shadow_resp_safe)
+                            sdb.add(
+                                ShadowCompareRecord(
+                                    primary_request_id=primary_req_id,
+                                    primary_model=primary_model,
+                                    shadow_model=str(shadow_target),
+                                    primary_ms=primary_ms,
+                                    shadow_ms=int(s_ctx.total_ms or 0),
+                                    primary_cost_cny=primary_cost,
+                                    shadow_cost_cny=float(s_ctx.cost_cny or 0.0),
+                                    primary_tokens=primary_toks,
+                                    shadow_tokens=int(s_ctx.prompt_tokens or 0) + int(s_ctx.completion_tokens or 0),
+                                    primary_score=p_score,
+                                    shadow_score=s_score,
+                                    shadow_status=int(s_ctx.status_code or 200),
+                                    prompt_preview=primary_prompt[:220],
+                                    primary_preview=primary_resp[:220],
+                                    shadow_preview=shadow_resp_safe[:220],
+                                )
+                            )
+                            await sdb.commit()
+                    except Exception as exc:
+                        err_status = int(getattr(exc, "status_code", 0) or 502)
+                        if s_ctx is not None:
+                            s_ctx.status_code = err_status
+                            try:
+                                await _pm.run_on_error(s_ctx, exc)
+                            except Exception:
+                                pass
+                            if not s_ctx._after_response_dispatched:
+                                try:
+                                    await _pm.run_after_response(s_ctx)
+                                except Exception:
+                                    pass
+                        try:
+                            async with _ASL() as err_db:
+                                p_score, _, _ = quality_judge._heuristic_score(primary_prompt, primary_resp)
+                                err_preview = replay_capture.sanitize_text(f"[影子执行失败] {exc}")[:220]
+                                err_db.add(
+                                    ShadowCompareRecord(
+                                        primary_request_id=primary_req_id,
+                                        primary_model=primary_model,
+                                        shadow_model=str(shadow_target),
+                                        primary_ms=primary_ms,
+                                        shadow_ms=int(getattr(s_ctx, "total_ms", 0) or 0),
+                                        primary_cost_cny=primary_cost,
+                                        shadow_cost_cny=float(getattr(s_ctx, "cost_cny", 0.0) or 0.0),
+                                        primary_tokens=primary_toks,
+                                        shadow_tokens=int(getattr(s_ctx, "prompt_tokens", 0) or 0)
+                                        + int(getattr(s_ctx, "completion_tokens", 0) or 0),
+                                        primary_score=p_score,
+                                        shadow_score=0.0,
+                                        shadow_status=err_status,
+                                        prompt_preview=primary_prompt[:220],
+                                        primary_preview=primary_resp[:220],
+                                        shadow_preview=err_preview,
+                                    )
+                                )
+                                await err_db.commit()
+                        except Exception:
+                            pass
+                    finally:
+                        if s_ctx is not None:
+                            _aqp.release_for_ctx(s_ctx)
 
             try:
-                asyncio.get_running_loop().create_task(_run_shadow())
+                task = asyncio.get_running_loop().create_task(_run_shadow())
+                _SHADOW_TASKS.add(task)
+                task.add_done_callback(_SHADOW_TASKS.discard)
             except RuntimeError:
                 pass
 

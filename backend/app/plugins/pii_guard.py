@@ -6,9 +6,11 @@ from typing import Any
 from app.core.plugin_engine import BasePlugin, PluginContext
 
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-EMAIL_RE = re.compile(r"[\w.\-+]+@[\w\-]+\.[\w.\-]+")
+EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?![A-Za-z0-9])")
 IDCARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
-SECRET_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b")
+SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?:sk-(?:proj-|ant-|omni-)?[A-Za-z0-9_\-]{12,}|AKIA[0-9A-Z]{16}|LTAI[0-9A-Za-z]{16,24}|AKID[0-9A-Za-z]{20,36}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{18,})(?![A-Za-z0-9_\-])"
+)
 
 
 class PiiGuardPlugin(BasePlugin):
@@ -66,14 +68,40 @@ class PiiGuardPlugin(BasePlugin):
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         counters = {"PHONE": 0, "EMAIL": 0, "ID_CARD": 0, "SECRET": 0}
         reverse_lookup: dict[str, str] = {}
+        existing_placeholders: set[str] = set()
+        _existing_ph_re = re.compile(r"\[(PHONE|EMAIL|ID_CARD|SECRET)_(\d+)\]")
+
+        def _scan_existing_placeholders(text: str) -> None:
+            for m in _existing_ph_re.finditer(text):
+                existing_placeholders.add(m.group(0))
+
+        for msg in ctx.messages:
+            content = msg.get("content")
+            if isinstance(content, str) and "[" in content:
+                _scan_existing_placeholders(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str) and "[" in part["text"]:
+                        _scan_existing_placeholders(part["text"])
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and "[" in fn["arguments"]:
+                            _scan_existing_placeholders(fn["arguments"])
 
         def make_replacer(label: str):
             def _replace(match: re.Match[str]) -> str:
                 raw = match.group(0)
                 if raw in reverse_lookup:
                     return reverse_lookup[raw]
-                counters[label] += 1
-                placeholder = f"[{label}_{counters[label]}]"
+                while True:
+                    counters[label] += 1
+                    placeholder = f"[{label}_{counters[label]}]"
+                    if placeholder not in existing_placeholders:
+                        break
+                existing_placeholders.add(placeholder)
                 reverse_lookup[raw] = placeholder
                 ctx.pii_map[placeholder] = raw
                 return placeholder
@@ -81,10 +109,10 @@ class PiiGuardPlugin(BasePlugin):
             return _replace
 
         rules: list[tuple[str, re.Pattern[str], str]] = [
-            ("mask_phone", PHONE_RE, "PHONE"),
+            ("mask_secret", SECRET_RE, "SECRET"),
             ("mask_email", EMAIL_RE, "EMAIL"),
             ("mask_idcard", IDCARD_RE, "ID_CARD"),
-            ("mask_secret", SECRET_RE, "SECRET"),
+            ("mask_phone", PHONE_RE, "PHONE"),
         ]
 
         def _mask_text(raw_text: str) -> str:
@@ -100,8 +128,19 @@ class PiiGuardPlugin(BasePlugin):
                 msg["content"] = _mask_text(content)
             elif isinstance(content, list):
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") in {"text", "input_text"}
+                        and isinstance(part.get("text"), str)
+                    ):
                         part["text"] = _mask_text(part["text"])
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            fn["arguments"] = _mask_text(fn["arguments"])
 
         if ctx.pii_map:
             ctx.pii_hit = True

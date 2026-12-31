@@ -53,7 +53,7 @@ class ComplianceKeywordGuardPlugin(BasePlugin):
     ]
 
     @staticmethod
-    def _extract_text(messages: list[dict[str, Any]]) -> str:
+    def _extract_text(messages: list[dict[str, Any]]) -> tuple[str, str]:
         parts: list[str] = []
         for msg in messages:
             content = msg.get("content")
@@ -61,26 +61,43 @@ class ComplianceKeywordGuardPlugin(BasePlugin):
                 parts.append(content)
             elif isinstance(content, list):
                 for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
+                    if isinstance(item, dict) and item.get("type") in {"text", "input_text"}:
                         txt = item.get("text")
                         if isinstance(txt, str):
                             parts.append(txt)
-        return "\n".join(parts)
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                            parts.append(fn["arguments"])
+            fn_call = msg.get("function_call")
+            if isinstance(fn_call, dict) and isinstance(fn_call.get("arguments"), str):
+                parts.append(fn_call["arguments"])
+        return "\n".join(parts), "".join(parts)
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        raw_keywords = config.get("keywords") or self.default_config["keywords"]
+        raw_keywords = (
+            config["keywords"]
+            if ("keywords" in config and config["keywords"] is not None)
+            else self.default_config["keywords"]
+        )
+        if isinstance(raw_keywords, str):
+            raw_keywords = [raw_keywords]
         keywords = [str(k).strip() for k in raw_keywords if str(k).strip()]
         if not keywords:
             return "未配置合规敏感词，跳过检查"
 
-        text = self._extract_text(ctx.messages)
+        text, compact_text = self._extract_text(ctx.original_messages or ctx.messages)
         case_sensitive = bool(config.get("case_sensitive", False))
         haystack = text if case_sensitive else text.lower()
+        compact_haystack = compact_text if case_sensitive else compact_text.lower()
 
         matched: list[str] = []
         for kw in keywords:
             needle = kw if case_sensitive else kw.lower()
-            if needle in haystack:
+            if needle in haystack or needle in compact_haystack:
                 matched.append(kw)
 
         if not matched:

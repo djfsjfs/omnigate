@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import csv
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -13,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import delete, desc, func, or_, select, text
+from sqlalchemy import case, delete, desc, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +24,7 @@ from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.concurrency import concurrency_limiter
+from app.core.config_snapshots import create_config_snapshot
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
@@ -29,6 +32,7 @@ from app.core.providers import breaker_key_for_api_key, provider_registry
 from app.core.rbac import (
     ALL_PERMISSION_CODES,
     PERMISSION_GROUPS,
+    RESERVED_SUPER_ROLE_CODES,
     build_menu_tree,
     build_user_sidebar_tree,
     expand_permissions,
@@ -36,14 +40,21 @@ from app.core.rbac import (
 )
 from app.core.security import (
     AuthPrincipal,
+    build_totp_uri,
+    clear_totp_replay_for_user,
     create_admin_token,
     decrypt_secret,
     encrypt_secret,
+    extract_client_ip,
+    generate_totp_secret,
     get_all_menus_and_perm_codes,
     get_current_principal,
+    hash_app_key,
     hash_password,
     is_encrypted_secret,
+    is_hashed_app_key,
     login_rate_limiter,
+    make_stored_app_key,
     mask_app_key,
     record_admin_audit,
     require_admin_auth,
@@ -52,29 +63,43 @@ from app.core.security import (
     resolve_principal_from_username,
     revoke_admin_token,
     validate_upstream_base_url,
+    validate_upstream_base_url_async,
     verify_admin_credentials,
     verify_admin_token,
+    verify_and_consume_totp_code,
     verify_password,
+    verify_totp_code,
 )
-from app.db.database import get_db
+from app.core.sunset_notifier import (
+    check_and_dispatch_model_sunsets,
+    collect_all_recipient_emails,
+    dispatch_model_sunset_notification,
+    load_smtp_config,
+    save_smtp_config,
+    send_email_via_smtp,
+)
+from app.db.database import engine, get_db
 from app.db.models import (
     AdminAuditLog,
     AdminUser,
     AlertWebhook,
     AppModelGrant,
     AuditLog,
+    InAppNotification,
     KeyPluginOverride,
     MenuItem,
+    NotificationRead,
     PluginConfig,
     PromptTemplate,
     Provider,
     ProviderApiKey,
     ProviderModel,
     Role,
+    RoutingRule,
     VirtualKey,
 )
 from app.plugins import rate_limit_plugin, response_cache_plugin, semantic_cache_plugin
-from app.plugins.auth_quota import maybe_reset_periodic_budget
+from app.plugins.auth_quota import _atomic_reset_periodic_budget, maybe_reset_periodic_budget
 from app.schemas.api_schemas import (
     AppGrantsUpdateRequest,
     BatchModelImportRequest,
@@ -88,6 +113,7 @@ from app.schemas.api_schemas import (
     ProviderApiKeyUpdateRequest,
     ProviderCreateRequest,
     ProviderUpdateRequest,
+    RotateKeyRequest,
     VirtualKeyCreateRequest,
     VirtualKeyUpdateRequest,
 )
@@ -99,11 +125,21 @@ router = APIRouter(prefix="/api", tags=["admin"], dependencies=[Depends(require_
 class AdminLoginRequest(BaseModel):
     username: str
     password: str
+    totp_code: str = ""
 
 
 class ChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str
+
+
+class TotpVerifyRequest(BaseModel):
+    code: str
+
+
+class TotpDisableRequest(BaseModel):
+    password: str
+    code: str = ""
 
 
 @auth_router.get("/status")
@@ -137,6 +173,8 @@ async def auth_status(
                 str(payload.get("role") or "super_admin"),
                 db,
                 is_env_root=(uname == settings.omnigate_admin_user),
+                token_version=payload.get("tv"),
+                require_token_version=True,
             )
             return {"auth_enabled": True, "authenticated": True, **p.to_dict()}
         except HTTPException:
@@ -150,15 +188,23 @@ async def admin_login(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = extract_client_ip(request) or "unknown"
     uname = body.username.strip()
     rate_key = f"{client_ip}:{uname.lower()}"
+    ip_rate_key = f"ip:{client_ip}"
     allowed, retry_after = login_rate_limiter.check_allowed(rate_key)
     if not allowed:
         raise HTTPException(
             status_code=429,
-            detail=f"登录失败次数过多，请在 {retry_after} 秒后重试",
+            detail=f"该账号登录失败次数过多，已触发安全锁定，请在 {retry_after} 秒后重试",
             headers={"Retry-After": str(retry_after)},
+        )
+    ip_allowed, ip_retry_after = login_rate_limiter.check_allowed(ip_rate_key, max_attempts=20)
+    if not ip_allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"当前来源 IP 登录失败过于频繁，请在 {ip_retry_after} 秒后重试",
+            headers={"Retry-After": str(ip_retry_after)},
         )
 
     role: str | None = None
@@ -169,26 +215,46 @@ async def admin_login(
             raise HTTPException(status_code=403, detail="该账号已被停用，请联系超级管理员")
         if verify_password(body.password, db_user.password_hash):
             role = db_user.role
-            db_user.last_login_at = datetime.now(timezone.utc)
-            await db.commit()
     elif verify_admin_credentials(uname, body.password):
         role = "super_admin"
         is_env_root = True
 
     if role is None:
         login_rate_limiter.record_failure(rate_key)
+        login_rate_limiter.record_failure(ip_rate_key, max_attempts=20)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    # R3 / B3: Verify TOTP MFA (fail-closed on decrypt error + replay-protected step consumption)
+    if db_user is not None and getattr(db_user, "totp_enabled", False):
+        secret_plain = decrypt_secret(getattr(db_user, "totp_secret_enc", ""))
+        if not secret_plain:
+            raise HTTPException(status_code=500, detail="双因素认证密钥解密失败，已拒绝登录，请联系超级管理员重置 MFA")
+        if not (body.totp_code or "").strip():
+            raise HTTPException(
+                status_code=401,
+                detail="MFA_REQUIRED",
+                headers={"X-OmniGate-MFA-Required": "true"},
+            )
+        if not verify_and_consume_totp_code(db_user.username, secret_plain, body.totp_code):
+            login_rate_limiter.record_failure(rate_key)
+            login_rate_limiter.record_failure(ip_rate_key, max_attempts=20)
+            raise HTTPException(status_code=401, detail="双因素认证 (TOTP) 验证码无效、已过期或已使用")
+
+    if db_user is not None:
+        db_user.last_login_at = datetime.now(timezone.utc)
+        await db.commit()
 
     login_rate_limiter.clear(rate_key)
     principal = await resolve_principal_from_username(uname, role, db, is_env_root=is_env_root)
-    token, expires_in = create_admin_token(uname, role=principal.role_code)
+    cur_tv = int(getattr(db_user, "token_version", 1) or 1) if db_user is not None else 1
+    token, expires_in = create_admin_token(uname, role=principal.role_code, token_version=cur_tv)
     await record_admin_audit(
         db,
         principal,
         action="auth.login",
         resource_type="auth",
         resource_name=uname,
-        detail=f"角色 {principal.role_name} 登录控制台",
+        detail=f"角色 {principal.role_name} 登录控制台" + (" (MFA)" if principal.totp_enabled else ""),
         request=request,
     )
     return {
@@ -197,6 +263,134 @@ async def admin_login(
         "expires_in": expires_in,
         **principal.to_dict(),
     }
+
+
+@auth_router.post("/totp/setup")
+async def setup_totp_mfa(
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.is_env_root or principal.user_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="环境变量内置根超管不支持直接绑定 TOTP，请在「权限中心」创建独立超管成员账号后开启 MFA",
+        )
+    u = await db.get(AdminUser, principal.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="当前用户不存在")
+    if u.totp_enabled and u.totp_secret_enc:
+        raise HTTPException(status_code=400, detail="当前账号已启用 TOTP MFA，如需更换请先关闭再重新绑定")
+    secret = generate_totp_secret()
+    u.totp_secret_enc = encrypt_secret(secret)
+    u.totp_enabled = False
+    await db.commit()
+    return {
+        "secret": secret,
+        "otpauth_uri": build_totp_uri(u.username, secret, issuer="OmniGate"),
+        "totp_enabled": False,
+    }
+
+
+@auth_router.post("/totp/enable")
+async def enable_totp_mfa(
+    body: TotpVerifyRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.is_env_root or principal.user_id is None:
+        raise HTTPException(status_code=400, detail="环境变量根超管不支持直接启用 TOTP MFA")
+    u = await db.get(AdminUser, principal.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="当前用户不存在")
+    secret = decrypt_secret(u.totp_secret_enc)
+    if not secret:
+        raise HTTPException(status_code=400, detail="请先点击生成 TOTP 密钥")
+    client_ip = extract_client_ip(request) or "unknown"
+    verify_rate_key = f"auth_verify:{client_ip}:{u.username.lower()}"
+    ip_rate_key = f"ip:{client_ip}"
+    allowed, retry_after = login_rate_limiter.check_allowed(verify_rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"安全验证失败次数过多，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not verify_and_consume_totp_code(u.username, secret, body.code):
+        login_rate_limiter.record_failure(verify_rate_key)
+        login_rate_limiter.record_failure(ip_rate_key)
+        raise HTTPException(status_code=400, detail="6 位动态验证码校验失败或已被使用，请等待新周期后重试")
+    login_rate_limiter.clear(verify_rate_key)
+    u.totp_enabled = True
+    u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
+    await db.commit()
+    new_token, expires_in = create_admin_token(u.username, role=principal.role_code, token_version=u.token_version)
+    await record_admin_audit(
+        db,
+        principal,
+        action="auth.totp_enable",
+        resource_type="user",
+        resource_name=u.username,
+        detail="启用 TOTP 双因素认证 (MFA)",
+        request=request,
+    )
+    return {"ok": True, "totp_enabled": True, "access_token": new_token, "expires_in": expires_in}
+
+
+@auth_router.post("/totp/disable")
+async def disable_totp_mfa(
+    body: TotpDisableRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.is_env_root or principal.user_id is None:
+        raise HTTPException(status_code=400, detail="环境变量根超管未绑定 TOTP MFA")
+    u = await db.get(AdminUser, principal.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="当前用户不存在")
+    client_ip = extract_client_ip(request) or "unknown"
+    verify_rate_key = f"auth_verify:{client_ip}:{u.username.lower()}"
+    ip_rate_key = f"ip:{client_ip}"
+    allowed, retry_after = login_rate_limiter.check_allowed(verify_rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"安全验证失败次数过多，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not verify_password(body.password, u.password_hash):
+        login_rate_limiter.record_failure(verify_rate_key)
+        login_rate_limiter.record_failure(ip_rate_key)
+        raise HTTPException(status_code=400, detail="登录密码不正确")
+    # B3: Require valid non-empty TOTP code when MFA is currently enabled (prevent password-only strip)
+    if u.totp_enabled:
+        secret = decrypt_secret(u.totp_secret_enc)
+        if not secret:
+            raise HTTPException(status_code=500, detail="TOTP 密钥异常，请联系超级管理员协助重置")
+        if not (body.code or "").strip():
+            raise HTTPException(status_code=400, detail="关闭双因素认证必须提供当前 6 位 TOTP 动态验证码")
+        if not verify_and_consume_totp_code(u.username, secret, body.code):
+            login_rate_limiter.record_failure(verify_rate_key)
+            login_rate_limiter.record_failure(ip_rate_key)
+            raise HTTPException(status_code=400, detail="TOTP 验证码不正确、已过期或已使用")
+    login_rate_limiter.clear(verify_rate_key)
+    u.totp_enabled = False
+    u.totp_secret_enc = ""
+    u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
+    clear_totp_replay_for_user(u.username)
+    await db.commit()
+    new_token, expires_in = create_admin_token(u.username, role=principal.role_code, token_version=u.token_version)
+    await record_admin_audit(
+        db,
+        principal,
+        action="auth.totp_disable",
+        resource_type="user",
+        resource_name=u.username,
+        detail="关闭 TOTP 双因素认证 (MFA)",
+        request=request,
+    )
+    return {"ok": True, "totp_enabled": False, "access_token": new_token, "expires_in": expires_in}
 
 
 @auth_router.get("/me")
@@ -242,35 +436,53 @@ async def change_own_password(
     principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if len(body.new_password) < 6:
-        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位")
+    if len(body.new_password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位且不能为空白字符")
+    if body.new_password == body.old_password:
+        raise HTTPException(status_code=400, detail="新密码不能与原密码相同")
     if principal.is_env_root:
         raise HTTPException(status_code=400, detail="环境变量根超管密码请通过 OMNIGATE_ADMIN_PASSWORD 修改，或创建独立超管成员账号")
     u = await db.get(AdminUser, principal.user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="当前用户不存在")
+    client_ip = extract_client_ip(request) or "unknown"
+    verify_rate_key = f"auth_verify:{client_ip}:{u.username.lower()}"
+    ip_rate_key = f"ip:{client_ip}"
+    allowed, retry_after = login_rate_limiter.check_allowed(verify_rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"安全验证失败次数过多，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not verify_password(body.old_password, u.password_hash):
+        login_rate_limiter.record_failure(verify_rate_key)
+        login_rate_limiter.record_failure(ip_rate_key)
         raise HTTPException(status_code=400, detail="原密码不正确")
+    login_rate_limiter.clear(verify_rate_key)
     u.password_hash = hash_password(body.new_password)
+    u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
     await db.commit()
+    new_token, expires_in = create_admin_token(u.username, role=principal.role_code, token_version=u.token_version)
     await record_admin_audit(
         db,
         principal,
         action="auth.change_password",
         resource_type="user",
         resource_name=u.username,
-        detail="用户自助修改登录密码",
+        detail="用户自助修改登录密码（历史会话已失效）",
         request=request,
     )
-    return {"ok": True}
+    return {"ok": True, "access_token": new_token, "expires_in": expires_in}
 
 
 # ==================== PLUGINS ====================
 
 
-@router.get("/plugins", dependencies=[Depends(require_perm("plugins:read"))])
+@router.get("/plugins")
 async def list_plugins(
     scope: str = Query(default="global"),
+    principal: AuthPrincipal = Depends(require_perm("plugins:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     await plugin_manager.sync_from_db(db)
@@ -282,8 +494,12 @@ async def list_plugins(
             except ValueError:
                 app_id = -1
             vk = await db.get(VirtualKey, app_id)
+            if vk is not None and not principal.can_access_app(vk):
+                raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权查看该应用的插件策略")
             key_scope = vk.key_value if vk else "__unknown__"
         else:
+            if not principal.is_super_admin and principal.data_scope != "all":
+                raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野可按 Key 检索插件策略")
             key_scope = scope
     resolved = plugin_manager.resolve_all(key_scope)
     return [
@@ -308,6 +524,83 @@ async def list_plugins(
     ]
 
 
+_CORE_PROTECTED_PLUGINS = frozenset({"auth_quota", "billing_audit"})
+_AUTH_QUOTA_PROTECTED_FLAGS = frozenset({"check_budget", "reject_disabled_key", "enforce_model_whitelist"})
+
+
+def _validate_plugin_update_payload(
+    plugin_name: str,
+    principal: AuthPrincipal,
+    *,
+    enabled: bool | None = None,
+    fail_mode: str | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if plugin_name in _CORE_PROTECTED_PLUGINS and not principal.is_super_admin:
+        if enabled is False:
+            raise HTTPException(status_code=403, detail=f"安全策略：仅超级管理员可全局停用核心插件 {plugin_name}")
+        if fail_mode == "open" and plugin_name == "auth_quota":
+            raise HTTPException(status_code=403, detail="安全策略：仅超级管理员可将 auth_quota 降级为 Fail-Open 模式")
+        if isinstance(config, dict) and plugin_name == "auth_quota":
+            for flag in _AUTH_QUOTA_PROTECTED_FLAGS:
+                if flag in config and config[flag] is False:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"安全策略：仅超级管理员可关闭核心鉴权插件开关 ({flag})",
+                    )
+    if fail_mode is not None and fail_mode not in {"closed", "open"}:
+        raise HTTPException(status_code=400, detail="fail_mode 仅支持 closed 或 open")
+    if config is None:
+        return None
+    if not isinstance(config, dict):
+        raise HTTPException(status_code=400, detail="插件 config 必须是 JSON 对象")
+    plugin_obj = plugin_manager._plugins.get(plugin_name)
+    schema = getattr(plugin_obj, "config_schema", None) or []
+    schema_by_key = {f["key"]: f for f in schema if isinstance(f, dict) and f.get("key")}
+    sanitized = dict(config)
+    for key, field in schema_by_key.items():
+        if key not in sanitized:
+            continue
+        val = sanitized[key]
+        ftype = field.get("type")
+        label = field.get("label") or key
+        if ftype == "boolean":
+            if not isinstance(val, bool):
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是布尔值")
+        elif ftype in {"integer", "number"}:
+            if isinstance(val, bool) or val is None or val == "":
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是有效数字")
+            try:
+                num = float(val)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是有效数字") from exc
+            if not math.isfinite(num):
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是有限数值")
+            if ftype == "integer":
+                num = int(round(num))
+            fmin = field.get("min")
+            fmax = field.get("max")
+            if fmin is not None and num < fmin:
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 不能小于 {fmin}")
+            if fmax is not None and num > fmax:
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 不能大于 {fmax}")
+            sanitized[key] = num
+        elif ftype == "select":
+            allowed_vals = {str(o.get("value")) for o in (field.get("options") or []) if isinstance(o, dict)}
+            if allowed_vals and str(val) not in allowed_vals:
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 取值不在允许范围内")
+            sanitized[key] = str(val)
+        elif ftype == "string_list":
+            if not isinstance(val, list):
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是字符串数组")
+            sanitized[key] = [str(x) for x in val]
+        elif ftype == "string":
+            if val is None or isinstance(val, (dict, list)):
+                raise HTTPException(status_code=400, detail=f"参数「{label}」({key}) 必须是字符串")
+            sanitized[key] = str(val)
+    return sanitized
+
+
 @router.patch("/plugins/{plugin_name}", dependencies=[Depends(require_perm("plugins:write"))])
 async def update_plugin(
     plugin_name: str,
@@ -316,21 +609,37 @@ async def update_plugin(
     principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改全局插件配置")
     row = await db.get(PluginConfig, plugin_name)
     if row is None:
         raise HTTPException(status_code=404, detail=f"插件不存在: {plugin_name}")
+    validated_config = _validate_plugin_update_payload(
+        plugin_name,
+        principal,
+        enabled=body.enabled,
+        fail_mode=body.fail_mode,
+        config=body.config,
+    )
 
     if body.enabled is not None:
         row.enabled = body.enabled
     if body.priority is not None:
         row.priority = body.priority
-    if body.fail_mode in {"closed", "open"}:
+    if body.fail_mode is not None:
         row.fail_mode = body.fail_mode
-    if body.config is not None:
-        row.config_json = json.dumps(body.config, ensure_ascii=False)
+    if validated_config is not None:
+        row.config_json = json.dumps(validated_config, ensure_ascii=False)
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    from app.core.config_snapshots import create_config_snapshot
+
+    await create_config_snapshot(
+        db,
+        actor_username=principal.username,
+        change_summary=f"更新插件配置：{plugin_name} (enabled={row.enabled})",
+    )
     await record_admin_audit(
         db,
         principal,
@@ -343,18 +652,49 @@ async def update_plugin(
     return {"ok": True, "name": plugin_name}
 
 
-@router.put("/plugins/{plugin_name}/override", dependencies=[Depends(require_perm("plugins:write"))])
+@router.put("/plugins/{plugin_name}/override")
 async def set_plugin_override(
     plugin_name: str,
     body: PluginOverrideRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("plugins:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    target_key_val = body.key_value
+    if await db.get(PluginConfig, plugin_name) is None:
+        raise HTTPException(status_code=404, detail=f"插件不存在: {plugin_name}")
+    if plugin_name in {"auth_quota", "billing_audit"} and body.enabled is False and not principal.is_super_admin:
+        raise HTTPException(status_code=403, detail="安全策略：禁止对单个应用关闭核心鉴权或计费审计插件")
+    target_key_val = (body.key_value or "").strip()
+    target_app_label = ""
     if body.app_id is not None:
         vk = await db.get(VirtualKey, body.app_id)
         if vk is None:
             raise HTTPException(status_code=404, detail="应用不存在")
+        if not principal.can_access_app(vk):
+            raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权修改该应用的插件策略")
         target_key_val = vk.key_value
+        target_app_label = vk.name
+    elif target_key_val:
+        if not is_hashed_app_key(target_key_val):
+            key_h = hash_app_key(target_key_val)
+            matched_vk = (
+                await db.execute(
+                    select(VirtualKey).where(
+                        or_(VirtualKey.key_hash == key_h, VirtualKey.key_value == f"sha256:{key_h}")
+                    )
+                )
+            ).scalar_one_or_none()
+        else:
+            matched_vk = (
+                await db.execute(select(VirtualKey).where(VirtualKey.key_value == target_key_val))
+            ).scalar_one_or_none()
+        if matched_vk is not None:
+            if not principal.can_access_app(matched_vk):
+                raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权修改该应用的插件策略")
+            target_key_val = matched_vk.key_value
+            target_app_label = matched_vk.name
+        elif not principal.is_super_admin and principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="权限不足：无权按原始 Key 设置插件覆盖")
     if not target_key_val:
         raise HTTPException(status_code=400, detail="缺少应用标识")
     result = await db.execute(
@@ -381,18 +721,36 @@ async def set_plugin_override(
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
-    return {"ok": True, "plugin_name": plugin_name, "key_value": body.key_value, "enabled": body.enabled}
+    await record_admin_audit(
+        db,
+        principal,
+        action="plugin.override",
+        resource_type="plugin",
+        resource_name=f"{plugin_name} ({target_app_label or body.app_id or 'custom'})",
+        detail=f"enabled={body.enabled}",
+        request=request,
+    )
+    return {"ok": True, "plugin_name": plugin_name, "app_id": body.app_id, "enabled": body.enabled}
 
 
-@router.post("/plugins/cache/clear", dependencies=[Depends(require_perm("plugins:write"))])
-async def clear_response_cache() -> dict[str, Any]:
+@router.post("/plugins/cache/clear")
+async def clear_response_cache(
+    principal: AuthPrincipal = Depends(require_perm("plugins:write")),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可清空全平台缓存")
     await response_cache_plugin.clear_async()
     semantic_cache_plugin.clear()
     return {"ok": True}
 
 
-@router.post("/plugins/reload", dependencies=[Depends(require_perm("plugins:write"))])
-async def reload_external_plugins(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.post("/plugins/reload")
+async def reload_external_plugins(
+    principal: AuthPrincipal = Depends(require_perm("plugins:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可热重载外部插件")
     result = load_external_plugins()
     await plugin_manager.sync_from_db(db)
     return {"ok": True, **result}
@@ -423,10 +781,22 @@ async def dry_run_plugins(
         api_key=key_val or "dry-run-preview",
         logical_model=body.model.strip() or "chat-smart",
         messages=messages,
+        extra_params={"_is_dry_run": True},
         db=db,
         key_record=vk,
     )
-    skip_mutating = {"auth_quota", "rate_limit", "response_cache", "semantic_cache"}
+    if vk is not None:
+        grants = list(getattr(vk, "model_grants", None) or [])
+        ctx.model_grant = next((g for g in grants if g.enabled and g.model_name == ctx.logical_model), None)
+    skip_mutating = {
+        "auth_quota",
+        "rate_limit",
+        "response_cache",
+        "semantic_cache",
+        "cost_anomaly_guard",
+        "end_user_quota",
+        "agent_loop_guard",
+    }
     active_pre = plugin_manager.resolve_active(key_val or None, phase="pre")
     original_model = ctx.logical_model
     blocked = False
@@ -442,7 +812,7 @@ async def dry_run_plugins(
             detail = await item.plugin.before_request(ctx, item.config)
             dur = max(0, int((time.monotonic() - t0) * 1000))
             if detail:
-                ctx.add_trace(item.plugin.name, "pre", item.priority, "ok", detail, dur)
+                ctx.add_trace(item.plugin.name, item.priority, "pre", "ok", detail, dur)
         except PluginBlockError as exc:
             dur = max(0, int((time.monotonic() - t0) * 1000))
             custom_code = str(item.config.get("custom_error_code") or "").strip()
@@ -451,19 +821,23 @@ async def dry_run_plugins(
             status_code = exc.status_code
             error_code = custom_code or exc.error_code
             error_message = custom_msg or exc.message
-            ctx.add_trace(item.plugin.name, "pre", item.priority, "error", f"拦截({status_code}): {error_message}", dur)
-            ctx.tags.add("blocked")
+            ctx.add_trace(item.plugin.name, item.priority, "pre", "error", f"拦截({status_code}): {error_message}", dur)
+            ctx.add_tag("blocked")
             break
         except Exception as exc:
             dur = max(0, int((time.monotonic() - t0) * 1000))
             if item.fail_mode == "closed":
+                final_code, final_msg = plugin_manager._resolve_custom_error(item, "plugin_runtime_error", str(exc))
                 blocked = True
                 status_code = 500
-                error_code = "plugin_runtime_error"
-                error_message = str(exc)
-                ctx.add_trace(item.plugin.name, "pre", item.priority, "error", f"异常阻断: {exc}", dur)
+                error_code = final_code
+                error_message = final_msg
+                ctx.blocked_code = final_code
+                ctx.blocked_message = final_msg
+                ctx.add_tag("blocked")
+                ctx.add_trace(item.plugin.name, item.priority, "pre", "error", f"异常阻断: {final_msg}", dur)
                 break
-            ctx.add_trace(item.plugin.name, "pre", item.priority, "warn", f"异常放行: {exc}", dur)
+            ctx.add_trace(item.plugin.name, item.priority, "pre", "warn", f"异常放行: {exc}", dur)
 
     routed_target = ""
     if ctx.route_candidates:
@@ -528,6 +902,7 @@ def _provider_to_dict(p: Provider) -> dict[str, Any]:
                 "api_key_masked": _mask_secret(plain_secret),
                 "encrypted": is_encrypted_secret(k.api_key),
                 "priority": k.priority,
+                "weight": max(1, int(getattr(k, "weight", 1) or 1)),
                 "enabled": k.enabled,
                 "ready": key_ready,
                 "circuit_state": circuit_breakers.get_status(bk),
@@ -547,6 +922,7 @@ def _provider_to_dict(p: Provider) -> dict[str, Any]:
         "requires_api_key": adapter.preset.requires_api_key,
         "extra_headers": extra_headers,
         "timeout_sec": p.timeout_sec,
+        "region_tag": (getattr(p, "region_tag", "") or "").strip(),
         "description": p.description,
         "enabled": p.enabled,
         "ready": provider_ready,
@@ -585,6 +961,18 @@ async def list_providers(db: AsyncSession = Depends(get_db)) -> list[dict[str, A
     return [_provider_to_dict(p) for p in result.scalars().all()]
 
 
+def _validate_extra_headers(hdrs: dict[str, str] | None) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for k, v in (hdrs or {}).items():
+        ks, vs = str(k).strip(), str(v)
+        if not ks:
+            continue
+        if "\r" in ks or "\n" in ks or "\r" in vs or "\n" in vs:
+            raise HTTPException(status_code=400, detail=f"自定义请求头 {ks} 包含非法换行符")
+        clean[ks] = vs
+    return clean
+
+
 @router.post("/providers", dependencies=[Depends(require_perm("providers:write"))])
 async def create_provider(
     body: ProviderCreateRequest,
@@ -592,15 +980,22 @@ async def create_provider(
     principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    pname = body.name.strip()
+    if not pname:
+        raise HTTPException(status_code=400, detail="供应商名称不能为空")
     adapter = provider_registry.get(body.adapter_type)
-    base_url = validate_upstream_base_url(body.base_url.strip() or adapter.preset.default_base_url, body.adapter_type)
+    base_url = await validate_upstream_base_url_async(
+        body.base_url.strip() or adapter.preset.default_base_url, body.adapter_type
+    )
+    clean_hdrs = _validate_extra_headers(body.extra_headers)
 
     p = Provider(
-        name=body.name.strip(),
+        name=pname,
         adapter_type=body.adapter_type,
         base_url=base_url,
-        extra_headers_json=json.dumps(body.extra_headers, ensure_ascii=False),
+        extra_headers_json=json.dumps(clean_hdrs, ensure_ascii=False),
         timeout_sec=body.timeout_sec,
+        region_tag=(body.region_tag or "").strip()[:32],
         description=body.description.strip() or adapter.preset.description,
         enabled=body.enabled,
     )
@@ -620,6 +1015,7 @@ async def create_provider(
                 label=k_in.label.strip(),
                 api_key=encrypt_secret(k_in.api_key),
                 priority=k_in.priority or idx,
+                weight=max(1, int(k_in.weight or 1)),
                 enabled=k_in.enabled,
             )
         )
@@ -640,22 +1036,55 @@ async def create_provider(
 async def update_provider(
     provider_id: int,
     body: ProviderUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, provider_id)
+    old_name = p.name
     data = body.model_dump(exclude_none=True)
-    if "base_url" in data:
+    if "name" in data and not str(data["name"]).strip():
+        raise HTTPException(status_code=400, detail="供应商名称不能为空")
+    origin_changed = False
+    if "base_url" in data or "adapter_type" in data:
+        from urllib.parse import urlsplit
+
         target_adapter = str(data.get("adapter_type") or p.adapter_type)
-        data["base_url"] = validate_upstream_base_url(str(data["base_url"]), target_adapter)
+        target_url = str(data["base_url"]) if "base_url" in data else (p.base_url or "")
+        validated_url = await validate_upstream_base_url_async(target_url, target_adapter)
+        if "base_url" in data:
+            old_p = urlsplit((p.base_url or "").strip())
+            new_p = urlsplit(validated_url)
+            if old_p.netloc and (old_p.scheme.lower(), old_p.netloc.lower()) != (new_p.scheme.lower(), new_p.netloc.lower()):
+                origin_changed = True
+            data["base_url"] = validated_url
     if "extra_headers" in data:
-        p.extra_headers_json = json.dumps(data.pop("extra_headers"), ensure_ascii=False)
+        p.extra_headers_json = json.dumps(_validate_extra_headers(data.pop("extra_headers")), ensure_ascii=False)
     for field, val in data.items():
         setattr(p, field, val.strip() if isinstance(val, str) else val)
+    # Prevent credential exfiltration by clearing stored upstream secrets whenever Base URL host/origin changes
+    if origin_changed:
+        p.avg_ttft_ms = 0
+        for pk in p.api_keys:
+            if pk.api_key:
+                pk.api_key = ""
+            pk.last_health_status = "unknown"
+            pk.last_health_latency_ms = 0
+            pk.last_checked_at = None
     try:
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(status_code=409, detail="供应商名称重复") from exc
+    if origin_changed:
+        circuit_breakers.remove_prefix(f"{p.name}::")
+        if p.name != old_name:
+            circuit_breakers.remove_prefix(f"{old_name}::")
+    elif p.name != old_name:
+        circuit_breakers.rename_prefix(f"{old_name}::", f"{p.name}::")
+    await record_admin_audit(
+        db, principal, action="provider.update", resource_type="provider", resource_name=p.name, request=request
+    )
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
@@ -672,6 +1101,7 @@ async def delete_provider(
     pname = p.name
     await db.delete(p)
     await db.commit()
+    circuit_breakers.remove_prefix(f"{pname}::")
     await record_admin_audit(
         db, principal, action="provider.delete", resource_type="provider", resource_name=pname, request=request
     )
@@ -697,11 +1127,17 @@ async def probe_all_providers_health(
     results: list[dict[str, Any]] = []
     healthy_count = 0
 
-    for p in providers:
+    import asyncio
+
+    async def _probe_one(p: Provider) -> tuple[Provider, ProviderApiKey | None, bool, int, dict[str, Any]]:
         adapter = provider_registry.get(p.adapter_type)
         ready_keys = [k for k in sorted(p.api_keys or [], key=lambda x: (x.priority, x.id)) if k.enabled and adapter.is_key_ready(p, k)]
         if adapter.preset.requires_api_key and not ready_keys:
-            results.append(
+            return (
+                p,
+                None,
+                False,
+                0,
                 {
                     "provider_id": p.id,
                     "provider_name": p.name,
@@ -709,21 +1145,17 @@ async def probe_all_providers_health(
                     "ok": False,
                     "latency_ms": 0,
                     "detail": "未配置有效 API Key，跳过探测",
-                }
+                },
             )
-            continue
         target_key = ready_keys[0] if ready_keys else None
         t0 = time.monotonic()
         ok, detail, models = await adapter.probe_and_fetch_models(p, target_key)
         latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-        p.avg_ttft_ms = latency_ms
-        if target_key is not None:
-            target_key.last_health_status = "ok" if ok else "error"
-            target_key.last_health_latency_ms = latency_ms
-            target_key.last_checked_at = now
-        if ok:
-            healthy_count += 1
-        results.append(
+        return (
+            p,
+            target_key,
+            ok,
+            latency_ms,
             {
                 "provider_id": p.id,
                 "provider_name": p.name,
@@ -733,8 +1165,34 @@ async def probe_all_providers_health(
                 "model_count": len(models),
                 "detail": detail,
                 "checked_at": now.isoformat(),
-            }
+            },
         )
+
+    probed = await asyncio.gather(*(_probe_one(p) for p in providers), return_exceptions=True)
+    for p_orig, res in zip(providers, probed):
+        if isinstance(res, Exception):
+            results.append(
+                {
+                    "provider_id": p_orig.id,
+                    "provider_name": p_orig.name,
+                    "key_label": "-",
+                    "ok": False,
+                    "latency_ms": 0,
+                    "detail": f"探测异常: {res}",
+                    "checked_at": now.isoformat(),
+                }
+            )
+            continue
+        p, target_key, ok, latency_ms, item = res
+        if ok and latency_ms > 0:
+            p.avg_ttft_ms = latency_ms
+        if target_key is not None:
+            target_key.last_health_status = "ok" if ok else "error"
+            target_key.last_health_latency_ms = latency_ms
+            target_key.last_checked_at = now
+        if ok:
+            healthy_count += 1
+        results.append(item)
 
     await db.commit()
     return {
@@ -752,12 +1210,22 @@ async def test_provider_connection(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, provider_id)
-    key_rec = next((k for k in p.api_keys if k.id == key_id), None) if key_id else (p.api_keys[0] if p.api_keys else None)
-    t0 = time.monotonic()
     adapter = provider_registry.get(p.adapter_type)
+    if key_id is not None:
+        key_rec = next((k for k in p.api_keys if k.id == key_id), None)
+        if key_rec is None:
+            raise HTTPException(status_code=404, detail="API Key 不存在")
+    else:
+        ready_keys = [
+            k for k in sorted(p.api_keys or [], key=lambda x: (x.priority, x.id))
+            if k.enabled and adapter.is_key_ready(p, k)
+        ]
+        key_rec = ready_keys[0] if ready_keys else (p.api_keys[0] if p.api_keys else None)
+    t0 = time.monotonic()
     ok, detail, models = await adapter.probe_and_fetch_models(p, key_rec)
     latency_ms = max(1, int((time.monotonic() - t0) * 1000))
-    p.avg_ttft_ms = latency_ms
+    if ok:
+        p.avg_ttft_ms = latency_ms
     if key_rec is not None:
         key_rec.last_health_status = "ok" if ok else "error"
         key_rec.last_health_latency_ms = latency_ms
@@ -772,18 +1240,24 @@ async def test_provider_connection(
     }
 
 
-@router.post("/providers/{provider_id}/keys", dependencies=[Depends(require_perm("providers:write"))])
+@router.post("/providers/{provider_id}/keys")
 async def add_provider_key(
     provider_id: int,
     body: ProviderApiKeyInput,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("providers:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await _load_provider_full(db, provider_id)
+    prov = await _load_provider_full(db, provider_id)
+    clean_label = body.label.strip()
+    if not clean_label or len(clean_label) > 80:
+        raise HTTPException(status_code=400, detail="API Key 标签不能为空且长度不能超过 80 字符")
     k = ProviderApiKey(
         provider_id=provider_id,
-        label=body.label.strip(),
+        label=clean_label,
         api_key=encrypt_secret(body.api_key),
         priority=body.priority,
+        weight=max(1, int(body.weight or 1)),
         enabled=body.enabled,
     )
     db.add(k)
@@ -791,52 +1265,110 @@ async def add_provider_key(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=f"该供应商下已存在同名 Key: {body.label}") from exc
+        raise HTTPException(status_code=409, detail=f"该供应商下已存在同名 Key: {clean_label}") from exc
+    await record_admin_audit(
+        db,
+        principal,
+        action="provider_key.create",
+        resource_type="provider_key",
+        resource_name=f"{prov.name}/{clean_label}",
+        detail=f"priority={k.priority}, weight={k.weight}, enabled={k.enabled}",
+        request=request,
+    )
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.patch("/providers/{provider_id}/keys/{key_id}", dependencies=[Depends(require_perm("providers:write"))])
+@router.patch("/providers/{provider_id}/keys/{key_id}")
 async def update_provider_key(
     provider_id: int,
     key_id: int,
     body: ProviderApiKeyUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("providers:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     k = await db.get(ProviderApiKey, key_id)
     if k is None or k.provider_id != provider_id:
         raise HTTPException(status_code=404, detail="API Key 不存在")
-    for field, val in body.model_dump(exclude_none=True).items():
+    prov = await db.get(Provider, provider_id)
+    old_label = k.label
+    updates = body.model_dump(exclude_none=True)
+    if "label" in updates:
+        clean_label = str(updates["label"]).strip()
+        if not clean_label or len(clean_label) > 80:
+            raise HTTPException(status_code=400, detail="API Key 标签不能为空且长度不能超过 80 字符")
+        updates["label"] = clean_label
+    key_rotated = "api_key" in updates
+    for field, val in updates.items():
         if field == "api_key":
             k.api_key = encrypt_secret(str(val))
         else:
             setattr(k, field, val.strip() if isinstance(val, str) else val)
+    if key_rotated:
+        k.last_health_status = "unknown"
+        k.last_health_latency_ms = 0
+        k.last_checked_at = None
     try:
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(status_code=409, detail="Key 标签名重复") from exc
+    if prov is not None and k.label != old_label:
+        circuit_breakers.rename(
+            breaker_key_for_api_key(prov.name, old_label),
+            breaker_key_for_api_key(prov.name, k.label),
+        )
+    if prov is not None and key_rotated:
+        circuit_breakers.force_close(breaker_key_for_api_key(prov.name, k.label))
+    await record_admin_audit(
+        db,
+        principal,
+        action="provider_key.update",
+        resource_type="provider_key",
+        resource_name=f"{prov.name if prov else provider_id}/{k.label}",
+        detail=f"fields={','.join(sorted(updates.keys()))}",
+        request=request,
+    )
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.delete("/providers/{provider_id}/keys/{key_id}", dependencies=[Depends(require_perm("providers:write"))])
+@router.delete("/providers/{provider_id}/keys/{key_id}")
 async def delete_provider_key(
     provider_id: int,
     key_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("providers:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     k = await db.get(ProviderApiKey, key_id)
     if k is None or k.provider_id != provider_id:
         raise HTTPException(status_code=404, detail="API Key 不存在")
+    prov = await db.get(Provider, provider_id)
+    old_label = k.label
+    await db.execute(update(ProviderModel).where(ProviderModel.bound_key_id == key_id).values(bound_key_id=None))
     await db.delete(k)
     await db.commit()
+    if prov is not None:
+        circuit_breakers.remove(breaker_key_for_api_key(prov.name, old_label))
+    await record_admin_audit(
+        db,
+        principal,
+        action="provider_key.delete",
+        resource_type="provider_key",
+        resource_name=f"{prov.name if prov else provider_id}/{old_label}",
+        detail=f"deleted key_id={key_id}",
+        request=request,
+    )
     return _provider_to_dict(await _load_provider_full(db, provider_id))
 
 
-@router.post("/providers/{provider_id}/keys/{key_id}/circuit", dependencies=[Depends(require_perm("providers:write"))])
+@router.post("/providers/{provider_id}/keys/{key_id}/circuit")
 async def toggle_provider_key_circuit(
     provider_id: int,
     key_id: int,
+    request: Request,
     action: str = Query(pattern="^(open|close)$"),
+    principal: AuthPrincipal = Depends(require_perm("providers:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     p = await _load_provider_full(db, provider_id)
@@ -848,6 +1380,15 @@ async def toggle_provider_key_circuit(
         circuit_breakers.force_open(bk)
     else:
         circuit_breakers.force_close(bk)
+    await record_admin_audit(
+        db,
+        principal,
+        action=f"provider_key.circuit.{action}",
+        resource_type="provider_key",
+        resource_name=f"{p.name}/{k.label}",
+        detail=f"manual circuit {action}",
+        request=request,
+    )
     return _provider_to_dict(p)
 
 
@@ -868,11 +1409,19 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
     elif not p.enabled:
         run_status = "供应商停用"
         routable = False
-    elif m.stop_on_free_exhausted and m.free_quota_tokens > 0 and m.used_free_tokens >= m.free_quota_tokens:
+    elif (
+        not getattr(m, "is_always_free", False)
+        and m.stop_on_free_exhausted
+        and m.free_quota_tokens > 0
+        and m.used_free_tokens >= m.free_quota_tokens
+    ):
         run_status = "免费额度耗尽"
         routable = False
     elif not adapter.preset.requires_api_key and not p.api_keys:
         run_status = "可调用(免Key)"
+        routable = True
+    elif bound_k is None and len(ready_keys) > 0:
+        run_status = "就绪"
         routable = True
     elif bound_k and bound_ready:
         run_status = "就绪"
@@ -890,8 +1439,11 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         caps = []
 
     off_peak_rules = parse_schedule_rules(m.off_peak_rules_json)
+    effective_off_peak_mode = m.off_peak_mode or "peak"
     if not off_peak_rules and m.off_peak_enabled:
         off_peak_rules = [{"days": [1, 2, 3, 4, 5, 6, 7], "start": m.off_peak_start, "end": m.off_peak_end}]
+        # Legacy off_peak_start/off_peak_end always describes an off-peak window directly (pricing.py:113)
+        effective_off_peak_mode = "off_peak"
 
     return {
         "id": m.id,
@@ -908,18 +1460,20 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "backup_key_count": backup_count,
         "priority": m.priority,
         "traffic_weight": int(getattr(m, "traffic_weight", 0) or 0),
+        "ttft_timeout_sec": int(getattr(m, "ttft_timeout_sec", 0) or 0),
         "price_in_per_1m": m.price_in_per_1m,
         "price_out_per_1m": m.price_out_per_1m,
         "price_cache_hit_per_1m": m.price_cache_hit_per_1m,
         "price_cache_write_per_1m": m.price_cache_write_per_1m,
         "discount_rate": m.discount_rate,
         "off_peak_enabled": m.off_peak_enabled,
-        "off_peak_mode": m.off_peak_mode or "peak",
+        "off_peak_mode": effective_off_peak_mode,
         "off_peak_rules": off_peak_rules,
         "off_peak_start": m.off_peak_start,
         "off_peak_end": m.off_peak_end,
         "off_peak_discount": m.off_peak_discount,
         "currently_off_peak": is_model_in_off_peak(m),
+        "is_always_free": bool(getattr(m, "is_always_free", False)),
         "free_quota_tokens": m.free_quota_tokens,
         "used_free_tokens": m.used_free_tokens,
         "stop_on_free_exhausted": m.stop_on_free_exhausted,
@@ -929,6 +1483,13 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "input_modalities": [x.strip() for x in (m.input_modalities or "text").split(",") if x.strip()],
         "output_modalities": [x.strip() for x in (m.output_modalities or "text").split(",") if x.strip()],
         "capabilities": caps if isinstance(caps, list) else [],
+        "sunset_at": m.sunset_at.isoformat() if getattr(m, "sunset_at", None) else None,
+        "sunset_notice_hours": int(getattr(m, "sunset_notice_hours", 24) or 24),
+        "sunset_notify_channels": (getattr(m, "sunset_notify_channels", None) or "both"),
+        "sunset_replacement_model": (getattr(m, "sunset_replacement_model", None) or ""),
+        "sunset_note": (getattr(m, "sunset_note", None) or ""),
+        "sunset_notified_at": m.sunset_notified_at.isoformat() if getattr(m, "sunset_notified_at", None) else None,
+        "sunset_auto_disable": bool(getattr(m, "sunset_auto_disable", False)),
         "enabled": m.enabled,
         "routable": routable,
         "run_status": run_status,
@@ -961,29 +1522,34 @@ async def create_managed_model(
     principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    mname = body.model_name.strip()
+    if not mname:
+        raise HTTPException(status_code=400, detail="对外模型名称不能为空")
     p = await _load_provider_full(db, body.provider_id)
     if body.bound_key_id is not None and not any(k.id == body.bound_key_id for k in p.api_keys):
         raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于该供应商")
 
     m = ProviderModel(
         provider_id=body.provider_id,
-        model_name=body.model_name.strip(),
-        upstream_model=(body.upstream_model or body.model_name).strip(),
+        model_name=mname,
+        upstream_model=(body.upstream_model or "").strip() or mname,
         bound_key_id=body.bound_key_id,
         fallback_to_backup_keys=body.fallback_to_backup_keys,
         priority=body.priority,
         traffic_weight=body.traffic_weight,
-        price_in_per_1m=body.price_in_per_1m,
-        price_out_per_1m=body.price_out_per_1m,
-        price_cache_hit_per_1m=body.price_cache_hit_per_1m,
-        price_cache_write_per_1m=body.price_cache_write_per_1m,
+        ttft_timeout_sec=body.ttft_timeout_sec,
+        price_in_per_1m=0.0 if body.is_always_free else body.price_in_per_1m,
+        price_out_per_1m=0.0 if body.is_always_free else body.price_out_per_1m,
+        price_cache_hit_per_1m=0.0 if body.is_always_free else body.price_cache_hit_per_1m,
+        price_cache_write_per_1m=0.0 if body.is_always_free else body.price_cache_write_per_1m,
         discount_rate=body.discount_rate,
-        off_peak_enabled=body.off_peak_enabled,
+        off_peak_enabled=False if body.is_always_free else body.off_peak_enabled,
         off_peak_mode=body.off_peak_mode,
         off_peak_rules_json=json.dumps([r.model_dump() for r in body.off_peak_rules], ensure_ascii=False),
         off_peak_start=body.off_peak_rules[0].start if body.off_peak_rules else body.off_peak_start,
         off_peak_end=body.off_peak_rules[0].end if body.off_peak_rules else body.off_peak_end,
         off_peak_discount=body.off_peak_discount,
+        is_always_free=body.is_always_free,
         free_quota_tokens=body.free_quota_tokens,
         stop_on_free_exhausted=body.stop_on_free_exhausted,
         context_length=body.context_length,
@@ -992,6 +1558,12 @@ async def create_managed_model(
         input_modalities=",".join(body.input_modalities),
         output_modalities=",".join(body.output_modalities),
         capabilities_json=json.dumps(body.capabilities, ensure_ascii=False),
+        sunset_at=_parse_optional_iso_dt(body.sunset_at),
+        sunset_notice_hours=body.sunset_notice_hours,
+        sunset_notify_channels=body.sunset_notify_channels,
+        sunset_replacement_model=(body.sunset_replacement_model or "").strip(),
+        sunset_note=(body.sunset_note or "").strip(),
+        sunset_auto_disable=body.sunset_auto_disable,
         enabled=body.enabled,
     )
     db.add(m)
@@ -1019,11 +1591,15 @@ async def create_managed_model(
 async def update_managed_model(
     model_id: int,
     body: ModelUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     m = await db.get(ProviderModel, model_id)
     if m is None:
         raise HTTPException(status_code=404, detail="模型不存在")
+    if body.model_name is not None and not body.model_name.strip():
+        raise HTTPException(status_code=400, detail="对外模型名称不能为空")
 
     target_provider_id = body.provider_id if body.provider_id is not None else m.provider_id
     p = await _load_provider_full(db, target_provider_id)
@@ -1052,6 +1628,31 @@ async def update_managed_model(
     if "capabilities" in data:
         m.capabilities_json = json.dumps(data.pop("capabilities"), ensure_ascii=False)
 
+    clear_sunset = data.pop("clear_sunset", False)
+    if clear_sunset:
+        m.sunset_at = None
+        m.sunset_notified_at = None
+        data.pop("sunset_at", None)
+    elif "sunset_at" in data:
+        new_sunset = _parse_optional_iso_dt(data.pop("sunset_at"))
+        cur_utc = (
+            m.sunset_at.replace(tzinfo=timezone.utc)
+            if (m.sunset_at is not None and m.sunset_at.tzinfo is None)
+            else (m.sunset_at.astimezone(timezone.utc) if m.sunset_at is not None else None)
+        )
+        new_utc = (
+            new_sunset.replace(tzinfo=timezone.utc)
+            if (new_sunset is not None and new_sunset.tzinfo is None)
+            else (new_sunset.astimezone(timezone.utc) if new_sunset is not None else None)
+        )
+        if new_utc != cur_utc:
+            m.sunset_at = new_sunset
+            m.sunset_notified_at = None
+    if "sunset_notice_hours" in data and data["sunset_notice_hours"] != m.sunset_notice_hours:
+        m.sunset_notified_at = None
+
+    if "upstream_model" in data and not str(data["upstream_model"]).strip():
+        raise HTTPException(status_code=400, detail="上游模型标识不能为空")
     for field, val in data.items():
         setattr(m, field, val.strip() if isinstance(val, str) else val)
 
@@ -1061,6 +1662,9 @@ async def update_managed_model(
         await db.rollback()
         raise HTTPException(status_code=409, detail="同一供应商下模型名称重复") from exc
 
+    await record_admin_audit(
+        db, principal, action="model.update", resource_type="model", resource_name=m.model_name, detail=f"id={model_id}", request=request
+    )
     result = await db.execute(
         select(ProviderModel)
         .options(
@@ -1101,22 +1705,29 @@ async def batch_import_models(
             ProviderModel(
                 provider_id=body.provider_id,
                 model_name=mname,
-                upstream_model=(item.upstream_model or mname).strip(),
+                upstream_model=(item.upstream_model or "").strip() or mname,
                 bound_key_id=body.bound_key_id,
                 fallback_to_backup_keys=body.fallback_to_backup_keys,
                 priority=1,
-                price_in_per_1m=item.price_in_per_1m,
-                price_out_per_1m=item.price_out_per_1m,
-                price_cache_hit_per_1m=item.price_cache_hit_per_1m,
+                is_always_free=item.is_always_free,
+                price_in_per_1m=0.0 if item.is_always_free else item.price_in_per_1m,
+                price_out_per_1m=0.0 if item.is_always_free else item.price_out_per_1m,
+                price_cache_hit_per_1m=0.0 if item.is_always_free else item.price_cache_hit_per_1m,
                 context_length=item.context_length,
-                max_input_tokens=item.context_length,
-                max_output_tokens=item.max_output_tokens,
+                max_input_tokens=min(item.max_input_tokens, item.context_length)
+                if item.max_input_tokens is not None
+                else item.context_length,
+                max_output_tokens=min(item.max_output_tokens, item.context_length),
                 enabled=True,
             )
         )
         created_names.append(mname)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="批量导入失败：存在并发重复模型名称") from exc
     if created_names:
         await record_admin_audit(
             db,
@@ -1150,7 +1761,12 @@ async def delete_managed_model(
 
 
 @router.get("/models-summary")
-async def list_models_summary(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+async def list_models_summary(
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    if not (principal.has_perm("models:read") or principal.has_perm("tester:use")):
+        raise HTTPException(status_code=403, detail="权限不足：需要 models:read 或 tester:use 权限")
     result = await db.execute(
         select(ProviderModel)
         .join(Provider, ProviderModel.provider_id == Provider.id)
@@ -1198,7 +1814,12 @@ def _mask_app_key(raw: str) -> str:
     return s[:8] + "••••" + s[-4:]
 
 
-def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any]:
+def _key_to_dict(
+    k: VirtualKey,
+    *,
+    include_plain: bool = False,
+    plain_key: str | None = None,
+) -> dict[str, Any]:
     cur_rpm, cur_tpm = rate_limit_plugin.get_usage(k.key_value)
     grants = []
     for g in (k.model_grants or []):
@@ -1221,11 +1842,22 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         if (g["rpm_limit_override"] is not None and g["rpm_limit_override"] > 0)
         or (g["tpm_limit_override"] is not None and g["tpm_limit_override"] > 0)
     )
+    masked_val = (getattr(k, "key_masked", "") or "").strip() or _mask_app_key(k.key_value)
+    sec_hash = (getattr(k, "secondary_key_hash", "") or "").strip()
+    sec_exp = getattr(k, "secondary_key_expires_at", None)
+    sec_active = False
+    if sec_hash and sec_exp is not None:
+        exp_utc = sec_exp.replace(tzinfo=timezone.utc) if sec_exp.tzinfo is None else sec_exp.astimezone(timezone.utc)
+        sec_active = exp_utc > datetime.now(timezone.utc)
     data: dict[str, Any] = {
         "id": k.id,
-        "key_masked": _mask_app_key(k.key_value),
+        "key_masked": masked_val,
+        "has_secondary_key": sec_active,
+        "secondary_key_masked": (getattr(k, "secondary_key_masked", "") or "") if sec_active else "",
+        "secondary_key_expires_at": sec_exp.isoformat() if (sec_active and sec_exp is not None) else None,
         "name": k.name,
         "allowed_models": k.allowed_models,
+        "allowed_regions": (getattr(k, "allowed_regions", "") or "").strip(),
         "model_access_mode": k.model_access_mode or "all",
         "model_grants": grants,
         "granted_model_count": len(enabled_grants),
@@ -1236,6 +1868,8 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         "current_tpm": cur_tpm,
         "budget_cny": k.budget_cny,
         "used_cny": round(k.used_cny, 6),
+        "soft_budget_pct": int(getattr(k, "soft_budget_pct", 0) or 0),
+        "downgrade_model": (getattr(k, "downgrade_model", "") or "").strip(),
         "budget_period": getattr(k, "budget_period", None) or "total",
         "budget_reset_at": k.budget_reset_at.isoformat() if getattr(k, "budget_reset_at", None) else None,
         "department": getattr(k, "department", None) or "默认部门",
@@ -1248,9 +1882,9 @@ def _key_to_dict(k: VirtualKey, *, include_plain: bool = False) -> dict[str, Any
         "owner_user_id": k.owner_user_id,
         "created_at": k.created_at.isoformat() if k.created_at else None,
     }
-    if include_plain:
-        data["plain_key"] = k.key_value
-        data["key_value"] = k.key_value
+    if include_plain and plain_key:
+        data["plain_key"] = plain_key
+        data["key_value"] = plain_key
     return data
 
 
@@ -1278,13 +1912,13 @@ async def list_keys(
         .order_by(desc(VirtualKey.id))
     )
     all_keys = list(result.scalars().all())
+    items = [k for k in all_keys if principal.can_access_app(k)]
     any_reset = False
-    for k in all_keys:
-        if maybe_reset_periodic_budget(k):
+    for k in items:
+        if await _atomic_reset_periodic_budget(db, VirtualKey, k):
             any_reset = True
     if any_reset:
         await db.commit()
-    items = [k for k in all_keys if principal.can_access_app(k)]
     return [_key_to_dict(k, include_plain=False) for k in items]
 
 
@@ -1298,7 +1932,26 @@ def _parse_optional_iso_dt(raw: str | None) -> datetime | None:
         raise HTTPException(status_code=400, detail=f"无效的时间格式（需 ISO-8601）：{raw}") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+    return dt.astimezone(timezone.utc)
+
+
+def _validate_ip_whitelist_spec(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    import ipaddress
+
+    for entry in [e.strip() for e in cleaned.replace("\n", ",").split(",") if e.strip()]:
+        if entry == "*":
+            continue
+        try:
+            if "/" in entry:
+                ipaddress.ip_network(entry, strict=False)
+            else:
+                ipaddress.ip_address(entry)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"IP 白名单格式不合法：{entry}") from exc
+    return cleaned
 
 
 @router.post("/keys")
@@ -1308,23 +1961,70 @@ async def create_key(
     principal: AuthPrincipal = Depends(require_perm("apps:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    app_name = body.name.strip()
+    if not app_name:
+        raise HTTPException(status_code=400, detail="应用名称不能为空")
+    eff_allowed_models = body.allowed_models
+    eff_access_mode = body.model_access_mode
+    eff_rpm = body.rpm_limit
+    eff_tpm = body.tpm_limit
+    eff_max_conc = body.max_concurrency
+    if not principal.is_super_admin and principal.data_scope != "all":
+        if body.budget_cny > 100.0:
+            raise HTTPException(
+                status_code=403,
+                detail="安全策略：非全局管理员新建应用初始预算不可超过 ¥100，如需更高额度请提交自助提额审批单",
+            )
+        if body.budget_period != "total":
+            raise HTTPException(status_code=403, detail="安全策略：非全局管理员新建应用仅支持总限额 (total) 预算模式")
+        if body.department and body.department.strip() and body.department.strip() != "默认部门":
+            raise HTTPException(status_code=403, detail="安全策略：非全局管理员不可指定其他部门归属")
+        if (body.allowed_regions or "").strip() or body.soft_budget_pct > 0 or (body.downgrade_model or "").strip():
+            raise HTTPException(status_code=403, detail="安全策略：非全局管理员不可直接配置区域合规或预算软降级策略")
+        if principal.user_id is not None:
+            owned_cnt = int(
+                (
+                    await db.scalar(
+                        select(func.count(VirtualKey.id)).where(
+                            VirtualKey.owner_user_id == principal.user_id,
+                            VirtualKey.active.is_(True),
+                        )
+                    )
+                )
+                or 0
+            )
+            if owned_cnt >= 20:
+                raise HTTPException(status_code=403, detail="安全策略：单个非全局成员最多可创建 20 个活跃应用")
+        # Z4: Force restricted model access & bounded rate/concurrency quotas for non-global creators
+        eff_access_mode = "restricted"
+        eff_allowed_models = ""
+        eff_rpm = body.rpm_limit if 1 <= body.rpm_limit <= 120 else 60
+        eff_tpm = body.tpm_limit if 1 <= body.tpm_limit <= 200000 else 100000
+        eff_max_conc = body.max_concurrency if 1 <= body.max_concurrency <= 20 else 10
+    valid_ip_wl = _validate_ip_whitelist_spec(body.ip_whitelist)
     key_val = f"sk-omni-{secrets.token_hex(6)}"
+    stored_val, key_hash, key_masked = make_stored_app_key(key_val)
     k = VirtualKey(
-        key_value=key_val,
-        name=body.name,
-        allowed_models=body.allowed_models,
-        model_access_mode=body.model_access_mode,
-        rpm_limit=body.rpm_limit,
-        tpm_limit=body.tpm_limit,
+        key_value=stored_val,
+        key_hash=key_hash,
+        key_masked=key_masked,
+        name=app_name,
+        allowed_models=eff_allowed_models,
+        allowed_regions=(body.allowed_regions or "").strip()[:255],
+        model_access_mode=eff_access_mode,
+        rpm_limit=eff_rpm,
+        tpm_limit=eff_tpm,
         budget_cny=body.budget_cny,
         used_cny=0.0,
+        soft_budget_pct=body.soft_budget_pct,
+        downgrade_model=(body.downgrade_model or "").strip()[:120],
         budget_period=body.budget_period,
         budget_reset_at=datetime.now(timezone.utc),
         department=(body.department or "默认部门").strip() or "默认部门",
-        owner_email=(body.owner_email or "").strip(),
-        max_concurrency=body.max_concurrency,
+        owner_email=_validate_optional_email(body.owner_email),
+        max_concurrency=eff_max_conc,
         expires_at=_parse_optional_iso_dt(body.expires_at),
-        ip_whitelist=(body.ip_whitelist or "").strip(),
+        ip_whitelist=valid_ip_wl,
         active=True,
         owner_user_id=principal.user_id,
     )
@@ -1339,7 +2039,7 @@ async def create_key(
         detail=f"dept={k.department}, budget=¥{k.budget_cny} ({k.budget_period}), max_conc={k.max_concurrency}",
         request=request,
     )
-    return _key_to_dict(await _load_key_full(db, k.id), include_plain=True)
+    return _key_to_dict(await _load_key_full(db, k.id), include_plain=True, plain_key=key_val)
 
 
 @router.patch("/keys/{key_id}")
@@ -1354,6 +2054,50 @@ async def update_key(
     if not principal.can_access_app(k):
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
     data = body.model_dump(exclude_none=True)
+    if not principal.is_super_admin and principal.data_scope != "all":
+        restricted_fields = {
+            "budget_cny",
+            "budget_period",
+            "soft_budget_pct",
+            "downgrade_model",
+            "allowed_regions",
+            "department",
+            "rpm_limit",
+            "tpm_limit",
+            "max_concurrency",
+            "model_access_mode",
+            "allowed_models",
+        }
+        attempted = sorted(restricted_fields & set(data.keys()))
+        if attempted:
+            raise HTTPException(
+                status_code=403,
+                detail=f"安全策略：普通开发者不可直接修改配额/预算/部门字段（{', '.join(attempted)}），请通过自助审批单提交提额申请",
+            )
+        # B13: Non-global developers cannot re-enable suspended apps, clear/extend admin-set expiry, or clear/weaken IP whitelist
+        if data.get("active") is True and not k.active:
+            raise HTTPException(status_code=403, detail="安全策略：应用已被管理员停用，普通开发者不可自行重新启用")
+        if data.get("clear_expires_at") and k.expires_at is not None:
+            raise HTTPException(status_code=403, detail="安全策略：普通开发者不可清除管理员设置的应用过期时间")
+        if "expires_at" in data and k.expires_at is not None:
+            req_exp = _parse_optional_iso_dt(data["expires_at"])
+            cur_exp = k.expires_at if k.expires_at.tzinfo else k.expires_at.replace(tzinfo=timezone.utc)
+            if req_exp is None or req_exp > cur_exp:
+                raise HTTPException(status_code=403, detail="安全策略：普通开发者不可延长应用过期时间")
+        if "ip_whitelist" in data and (k.ip_whitelist or "").strip():
+            if str(data["ip_whitelist"]).strip() != (k.ip_whitelist or "").strip():
+                raise HTTPException(
+                    status_code=403,
+                    detail="安全策略：普通开发者不可修改或放宽管理员已设置的 IP 白名单",
+                )
+    if "name" in data and not str(data["name"]).strip():
+        raise HTTPException(status_code=400, detail="应用名称不能为空")
+    if "owner_email" in data:
+        data["owner_email"] = _validate_optional_email(str(data["owner_email"]))
+    if "ip_whitelist" in data:
+        data["ip_whitelist"] = _validate_ip_whitelist_spec(str(data["ip_whitelist"]))
+    if "budget_period" in data and data["budget_period"] != k.budget_period:
+        k.budget_reset_at = datetime.now(timezone.utc)
     clear_exp = data.pop("clear_expires_at", False)
     if clear_exp:
         k.expires_at = None
@@ -1377,6 +2121,11 @@ async def update_app_grants(
     principal: AuthPrincipal = Depends(require_perm("apps:grant")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(
+            status_code=403,
+            detail="安全策略：非全局管理员不可直接修改应用模型白名单或单模型限流，请通过自助审批单提交申请",
+        )
     k = await _load_key_full(db, key_id)
     if not principal.can_access_app(k):
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许授权自己负责的应用")
@@ -1408,6 +2157,15 @@ async def update_app_grants(
 
     k.allowed_models = "*" if body.model_access_mode == "all" else (",".join(granted_names) if granted_names else "")
     await db.commit()
+    await record_admin_audit(
+        db,
+        principal,
+        action="app.update_grants",
+        resource_type="app",
+        resource_name=k.name,
+        detail=f"mode={body.model_access_mode}, granted={len(granted_names)}",
+        request=request,
+    )
     return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
 
 
@@ -1415,26 +2173,123 @@ async def update_app_grants(
 async def rotate_key(
     key_id: int,
     request: Request,
+    body: RotateKeyRequest | None = None,
     principal: AuthPrincipal = Depends(require_perm("apps:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     k = await _load_key_full(db, key_id)
     if not principal.can_access_app(k):
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许重置自己负责的应用 Key")
+    grace_hours = int(body.grace_hours) if body is not None else 0
     old_val = k.key_value
+    old_hash = (getattr(k, "key_hash", "") or "").strip() or (
+        old_val.split(":", 1)[1] if is_hashed_app_key(old_val) else hash_app_key(old_val)
+    )
+    old_masked = getattr(k, "key_masked", None) or _mask_app_key(old_val)
+    old_audit_keys = {x for x in {old_val, old_masked, mask_app_key(old_val), _mask_app_key(old_val)} if x}
     new_val = f"sk-omni-{secrets.token_hex(6)}"
-    k.key_value = new_val
+    stored_val, key_hash, key_masked = make_stored_app_key(new_val)
+    k.key_value = stored_val
+    k.key_hash = key_hash
+    k.key_masked = key_masked
+    if grace_hours > 0:
+        k.secondary_key_hash = old_hash
+        k.secondary_key_masked = old_masked
+        k.secondary_key_expires_at = datetime.now(timezone.utc) + timedelta(hours=grace_hours)
+    else:
+        k.secondary_key_hash = ""
+        k.secondary_key_masked = ""
+        k.secondary_key_expires_at = None
     overrides = (
         await db.execute(select(KeyPluginOverride).where(KeyPluginOverride.key_value == old_val))
     ).scalars().all()
     for ov in overrides:
-        ov.key_value = new_val
+        ov.key_value = stored_val
+    if old_audit_keys:
+        await db.execute(
+            update(AuditLog).where(AuditLog.key_value.in_(old_audit_keys)).values(key_value=key_masked)
+        )
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    detail_msg = f"平滑轮换应用 Key（旧 Key 宽限期 {grace_hours} 小时）" if grace_hours > 0 else "立即重置应用 App Key"
     await record_admin_audit(
-        db, principal, action="app.rotate_key", resource_type="app", resource_name=k.name, detail="重置应用 App Key", request=request
+        db, principal, action="app.rotate_key", resource_type="app", resource_name=k.name, detail=detail_msg, request=request
     )
-    return _key_to_dict(await _load_key_full(db, key_id), include_plain=True)
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=True, plain_key=new_val)
+
+
+@router.post("/keys/{key_id}/revoke-secondary")
+async def revoke_secondary_key(
+    key_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
+    k.secondary_key_hash = ""
+    k.secondary_key_masked = ""
+    k.secondary_key_expires_at = None
+    await db.commit()
+    await record_admin_audit(
+        db,
+        principal,
+        action="app.revoke_secondary_key",
+        resource_type="app",
+        resource_name=k.name,
+        detail="提前吊销宽限期旧 App Key",
+        request=request,
+    )
+    return _key_to_dict(await _load_key_full(db, key_id), include_plain=False)
+
+
+@router.delete("/keys/{key_id}")
+async def delete_key(
+    key_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    k = await _load_key_full(db, key_id)
+    if not principal.can_access_app(k):
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许删除自己负责的应用")
+    app_name = k.name
+    old_val = k.key_value
+    from app.db.models import ApprovalRequest, McpServer, RoutingRule
+
+    await db.execute(delete(KeyPluginOverride).where(KeyPluginOverride.key_value == old_val))
+    await db.execute(delete(PromptTemplate).where(PromptTemplate.target_scope == f"app:{key_id}"))
+    await db.execute(delete(RoutingRule).where(RoutingRule.match_app_id == key_id))
+    await db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.app_id == key_id, ApprovalRequest.status == "pending")
+        .values(status="rejected", review_note="关联应用已删除")
+    )
+    for u_row in (await db.execute(select(AdminUser))).scalars().all():
+        ids = _safe_json_loads(u_row.allowed_app_ids_json, [])
+        if isinstance(ids, list) and key_id in ids:
+            u_row.allowed_app_ids_json = json.dumps([x for x in ids if x != key_id])
+    for m_row in (await db.execute(select(McpServer))).scalars().all():
+        ids = _safe_json_loads(m_row.allowed_app_ids_json, [])
+        if isinstance(ids, list) and key_id in ids:
+            m_row.allowed_app_ids_json = json.dumps([x for x in ids if x != key_id])
+    await db.delete(k)
+    await db.commit()
+    from app.plugins import cost_anomaly_guard_plugin
+
+    cost_anomaly_guard_plugin.unfreeze(key_id)
+    await plugin_manager.sync_from_db(db)
+    await record_admin_audit(
+        db,
+        principal,
+        action="app.delete",
+        resource_type="app",
+        resource_name=app_name,
+        detail=f"删除应用 id={key_id}（历史审计日志已脱敏保留）",
+        request=request,
+    )
+    return {"ok": True, "id": key_id, "name": app_name}
 
 
 @router.post("/keys/{key_id}/reset-budget")
@@ -1444,6 +2299,8 @@ async def reset_app_budget(
     principal: AuthPrincipal = Depends(require_perm("apps:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="安全策略：仅全局数据视野管理员可手动清零应用预算消耗")
     k = await _load_key_full(db, key_id)
     if not principal.can_access_app(k):
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围仅允许操作自己负责的应用")
@@ -1474,6 +2331,8 @@ async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> se
     for vk in all_vks:
         if principal.can_access_app(vk):
             allowed.add(vk.key_value)
+            if getattr(vk, "key_masked", None):
+                allowed.add(vk.key_masked)
             allowed.add(mask_app_key(vk.key_value))
             allowed.add(_mask_app_key(vk.key_value))
     return allowed
@@ -1499,7 +2358,8 @@ async def list_logs(
     if allowed_keys is not None:
         filters.append(AuditLog.key_value.in_(allowed_keys))
     if tag and tag != "all":
-        filters.append(AuditLog.tags.contains(tag))
+        escaped_tag = tag.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        filters.append(("," + func.coalesce(AuditLog.tags, "") + ",").like(f"%,{escaped_tag},%", escape="\\"))
     if status == "ok":
         filters.append(AuditLog.status_code == 200)
     elif status == "error":
@@ -1508,17 +2368,19 @@ async def list_logs(
         filters.append(AuditLog.logical_model == model.strip())
     q_clean = q.strip()
     if q_clean:
-        like_pat = f"%{q_clean}%"
+        escaped_q = q_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped_q}%"
         filters.append(
             or_(
-                AuditLog.request_id.ilike(like_pat),
-                AuditLog.logical_model.ilike(like_pat),
-                AuditLog.provider_name.ilike(like_pat),
-                AuditLog.key_value.ilike(like_pat),
-                AuditLog.department.ilike(like_pat),
-                AuditLog.caller_user.ilike(like_pat),
-                AuditLog.caller_trace_id.ilike(like_pat),
-                AuditLog.prompt_preview.ilike(like_pat),
+                AuditLog.request_id.ilike(like_pat, escape="\\"),
+                AuditLog.logical_model.ilike(like_pat, escape="\\"),
+                AuditLog.provider_name.ilike(like_pat, escape="\\"),
+                AuditLog.key_value.ilike(like_pat, escape="\\"),
+                AuditLog.department.ilike(like_pat, escape="\\"),
+                AuditLog.caller_user.ilike(like_pat, escape="\\"),
+                AuditLog.caller_trace_id.ilike(like_pat, escape="\\"),
+                AuditLog.cost_tags.ilike(like_pat, escape="\\"),
+                AuditLog.prompt_preview.ilike(like_pat, escape="\\"),
             )
         )
 
@@ -1538,12 +2400,16 @@ async def list_logs(
             "total_ms": row.total_ms,
             "prompt_tokens": row.prompt_tokens,
             "completion_tokens": row.completion_tokens,
+            "cached_tokens": int(getattr(row, "cached_tokens", 0) or 0),
+            "cache_write_tokens": int(getattr(row, "cache_write_tokens", 0) or 0),
+            "free_tokens_consumed": int(getattr(row, "free_tokens_consumed", 0) or 0),
             "cost_cny": round(row.cost_cny, 6),
             "department": getattr(row, "department", "") or "默认部门",
             "caller_user": getattr(row, "caller_user", "") or "",
             "caller_trace_id": getattr(row, "caller_trace_id", "") or "",
+            "cost_tags": [t for t in (getattr(row, "cost_tags", "") or "").split(",") if t],
             "prompt_preview": row.prompt_preview,
-            "plugin_trace": json.loads(row.plugin_trace_json or "[]"),
+            "plugin_trace": _safe_json_loads(row.plugin_trace_json, []),
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }
         for row in rows
@@ -1554,27 +2420,81 @@ async def list_logs(
     return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
-@router.get("/stats", dependencies=[Depends(require_perm("overview:read"))])
+@router.get("/stats")
 async def get_stats(
     days: int | None = Query(default=None, ge=1, le=365),
     hours: int | None = Query(default=None, ge=1, le=720),
+    principal: AuthPrincipal = Depends(require_perm("overview:read")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    allowed_keys = await _visible_key_filters(db, principal)
     if hours:
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
     elif days:
         since = datetime.now(timezone.utc) - timedelta(days=days)
     else:
         since = None
-    base_filters = [AuditLog.created_at >= since] if since is not None else []
+    tz_offset_h = int(settings.omnigate_timezone_offset_hours)
+    is_daily = bool(days is not None and days > 2)
+    if allowed_keys is not None and not allowed_keys:
+        return {
+            "total_requests": 0,
+            "success_rate": 100.0,
+            "cache_hits": 0,
+            "cache_hit_rate": 0.0,
+            "fallback_count": 0,
+            "pii_count": 0,
+            "blocked_count": 0,
+            "total_cost_cny": 0.0,
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 0,
+            "total_cached_tokens": 0,
+            "total_free_tokens_consumed": 0,
+            "total_tokens": 0,
+            "timeseries_granularity": "day" if is_daily else "hour",
+            "timezone_offset_hours": tz_offset_h,
+            "avg_ttft_ms": 0,
+            "active_concurrency": 0,
+            "by_provider": [],
+            "by_model": [],
+            "by_department": [],
+            "provider_health": [],
+            "timeseries": [],
+            "latency_percentiles": {
+                "p50_ttft_ms": 0,
+                "p95_ttft_ms": 0,
+                "p99_ttft_ms": 0,
+                "avg_tps": 0.0,
+                "sample_count": 0,
+                "by_model": [],
+            },
+            "error_breakdown": [],
+        }
+    base_filters: list[Any] = [AuditLog.created_at >= since] if since is not None else []
+    if allowed_keys is not None:
+        base_filters.append(AuditLog.key_value.in_(allowed_keys))
 
+    tags_padded = "," + func.coalesce(AuditLog.tags, "") + ","
     total_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters))) or 0
     ok_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.status_code == 200))) or 0
-    cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("cache")))) or 0
-    fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("fallback")))) or 0
-    pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("pii")))) or 0
-    blocked_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.tags.contains("blocked")))) or 0
+    cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,cache,%")))) or 0
+    fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,fallback,%")))) or 0
+    pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,pii,%")))) or 0
+    blocked_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,blocked,%")))) or 0
     total_cost = (await db.scalar(select(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)).where(*base_filters))) or 0.0
+    total_prompt_tokens = (
+        await db.scalar(select(func.coalesce(func.sum(AuditLog.prompt_tokens), 0)).where(*base_filters))
+    ) or 0
+    total_completion_tokens = (
+        await db.scalar(select(func.coalesce(func.sum(AuditLog.completion_tokens), 0)).where(*base_filters))
+    ) or 0
+    total_cached_tokens = (
+        await db.scalar(select(func.coalesce(func.sum(AuditLog.cached_tokens), 0)).where(*base_filters))
+    ) or 0
+    total_free_tokens_consumed = (
+        await db.scalar(select(func.coalesce(func.sum(AuditLog.free_tokens_consumed), 0)).where(*base_filters))
+    ) or 0
+    total_tokens = int(total_prompt_tokens) + int(total_completion_tokens)
     avg_ttft = (
         await db.scalar(select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(*base_filters, AuditLog.status_code == 200))
     ) or 0.0
@@ -1585,6 +2505,8 @@ async def get_stats(
             AuditLog.provider_key_label,
             func.count(AuditLog.id),
             func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+            func.coalesce(func.sum(AuditLog.prompt_tokens), 0),
+            func.coalesce(func.sum(AuditLog.completion_tokens), 0),
         )
         .where(*base_filters)
         .group_by(AuditLog.provider_name, AuditLog.provider_key_label)
@@ -1594,6 +2516,9 @@ async def get_stats(
             "provider": f"{r[0]} [{r[1]}]" if r[1] else r[0],
             "requests": int(r[2]),
             "cost_cny": round(float(r[3]), 6),
+            "prompt_tokens": int(r[4]),
+            "completion_tokens": int(r[5]),
+            "tokens": int(r[4]) + int(r[5]),
         }
         for r in pv_rows.all()
     ]
@@ -1604,6 +2529,8 @@ async def get_stats(
             func.count(AuditLog.id),
             func.coalesce(func.sum(AuditLog.prompt_tokens + AuditLog.completion_tokens), 0),
             func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+            func.coalesce(func.sum(AuditLog.prompt_tokens), 0),
+            func.coalesce(func.sum(AuditLog.completion_tokens), 0),
         )
         .where(*base_filters)
         .group_by(AuditLog.logical_model)
@@ -1615,43 +2542,69 @@ async def get_stats(
             "model": r[0] or "unknown",
             "requests": int(r[1]),
             "tokens": int(r[2]),
+            "prompt_tokens": int(r[4]),
+            "completion_tokens": int(r[5]),
             "cost_cny": round(float(r[3]), 6),
         }
         for r in model_rows.all()
     ]
 
-    # Recent hourly timeseries (up to latest 12 active time buckets, ordered chronologically)
-    recent_logs = (
-        await db.execute(select(AuditLog).where(*base_filters).order_by(desc(AuditLog.id)).limit(300))
-    ).scalars().all()
-    bucket_map: dict[str, dict[str, Any]] = {}
-    for row in reversed(recent_logs):
-        if row.created_at:
-            label = row.created_at.strftime("%m-%d %H:00")
-        else:
-            label = "未知时段"
-        b = bucket_map.setdefault(
-            label,
-            {"label": label, "requests": 0, "errors": 0, "ttft_sum": 0, "ok_cnt": 0, "cost_cny": 0.0},
+    # SQL-aggregated timeseries in configured display timezone (avoids 300-row cap distortion
+    # and never loads heavy plugin_trace_json blobs into Python memory).
+    tz_offset_h = int(settings.omnigate_timezone_offset_hours)
+    is_daily = bool(days is not None and days > 2)
+    is_sqlite = settings.omnigate_database_url.startswith("sqlite")
+    if is_sqlite:
+        tz_mod = f"{tz_offset_h:+d} hours"
+        sql_fmt = "%Y-%m-%d" if is_daily else "%Y-%m-%d %H:00"
+        bucket_expr = func.strftime(sql_fmt, func.datetime(AuditLog.created_at, tz_mod))
+    else:
+        pg_fmt = "YYYY-MM-DD" if is_daily else "YYYY-MM-DD HH24:00"
+        bucket_expr = func.to_char(
+            AuditLog.created_at.op("AT TIME ZONE")("UTC") + text(f"interval '{tz_offset_h} hours'"),
+            pg_fmt,
         )
-        b["requests"] += 1
-        b["cost_cny"] += float(row.cost_cny or 0.0)
-        if row.status_code == 200:
-            b["ok_cnt"] += 1
-            b["ttft_sum"] += int(row.ttft_ms or 0)
-        else:
-            b["errors"] += 1
 
-    timeseries = [
-        {
-            "label": b["label"],
-            "requests": b["requests"],
-            "errors": b["errors"],
-            "avg_ttft_ms": int(b["ttft_sum"] / b["ok_cnt"]) if b["ok_cnt"] else 0,
-            "cost_cny": round(b["cost_cny"], 6),
-        }
-        for b in list(bucket_map.values())[-12:]
-    ]
+    ts_limit = min(int(days or 14), 90) if is_daily else min(int(hours or (days * 24 if days else 24)), 72)
+    ts_rows = (
+        await db.execute(
+            select(
+                bucket_expr.label("bucket"),
+                func.count(AuditLog.id),
+                func.coalesce(func.sum(case((AuditLog.status_code != 200, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((AuditLog.status_code == 200, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((AuditLog.status_code == 200, AuditLog.ttft_ms), else_=0)), 0),
+                func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+                func.coalesce(func.sum(AuditLog.prompt_tokens), 0),
+                func.coalesce(func.sum(AuditLog.completion_tokens), 0),
+            )
+            .where(*base_filters, AuditLog.created_at.is_not(None))
+            .group_by(bucket_expr)
+            .order_by(desc(bucket_expr))
+            .limit(ts_limit)
+        )
+    ).all()
+
+    timeseries = []
+    for r in reversed(ts_rows):
+        raw_bucket = str(r[0] or "")
+        label = raw_bucket[5:] if len(raw_bucket) >= 10 else (raw_bucket or "未知时段")
+        ok_cnt = int(r[3] or 0)
+        ttft_sum = int(r[4] or 0)
+        p_tok = int(r[6] or 0)
+        c_tok = int(r[7] or 0)
+        timeseries.append(
+            {
+                "label": label,
+                "requests": int(r[1] or 0),
+                "errors": int(r[2] or 0),
+                "avg_ttft_ms": int(ttft_sum / ok_cnt) if ok_cnt else 0,
+                "cost_cny": round(float(r[5] or 0.0), 6),
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "tokens": p_tok + c_tok,
+            }
+        )
 
     dept_rows = await db.execute(
         select(
@@ -1659,45 +2612,175 @@ async def get_stats(
             func.count(AuditLog.id),
             func.coalesce(func.sum(AuditLog.prompt_tokens + AuditLog.completion_tokens), 0),
             func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
+            func.coalesce(func.sum(AuditLog.prompt_tokens), 0),
+            func.coalesce(func.sum(AuditLog.completion_tokens), 0),
         )
         .where(*base_filters)
         .group_by(AuditLog.department)
         .order_by(desc(func.coalesce(func.sum(AuditLog.cost_cny), 0.0)), desc(func.count(AuditLog.id)))
     )
+    dept_agg: dict[str, dict[str, Any]] = {}
+    for r in dept_rows.all():
+        dname = (r[0] or "").strip() or "默认部门"
+        cur = dept_agg.get(dname)
+        if cur is None:
+            dept_agg[dname] = {
+                "department": dname,
+                "requests": int(r[1]),
+                "tokens": int(r[2]),
+                "prompt_tokens": int(r[4]),
+                "completion_tokens": int(r[5]),
+                "cost_cny": float(r[3]),
+            }
+        else:
+            cur["requests"] += int(r[1])
+            cur["tokens"] += int(r[2])
+            cur["prompt_tokens"] += int(r[4])
+            cur["completion_tokens"] += int(r[5])
+            cur["cost_cny"] += float(r[3])
     by_department = [
-        {
-            "department": (r[0] or "").strip() or "默认部门",
-            "requests": int(r[1]),
-            "tokens": int(r[2]),
-            "cost_cny": round(float(r[3]), 6),
-        }
-        for r in dept_rows.all()
+        {**item, "cost_cny": round(float(item["cost_cny"]), 6)}
+        for item in sorted(dept_agg.values(), key=lambda x: (x["cost_cny"], x["requests"]), reverse=True)
     ]
 
-    # Active provider health matrix snapshot (#7)
-    enabled_providers = (
-        await db.execute(
-            select(Provider)
-            .options(selectinload(Provider.api_keys))
-            .where(Provider.enabled.is_(True))
-            .order_by(Provider.id)
-        )
-    ).scalars().all()
+    # Active provider health matrix snapshot (#7) — only expose to roles with providers:read
     provider_health = []
-    for p in enabled_providers:
-        primary_k = sorted(p.api_keys or [], key=lambda x: (x.priority, x.id))[0] if p.api_keys else None
-        bk = breaker_key_for_api_key(p.name, primary_k.label if primary_k else "免Key")
-        provider_health.append(
+    if principal.has_perm("providers:read"):
+        enabled_providers = (
+            await db.execute(
+                select(Provider)
+                .options(selectinload(Provider.api_keys))
+                .where(Provider.enabled.is_(True))
+                .order_by(Provider.id)
+            )
+        ).scalars().all()
+        for p in enabled_providers:
+            enabled_keys = [k for k in (p.api_keys or []) if k.enabled]
+            key_pool = enabled_keys if enabled_keys else list(p.api_keys or [])
+            primary_k = sorted(key_pool, key=lambda x: (x.priority, x.id))[0] if key_pool else None
+            bk = breaker_key_for_api_key(p.name, primary_k.label if primary_k else "免Key")
+            provider_health.append(
+                {
+                    "provider_id": p.id,
+                    "provider_name": p.name,
+                    "adapter_type": p.adapter_type,
+                    "circuit_state": circuit_breakers.get_status(bk),
+                    "last_health_status": (getattr(primary_k, "last_health_status", None) if primary_k else "unknown") or "unknown",
+                    "last_health_latency_ms": int((getattr(primary_k, "last_health_latency_ms", 0) if primary_k else p.avg_ttft_ms) or p.avg_ttft_ms or 0),
+                    "last_checked_at": primary_k.last_checked_at.isoformat() if (primary_k and primary_k.last_checked_at) else None,
+                }
+            )
+
+    conc_snap = concurrency_limiter.snapshot()
+    if principal.is_super_admin or principal.data_scope == "all":
+        active_conc = sum(conc_snap.values())
+    else:
+        own_vks = (await db.execute(select(VirtualKey))).scalars().all()
+        own_ids = {vk.id for vk in own_vks if principal.can_access_app(vk)}
+        active_conc = sum(cnt for aid, cnt in conc_snap.items() if aid in own_ids)
+
+    # R10 / B12: Latency Percentiles (P50/P95/P99 TTFT), Generation Speed (tok/s) & Error Root-Cause Distribution
+    def _calc_percentile(sorted_vals: list[int], pct: float) -> int:
+        if not sorted_vals:
+            return 0
+        idx = math.ceil(len(sorted_vals) * pct) - 1
+        return int(sorted_vals[max(0, min(len(sorted_vals) - 1, idx))])
+
+    lat_rows = (
+        await db.execute(
+            select(
+                AuditLog.logical_model,
+                AuditLog.ttft_ms,
+                AuditLog.total_ms,
+                AuditLog.completion_tokens,
+            )
+            .where(
+                *base_filters,
+                AuditLog.status_code == 200,
+                AuditLog.ttft_ms > 0,
+                ~tags_padded.like("%,cache,%"),
+                ~tags_padded.like("%,mcp,%"),
+                ~tags_padded.like("%,embeddings,%"),
+            )
+            .order_by(desc(AuditLog.id))
+            .limit(5000)
+        )
+    ).all()
+    all_ttfts: list[int] = []
+    all_tps: list[float] = []
+    model_lat_map: dict[str, dict[str, list[Any]]] = {}
+    for m_name, ttft_v, total_v, comp_v in lat_rows:
+        t_ms = max(1, int(ttft_v or 0))
+        tot_ms = max(t_ms, int(total_v or 0))
+        c_tok = max(0, int(comp_v or 0))
+        all_ttfts.append(t_ms)
+        # B12: For non-streaming requests ttft_ms ≈ total_ms (delta < 50ms); use total_ms to avoid 1000x inflated tok/s
+        delta_ms = tot_ms - t_ms
+        eff_gen_ms = delta_ms if delta_ms >= 50 else tot_ms
+        tps_val = (c_tok / (eff_gen_ms / 1000.0)) if (c_tok > 0 and eff_gen_ms > 0) else 0.0
+        if tps_val > 0:
+            all_tps.append(tps_val)
+        mk = (m_name or "unknown").strip() or "unknown"
+        bucket_m = model_lat_map.setdefault(mk, {"ttfts": [], "tps": []})
+        bucket_m["ttfts"].append(t_ms)
+        if tps_val > 0:
+            bucket_m["tps"].append(tps_val)
+
+    all_ttfts.sort()
+    lat_by_model: list[dict[str, Any]] = []
+    for mk, data_m in sorted(model_lat_map.items(), key=lambda kv: len(kv[1]["ttfts"]), reverse=True)[:8]:
+        s_t = sorted(data_m["ttfts"])
+        m_tps = data_m["tps"]
+        lat_by_model.append(
             {
-                "provider_id": p.id,
-                "provider_name": p.name,
-                "adapter_type": p.adapter_type,
-                "circuit_state": circuit_breakers.get_status(bk),
-                "last_health_status": (getattr(primary_k, "last_health_status", None) if primary_k else "unknown") or "unknown",
-                "last_health_latency_ms": int((getattr(primary_k, "last_health_latency_ms", 0) if primary_k else p.avg_ttft_ms) or p.avg_ttft_ms or 0),
-                "last_checked_at": primary_k.last_checked_at.isoformat() if (primary_k and primary_k.last_checked_at) else None,
+                "model": mk,
+                "count": len(s_t),
+                "p50_ttft_ms": _calc_percentile(s_t, 0.50),
+                "p95_ttft_ms": _calc_percentile(s_t, 0.95),
+                "p99_ttft_ms": _calc_percentile(s_t, 0.99),
+                "avg_tps": round(sum(m_tps) / len(m_tps), 1) if m_tps else 0.0,
             }
         )
+    latency_percentiles = {
+        "p50_ttft_ms": _calc_percentile(all_ttfts, 0.50),
+        "p95_ttft_ms": _calc_percentile(all_ttfts, 0.95),
+        "p99_ttft_ms": _calc_percentile(all_ttfts, 0.99),
+        "avg_tps": round(sum(all_tps) / len(all_tps), 1) if all_tps else 0.0,
+        "sample_count": len(all_ttfts),
+        "by_model": lat_by_model,
+    }
+
+    _ERR_LABELS = {
+        400: "参数或内容校验拒绝 (400)",
+        401: "鉴权失败 / Key 过期 (401)",
+        402: "应用或部门预算耗尽 (402)",
+        403: "模型/IP/区域合规拦截 (403)",
+        404: "模型不存在或未启用 (404)",
+        429: "限流 / 并发 / Agent 防死循环 (429)",
+        500: "网关内部异常 (500)",
+        502: "上游响应异常 (502)",
+        503: "上游熔断或通道不可用 (503)",
+        504: "上游或首字响应超时 (504)",
+    }
+    err_rows = (
+        await db.execute(
+            select(AuditLog.status_code, func.count(AuditLog.id))
+            .where(*base_filters, AuditLog.status_code != 200)
+            .group_by(AuditLog.status_code)
+            .order_by(desc(func.count(AuditLog.id)))
+            .limit(8)
+        )
+    ).all()
+    total_err_cnt = sum(int(r[1] or 0) for r in err_rows)
+    error_breakdown = [
+        {
+            "status_code": int(r[0]),
+            "category": _ERR_LABELS.get(int(r[0]), f"异常状态码 ({int(r[0])})"),
+            "count": int(r[1]),
+            "share_pct": round((int(r[1]) / total_err_cnt) * 100, 1) if total_err_cnt else 0.0,
+        }
+        for r in err_rows
+    ]
 
     return {
         "total_requests": int(total_reqs),
@@ -1708,13 +2791,22 @@ async def get_stats(
         "pii_count": int(pii_count),
         "blocked_count": int(blocked_count),
         "total_cost_cny": round(float(total_cost), 6),
+        "total_prompt_tokens": int(total_prompt_tokens),
+        "total_completion_tokens": int(total_completion_tokens),
+        "total_cached_tokens": int(total_cached_tokens),
+        "total_free_tokens_consumed": int(total_free_tokens_consumed),
+        "total_tokens": total_tokens,
+        "timeseries_granularity": "day" if is_daily else "hour",
+        "timezone_offset_hours": tz_offset_h,
         "avg_ttft_ms": int(avg_ttft),
-        "active_concurrency": sum(concurrency_limiter.snapshot().values()),
+        "active_concurrency": active_conc,
         "by_provider": by_provider,
         "by_model": by_model,
         "by_department": by_department,
         "provider_health": provider_health,
         "timeseries": timeseries,
+        "latency_percentiles": latency_percentiles,
+        "error_breakdown": error_breakdown,
     }
 
 
@@ -1745,12 +2837,20 @@ class AlertWebhookUpdateRequest(BaseModel):
     cooldown_seconds: int | None = None
 
 
-def _alert_to_dict(a: AlertWebhook) -> dict[str, Any]:
+def _mask_webhook_url(url: str) -> str:
+    if not url:
+        return ""
+    if len(url) <= 28:
+        return url[:12] + "••••"
+    return url[:24] + "••••" + url[-4:]
+
+
+def _alert_to_dict(a: AlertWebhook, *, mask_url: bool = False) -> dict[str, Any]:
     return {
         "id": a.id,
         "name": a.name,
         "channel_type": a.channel_type,
-        "webhook_url": a.webhook_url,
+        "webhook_url": _mask_webhook_url(a.webhook_url) if mask_url else a.webhook_url,
         "enabled": a.enabled,
         "on_budget_warn": a.on_budget_warn,
         "on_budget_exhausted": a.on_budget_exhausted,
@@ -1762,17 +2862,31 @@ def _alert_to_dict(a: AlertWebhook) -> dict[str, Any]:
     }
 
 
-@router.get("/alerts", dependencies=[Depends(require_perm("overview:read"))])
-async def list_alerts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+@router.get("/alerts")
+async def list_alerts(
+    principal: AuthPrincipal = Depends(require_perm("overview:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    # B13: Alert webhooks are global platform channels; do not expose to data_scope='own' roles
+    if not principal.is_super_admin and principal.data_scope != "all":
+        return []
     rows = (await db.execute(select(AlertWebhook).order_by(desc(AlertWebhook.id)))).scalars().all()
-    return [_alert_to_dict(a) for a in rows]
+    can_write = principal.has_perm("alerts:write")
+    return [_alert_to_dict(a, mask_url=not can_write) for a in rows]
 
 
-@router.post("/alerts", dependencies=[Depends(require_perm("alerts:write"))])
-async def create_alert(body: AlertWebhookCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.post("/alerts")
+async def create_alert(
+    body: AlertWebhookCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("alerts:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可管理全平台告警通道")
     if body.channel_type not in {"feishu", "dingtalk", "wecom", "generic"}:
         raise HTTPException(status_code=400, detail="不支持的告警通道类型")
-    validated_url = validate_upstream_base_url(body.webhook_url, "custom_openai")
+    validated_url = await validate_upstream_base_url_async(body.webhook_url, "custom_openai")
     if not validated_url:
         raise HTTPException(status_code=400, detail="Webhook URL 不能为空")
     a = AlertWebhook(
@@ -1790,21 +2904,33 @@ async def create_alert(body: AlertWebhookCreateRequest, db: AsyncSession = Depen
     await db.commit()
     await db.refresh(a)
     await alert_dispatcher.sync_enabled_count(db)
+    await record_admin_audit(
+        db, principal, action="alert.create", resource_type="alert", resource_name=a.name, detail=f"channel={a.channel_type}", request=request
+    )
     return _alert_to_dict(a)
 
 
-@router.patch("/alerts/{alert_id}", dependencies=[Depends(require_perm("alerts:write"))])
+@router.patch("/alerts/{alert_id}")
 async def update_alert(
     alert_id: int,
     body: AlertWebhookUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("alerts:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改全平台告警通道")
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
         raise HTTPException(status_code=404, detail="告警通道不存在")
     data = body.model_dump(exclude_none=True)
+    if "channel_type" in data and data["channel_type"] not in {"feishu", "dingtalk", "wecom", "generic"}:
+        raise HTTPException(status_code=400, detail="不支持的告警通道类型")
     if "webhook_url" in data:
-        data["webhook_url"] = validate_upstream_base_url(str(data["webhook_url"]), "custom_openai")
+        validated_url = await validate_upstream_base_url_async(str(data["webhook_url"]), "custom_openai")
+        if not validated_url:
+            raise HTTPException(status_code=400, detail="Webhook URL 不能为空")
+        data["webhook_url"] = validated_url
     if "cooldown_seconds" in data:
         data["cooldown_seconds"] = max(10, min(86400, int(data["cooldown_seconds"])))
     for field, val in data.items():
@@ -1812,22 +2938,42 @@ async def update_alert(
     await db.commit()
     await db.refresh(a)
     await alert_dispatcher.sync_enabled_count(db)
+    await record_admin_audit(
+        db, principal, action="alert.update", resource_type="alert", resource_name=a.name, detail=f"enabled={a.enabled}", request=request
+    )
     return _alert_to_dict(a)
 
 
-@router.delete("/alerts/{alert_id}", dependencies=[Depends(require_perm("alerts:write"))])
-async def delete_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.delete("/alerts/{alert_id}")
+async def delete_alert(
+    alert_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("alerts:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可删除全平台告警通道")
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
         raise HTTPException(status_code=404, detail="告警通道不存在")
+    aname = a.name
     await db.delete(a)
     await db.commit()
     await alert_dispatcher.sync_enabled_count(db)
+    await record_admin_audit(
+        db, principal, action="alert.delete", resource_type="alert", resource_name=aname, request=request
+    )
     return {"ok": True, "deleted_id": alert_id}
 
 
-@router.post("/alerts/{alert_id}/test", dependencies=[Depends(require_perm("alerts:write"))])
-async def test_alert(alert_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.post("/alerts/{alert_id}/test")
+async def test_alert(
+    alert_id: int,
+    principal: AuthPrincipal = Depends(require_perm("alerts:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可测试全平台告警通道")
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
         raise HTTPException(status_code=404, detail="告警通道不存在")
@@ -1877,22 +3023,83 @@ def _prompt_to_dict(pt: PromptTemplate) -> dict[str, Any]:
     }
 
 
-@router.get("/prompts", dependencies=[Depends(require_perm("prompts:read"))])
-async def list_prompts(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+@router.get("/prompts")
+async def list_prompts(
+    principal: AuthPrincipal = Depends(require_perm("prompts:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
     rows = (await db.execute(select(PromptTemplate).order_by(desc(PromptTemplate.id)))).scalars().all()
+    # B13: Isolate app-scoped Prompt templates so data_scope='own' users cannot read other tenants' app prompts
+    if not principal.is_super_admin and principal.data_scope != "all":
+        all_vks = (await db.execute(select(VirtualKey))).scalars().all()
+        own_ids = {vk.id for vk in all_vks if principal.can_access_app(vk)}
+        filtered = []
+        for r in rows:
+            sc = (r.target_scope or "").strip()
+            if sc.startswith("app:"):
+                aid = sc[4:].strip()
+                if aid.isdigit() and int(aid) in own_ids:
+                    filtered.append(r)
+            else:
+                filtered.append(r)
+        rows = filtered
     return [_prompt_to_dict(r) for r in rows]
 
 
-@router.post("/prompts", dependencies=[Depends(require_perm("prompts:write"))])
-async def create_prompt(body: PromptTemplateCreateRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def _validate_and_authorize_prompt_scope(
+    db: AsyncSession,
+    principal: AuthPrincipal,
+    raw_scope: str,
+    *,
+    allow_missing_app_for_global_admin: bool = False,
+) -> str:
+    scope = (raw_scope or "").strip() or "global"
+    if scope == "global":
+        if not principal.is_super_admin and principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="权限不足：仅全局管理员可管理全局 Prompt 模板")
+        return "global"
+    if scope.startswith("model:"):
+        mname = scope[6:].strip()
+        if not mname:
+            raise HTTPException(status_code=400, detail="模型作用域不能为空（格式：model:<模型名>）")
+        if not principal.is_super_admin and principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="权限不足：仅全局管理员可管理模型级 Prompt 模板")
+        return f"model:{mname}"
+    if scope.startswith("app:"):
+        raw_id = scope[4:].strip()
+        if not raw_id.isdigit() or int(raw_id) <= 0:
+            raise HTTPException(status_code=400, detail="应用作用域格式非法（格式：app:<应用ID>）")
+        vk = await db.get(VirtualKey, int(raw_id))
+        if vk is None:
+            if allow_missing_app_for_global_admin and (principal.is_super_admin or principal.data_scope == "all"):
+                return f"app:{int(raw_id)}"
+            raise HTTPException(status_code=404, detail=f"作用域指向的应用不存在: {scope}")
+        if not principal.can_access_app(vk):
+            raise HTTPException(status_code=403, detail="权限不足：不可管理其他应用作用域的 Prompt 模板")
+        return f"app:{vk.id}"
+    raise HTTPException(status_code=400, detail="不支持的作用域格式（仅支持 global / model:<name> / app:<id>）")
+
+
+@router.post("/prompts")
+async def create_prompt(
+    body: PromptTemplateCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("prompts:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    name = body.name.strip()
+    content = body.content.strip()
+    if not name or not content:
+        raise HTTPException(status_code=400, detail="Prompt 模板名称和内容不能为空")
     if body.inject_mode not in {"prepend", "append", "replace"}:
         raise HTTPException(status_code=400, detail="不支持的注入模式")
+    clean_scope = await _validate_and_authorize_prompt_scope(db, principal, body.target_scope)
     pt = PromptTemplate(
-        name=body.name.strip(),
+        name=name,
         description=body.description.strip(),
         version=1,
-        content=body.content.strip(),
-        target_scope=body.target_scope.strip() or "global",
+        content=content,
+        target_scope=clean_scope,
         inject_mode=body.inject_mode,
         enabled=body.enabled,
     )
@@ -1901,23 +3108,45 @@ async def create_prompt(body: PromptTemplateCreateRequest, db: AsyncSession = De
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=f"Prompt 模板名称已存在: {body.name}") from exc
+        raise HTTPException(status_code=409, detail=f"Prompt 模板名称已存在: {name}") from exc
     await db.refresh(pt)
+    await create_config_snapshot(db, actor_username=principal.username, change_summary=f"新增 Prompt 模板: {pt.name}")
+    await record_admin_audit(
+        db,
+        principal,
+        action="prompt.create",
+        resource_type="prompt",
+        resource_name=pt.name,
+        detail=f"scope={pt.target_scope}, mode={pt.inject_mode}",
+        request=request,
+    )
     return _prompt_to_dict(pt)
 
 
-@router.patch("/prompts/{prompt_id}", dependencies=[Depends(require_perm("prompts:write"))])
+@router.patch("/prompts/{prompt_id}")
 async def update_prompt(
     prompt_id: int,
     body: PromptTemplateUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("prompts:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     pt = await db.get(PromptTemplate, prompt_id)
     if pt is None:
         raise HTTPException(status_code=404, detail="Prompt 模板不存在")
+    # Authorize caller against existing template's scope first
+    await _validate_and_authorize_prompt_scope(
+        db, principal, pt.target_scope or "global", allow_missing_app_for_global_admin=True
+    )
     data = body.model_dump(exclude_none=True)
+    if "name" in data and not str(data["name"]).strip():
+        raise HTTPException(status_code=400, detail="Prompt 模板名称不能为空")
+    if "content" in data and not str(data["content"]).strip():
+        raise HTTPException(status_code=400, detail="Prompt 模板内容不能为空")
     if "inject_mode" in data and data["inject_mode"] not in {"prepend", "append", "replace"}:
         raise HTTPException(status_code=400, detail="不支持的注入模式")
+    if "target_scope" in data:
+        data["target_scope"] = await _validate_and_authorize_prompt_scope(db, principal, str(data["target_scope"]))
     content_changed = "content" in data and str(data["content"]).strip() != pt.content
     for field, val in data.items():
         setattr(pt, field, val.strip() if isinstance(val, str) else val)
@@ -1929,20 +3158,55 @@ async def update_prompt(
         await db.rollback()
         raise HTTPException(status_code=409, detail="Prompt 模板名称重复") from exc
     await db.refresh(pt)
+    await create_config_snapshot(db, actor_username=principal.username, change_summary=f"更新 Prompt 模板: {pt.name}")
+    await record_admin_audit(
+        db,
+        principal,
+        action="prompt.update",
+        resource_type="prompt",
+        resource_name=pt.name,
+        detail=f"version={pt.version}, enabled={pt.enabled}",
+        request=request,
+    )
     return _prompt_to_dict(pt)
 
 
-@router.delete("/prompts/{prompt_id}", dependencies=[Depends(require_perm("prompts:write"))])
-async def delete_prompt(prompt_id: int, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.delete("/prompts/{prompt_id}")
+async def delete_prompt(
+    prompt_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("prompts:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     pt = await db.get(PromptTemplate, prompt_id)
     if pt is None:
         raise HTTPException(status_code=404, detail="Prompt 模板不存在")
+    await _validate_and_authorize_prompt_scope(
+        db, principal, pt.target_scope or "global", allow_missing_app_for_global_admin=True
+    )
+    pname = pt.name
     await db.delete(pt)
     await db.commit()
+    await create_config_snapshot(db, actor_username=principal.username, change_summary=f"删除 Prompt 模板: {pname}")
+    await record_admin_audit(
+        db,
+        principal,
+        action="prompt.delete",
+        resource_type="prompt",
+        resource_name=pname,
+        request=request,
+    )
     return {"ok": True, "deleted_id": prompt_id}
 
 
 # ==================== BILLING CSV EXPORT ====================
+
+
+def _to_local_csv_dt(dt: datetime | None, tz_delta: timedelta) -> datetime | None:
+    if dt is None:
+        return None
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone(tz_delta))
 
 
 @router.get("/billing/export")
@@ -1953,7 +3217,33 @@ async def export_billing_csv(
 ) -> Response:
     allowed_keys = await _visible_key_filters(db, principal)
     since = (datetime.now(timezone.utc) - timedelta(days=days)) if days else None
-    stmt = select(AuditLog).order_by(desc(AuditLog.id)).limit(5000)
+    max_rows = 5000
+    stmt = (
+        select(
+            AuditLog.created_at,
+            AuditLog.request_id,
+            AuditLog.department,
+            AuditLog.key_value,
+            AuditLog.caller_user,
+            AuditLog.caller_trace_id,
+            AuditLog.logical_model,
+            AuditLog.provider_name,
+            AuditLog.provider_key_label,
+            AuditLog.status_code,
+            AuditLog.ttft_ms,
+            AuditLog.total_ms,
+            AuditLog.prompt_tokens,
+            AuditLog.completion_tokens,
+            AuditLog.cached_tokens,
+            AuditLog.cache_write_tokens,
+            AuditLog.free_tokens_consumed,
+            AuditLog.cost_cny,
+            AuditLog.tags,
+            AuditLog.cost_tags,
+        )
+        .order_by(desc(AuditLog.id))
+        .limit(max_rows + 1)
+    )
     if allowed_keys is not None:
         if not allowed_keys:
             rows = []
@@ -1961,17 +3251,29 @@ async def export_billing_csv(
             stmt = stmt.where(AuditLog.key_value.in_(allowed_keys))
             if since is not None:
                 stmt = stmt.where(AuditLog.created_at >= since)
-            rows = (await db.execute(stmt)).scalars().all()
+            rows = list((await db.execute(stmt)).all())
     else:
         if since is not None:
             stmt = stmt.where(AuditLog.created_at >= since)
-        rows = (await db.execute(stmt)).scalars().all()
+        rows = list((await db.execute(stmt)).all())
 
+    truncated = len(rows) > max_rows
+    if truncated:
+        rows = rows[:max_rows]
+
+    tz_offset_h = int(settings.omnigate_timezone_offset_hours)
+    tz_label = f"UTC{tz_offset_h:+d}"
+    tz_delta = timedelta(hours=tz_offset_h)
     buf = io.StringIO()
     writer = csv.writer(buf)
+    def _safe_csv_cell(val: Any) -> Any:
+        if isinstance(val, str) and val and (val[0] in ("\t", "\r", "\n") or val.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")):
+            return "'" + val
+        return val
+
     writer.writerow(
         [
-            "时间(UTC)",
+            f"时间({tz_label})",
             "Request ID",
             "部门(成本中心)",
             "应用 Key(脱敏)",
@@ -1985,29 +3287,38 @@ async def export_billing_csv(
             "总耗时(ms)",
             "输入 Tokens",
             "输出 Tokens",
+            "缓存命中 Tokens",
+            "缓存写入 Tokens",
+            "免费额度抵扣 Tokens",
             "费用(CNY)",
             "标签",
+            "成本标签",
         ]
     )
     for r in rows:
+        local_dt = _to_local_csv_dt(r.created_at, tz_delta)
         writer.writerow(
             [
-                r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
-                r.request_id,
-                getattr(r, "department", "") or "默认部门",
-                _mask_app_key(r.key_value),
-                getattr(r, "caller_user", "") or "",
-                getattr(r, "caller_trace_id", "") or "",
-                r.logical_model,
-                r.provider_name,
-                r.provider_key_label,
+                local_dt.strftime("%Y-%m-%d %H:%M:%S") if local_dt else "",
+                _safe_csv_cell(r.request_id),
+                _safe_csv_cell(r.department or "默认部门"),
+                _safe_csv_cell(_mask_app_key(r.key_value)),
+                _safe_csv_cell(r.caller_user or ""),
+                _safe_csv_cell(r.caller_trace_id or ""),
+                _safe_csv_cell(r.logical_model),
+                _safe_csv_cell(r.provider_name),
+                _safe_csv_cell(r.provider_key_label),
                 r.status_code,
                 r.ttft_ms,
                 r.total_ms,
                 r.prompt_tokens,
                 r.completion_tokens,
-                f"{r.cost_cny:.6f}",
-                r.tags,
+                int(r.cached_tokens or 0),
+                int(r.cache_write_tokens or 0),
+                int(r.free_tokens_consumed or 0),
+                f"{float(r.cost_cny or 0.0):.6f}",
+                _safe_csv_cell(r.tags),
+                _safe_csv_cell(r.cost_tags or ""),
             ]
         )
 
@@ -2016,7 +3327,10 @@ async def export_billing_csv(
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-OmniGate-Truncated": "true" if truncated else "false",
+        },
     )
 
 
@@ -2114,7 +3428,7 @@ def _validate_menu_url(url: str, route_type: str) -> str:
     if not cleaned:
         raise HTTPException(status_code=400, detail="内嵌页面或外链菜单必须填写目标 URL")
     low = cleaned.lower()
-    if low.startswith(("javascript:", "data:", "vbscript:")):
+    if low.startswith(("javascript:", "data:", "vbscript:")) or cleaned.startswith("//"):
         raise HTTPException(status_code=400, detail="不允许使用不安全的 URL 协议")
     if not (cleaned.startswith("/") or low.startswith(("http://", "https://"))):
         raise HTTPException(status_code=400, detail="URL 必须以 /（站内路径）或 http://、https:// 开头")
@@ -2137,6 +3451,8 @@ async def create_rbac_menu(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改平台动态菜单树")
     code = body.code.strip()
     if not _SAFE_MENU_CODE_RE.match(code):
         raise HTTPException(status_code=400, detail="资源标识仅支持字母开头，含字母/数字/下划线/短横线（2~61位）")
@@ -2145,6 +3461,8 @@ async def create_rbac_menu(
     if body.route_type not in {"builtin", "iframe", "external"}:
         raise HTTPException(status_code=400, detail="打开方式仅支持 builtin / iframe / external")
 
+    if body.node_type == "button" and body.parent_id is None:
+        raise HTTPException(status_code=400, detail="按钮权限必须挂在「菜单」节点下，不可为顶级节点")
     if body.parent_id is not None:
         parent = await db.get(MenuItem, body.parent_id)
         if parent is None:
@@ -2208,6 +3526,8 @@ async def update_rbac_menu(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改平台动态菜单树")
     item = await db.get(MenuItem, menu_id)
     if item is None:
         raise HTTPException(status_code=404, detail="菜单资源不存在")
@@ -2217,6 +3537,8 @@ async def update_rbac_menu(
             raise HTTPException(status_code=400, detail="按钮必须归属于某个菜单节点")
         item.parent_id = None
     elif body.parent_id is not None and body.parent_id != item.parent_id:
+        if item.node_type == "directory":
+            raise HTTPException(status_code=400, detail="目录节点不支持设置上级节点")
         if body.parent_id == item.id:
             raise HTTPException(status_code=400, detail="不能将自身设为上级节点")
         parent = await db.get(MenuItem, body.parent_id)
@@ -2226,25 +3548,34 @@ async def update_rbac_menu(
             raise HTTPException(status_code=400, detail="按钮权限必须挂在「菜单」节点下")
         if item.node_type == "menu" and parent.node_type != "directory":
             raise HTTPException(status_code=400, detail="菜单的上级只能是「目录」节点")
+        # Walk ancestors to prevent tree cycles
+        cursor = parent
+        seen_ancestors = {item.id}
+        while cursor is not None:
+            if cursor.id in seen_ancestors:
+                raise HTTPException(status_code=400, detail="检测到菜单层级循环引用，无法变更上级节点")
+            seen_ancestors.add(cursor.id)
+            cursor = await db.get(MenuItem, cursor.parent_id) if cursor.parent_id is not None else None
         item.parent_id = body.parent_id
 
     if body.name is not None and body.name.strip():
         item.name = body.name.strip()
-    if body.route_type is not None and item.node_type == "menu":
-        if body.route_type not in {"builtin", "iframe", "external"}:
-            raise HTTPException(status_code=400, detail="打开方式仅支持 builtin / iframe / external")
-        item.route_type = body.route_type
-    if body.component_key is not None and item.node_type == "menu":
-        item.component_key = body.component_key.strip()
-    if body.external_url is not None and item.node_type == "menu":
-        item.external_url = _validate_menu_url(body.external_url, item.route_type)
-    elif item.node_type == "menu" and item.route_type in {"iframe", "external"}:
-        item.external_url = _validate_menu_url(item.external_url, item.route_type)
-    if body.perm_code is not None and item.node_type != "directory":
-        pc = body.perm_code.strip()
-        if pc and not _SAFE_PERM_CODE_RE.match(pc):
-            raise HTTPException(status_code=400, detail="权限标识格式不合法")
-        item.perm_code = pc
+    if not item.is_system:
+        if body.route_type is not None and item.node_type == "menu":
+            if body.route_type not in {"builtin", "iframe", "external"}:
+                raise HTTPException(status_code=400, detail="打开方式仅支持 builtin / iframe / external")
+            item.route_type = body.route_type
+        if body.component_key is not None and item.node_type == "menu":
+            item.component_key = body.component_key.strip()
+        if body.external_url is not None and item.node_type == "menu":
+            item.external_url = _validate_menu_url(body.external_url, item.route_type)
+        elif item.node_type == "menu" and item.route_type in {"iframe", "external"}:
+            item.external_url = _validate_menu_url(item.external_url, item.route_type)
+        if body.perm_code is not None and item.node_type != "directory":
+            pc = body.perm_code.strip()
+            if pc and not _SAFE_PERM_CODE_RE.match(pc):
+                raise HTTPException(status_code=400, detail="权限标识格式不合法")
+            item.perm_code = pc
     if body.icon is not None:
         item.icon = body.icon.strip()
     if body.sort_order is not None:
@@ -2279,6 +3610,8 @@ async def delete_rbac_menu(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改平台动态菜单树")
     item = await db.get(MenuItem, menu_id)
     if item is None:
         raise HTTPException(status_code=404, detail="菜单资源不存在")
@@ -2317,10 +3650,22 @@ async def create_role(
     code = body.code.strip().lower()
     if not _SAFE_ROLE_CODE_RE.match(code):
         raise HTTPException(status_code=400, detail="角色标识仅支持小写字母开头，含小写字母/数字/下划线（2~41位）")
+    if code in RESERVED_SUPER_ROLE_CODES:
+        raise HTTPException(status_code=400, detail=f"安全策略：{code} 为系统保留超级管理员标识，禁止创建")
     if body.data_scope not in {"all", "own"}:
         raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
+    has_wildcard = any(str(p).strip() == "*" for p in (body.permissions or []))
+    if has_wildcard and not principal.is_super_admin:
+        raise HTTPException(status_code=403, detail="仅超级管理员可创建包含全平台通配符 (*) 的角色")
+    if not principal.is_super_admin:
+        if body.data_scope == "all" and principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：不可创建数据范围高于自身的角色")
+        for pcode in body.permissions or []:
+            ps = str(pcode).strip()
+            if ps and not principal.has_perm(ps):
+                raise HTTPException(status_code=403, detail=f"安全策略：不可授予自身不具备的权限 ({ps})")
     _, extra_codes = await get_all_menus_and_perm_codes(db)
-    cleaned_perms = expand_permissions(body.permissions, extra_codes)
+    cleaned_perms = ["*"] if has_wildcard else expand_permissions(body.permissions, extra_codes)
     r = Role(
         code=code,
         name=body.name.strip() or code,
@@ -2359,18 +3704,30 @@ async def update_role(
     r = await db.get(Role, role_id)
     if r is None:
         raise HTTPException(status_code=404, detail="角色不存在")
+    existing_raw_perms = _safe_json_loads(r.permissions_json, [])
+    _assert_principal_dominates_role(principal, r.code, existing_raw_perms, r.data_scope, "修改")
     _, extra_codes = await get_all_menus_and_perm_codes(db)
     if body.name is not None and body.name.strip():
         r.name = body.name.strip()
     if body.description is not None:
         r.description = body.description.strip()
-    if r.code != "super_admin":
+    if r.code not in RESERVED_SUPER_ROLE_CODES:
         if body.data_scope is not None:
             if body.data_scope not in {"all", "own"}:
                 raise HTTPException(status_code=400, detail="数据范围仅支持 all 或 own")
+            if not principal.is_super_admin and body.data_scope == "all" and principal.data_scope != "all":
+                raise HTTPException(status_code=403, detail="安全策略：不可将角色数据范围提升至高于自身")
             r.data_scope = body.data_scope
         if body.permissions is not None:
-            cleaned_perms = expand_permissions(body.permissions, extra_codes)
+            has_wildcard = any(str(p).strip() == "*" for p in body.permissions)
+            if has_wildcard and not principal.is_super_admin:
+                raise HTTPException(status_code=403, detail="仅超级管理员可授予全平台通配符 (*) 权限")
+            if not principal.is_super_admin:
+                for pcode in body.permissions:
+                    ps = str(pcode).strip()
+                    if ps and not principal.has_perm(ps):
+                        raise HTTPException(status_code=403, detail=f"安全策略：不可授予自身不具备的权限 ({ps})")
+            cleaned_perms = ["*"] if has_wildcard else expand_permissions(body.permissions, extra_codes)
             r.permissions_json = json.dumps(cleaned_perms, ensure_ascii=False)
     await db.commit()
     await db.refresh(r)
@@ -2399,6 +3756,9 @@ async def delete_role(
         raise HTTPException(status_code=404, detail="角色不存在")
     if r.is_system:
         raise HTTPException(status_code=400, detail="系统预置角色不可删除")
+    _assert_principal_dominates_role(
+        principal, r.code, _safe_json_loads(r.permissions_json, []), r.data_scope, "删除"
+    )
     bound_cnt = (await db.scalar(select(func.count(AdminUser.id)).where(AdminUser.role == r.code))) or 0
     if bound_cnt > 0:
         raise HTTPException(status_code=400, detail=f"该角色下仍有 {bound_cnt} 名成员，请先调整成员角色后再删除")
@@ -2414,6 +3774,7 @@ async def delete_role(
 class AdminUserCreateRequest(BaseModel):
     username: str
     display_name: str = ""
+    email: str = ""
     password: str
     role: str = "developer"
     allowed_app_ids: list[int] = []
@@ -2421,10 +3782,23 @@ class AdminUserCreateRequest(BaseModel):
 
 class AdminUserUpdateRequest(BaseModel):
     display_name: str | None = None
+    email: str | None = None
     password: str | None = None
     role: str | None = None
     allowed_app_ids: list[int] | None = None
     active: bool | None = None
+
+
+def _validate_optional_email(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if any(ch in val for ch in ("\r", "\n", " ")) or "@" not in val or len(val) > 120:
+        raise HTTPException(status_code=400, detail="邮箱格式不合法")
+    local, _, domain = val.partition("@")
+    if not local or not domain or "." not in domain:
+        raise HTTPException(status_code=400, detail="邮箱格式不合法")
+    return val
 
 
 def _admin_user_to_dict(u: AdminUser, role_map: dict[str, Role] | None = None) -> dict[str, Any]:
@@ -2439,6 +3813,7 @@ def _admin_user_to_dict(u: AdminUser, role_map: dict[str, Role] | None = None) -
         "id": u.id,
         "username": u.username,
         "display_name": u.display_name or u.username,
+        "email": getattr(u, "email", "") or "",
         "role": u.role,
         "role_name": r_obj.name if r_obj else u.role,
         "data_scope": (r_obj.data_scope if r_obj else "all") or "all",
@@ -2449,11 +3824,36 @@ def _admin_user_to_dict(u: AdminUser, role_map: dict[str, Role] | None = None) -
     }
 
 
-@router.get("/users", dependencies=[Depends(require_perm("rbac:manage"))])
-async def list_admin_users(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+@router.get("/users")
+async def list_admin_users(
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可查看平台成员列表")
     rows = (await db.execute(select(AdminUser).order_by(AdminUser.id))).scalars().all()
     roles = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
     return [_admin_user_to_dict(u, roles) for u in rows]
+
+
+def _assert_principal_dominates_role(
+    principal: AuthPrincipal,
+    role_code: str,
+    role_perms_raw: list[Any],
+    role_data_scope: str,
+    action_label: str,
+) -> None:
+    """Prevent non-super-admin RBAC managers from escalating privilege via user assignment or config import."""
+    if principal.is_super_admin:
+        return
+    clean_perms = [str(p).strip() for p in (role_perms_raw or []) if str(p).strip()]
+    if role_code in RESERVED_SUPER_ROLE_CODES or "*" in clean_perms:
+        raise HTTPException(status_code=403, detail=f"仅超级管理员可{action_label}超级管理员或全通配符 (*) 角色")
+    if role_data_scope == "all" and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail=f"安全策略：不可{action_label}数据范围高于自身的角色")
+    for pcode in clean_perms:
+        if not principal.has_perm(pcode):
+            raise HTTPException(status_code=403, detail=f"安全策略：不可{action_label}包含自身不具备权限 ({pcode}) 的角色")
 
 
 @router.post("/users")
@@ -2463,20 +3863,35 @@ async def create_admin_user(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可创建平台成员")
     uname = body.username.strip()
     if len(uname) < 2:
         raise HTTPException(status_code=400, detail="用户名长度不能少于 2 位")
-    if len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
+    if uname.lower() == settings.omnigate_admin_user.strip().lower():
+        raise HTTPException(status_code=403, detail="安全策略：不可创建与系统内置超级管理员同名的账号")
+    if len(body.password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="密码去除首尾空白后长度不能少于 6 位")
+    clean_email = _validate_optional_email(body.email)
     role_row = (await db.execute(select(Role).where(Role.code == body.role.strip()))).scalar_one_or_none()
     if role_row is None:
         raise HTTPException(status_code=400, detail=f"角色不存在: {body.role}")
+    role_perms_raw = _safe_json_loads(role_row.permissions_json, [])
+    _assert_principal_dominates_role(principal, role_row.code, role_perms_raw, role_row.data_scope, "授予")
+    # B13: Scoped RBAC manager cannot assign apps outside their own accessible scope
+    clean_app_ids = sorted(set(body.allowed_app_ids))
+    if clean_app_ids and not principal.is_super_admin and principal.data_scope != "all":
+        all_vks = (await db.execute(select(VirtualKey))).scalars().all()
+        own_ids = {vk.id for vk in all_vks if principal.can_access_app(vk)}
+        if not set(clean_app_ids).issubset(own_ids):
+            raise HTTPException(status_code=403, detail="安全策略：不可为成员分配超出自身数据范围的应用权限")
     u = AdminUser(
         username=uname,
         display_name=body.display_name.strip() or uname,
+        email=clean_email,
         password_hash=hash_password(body.password),
         role=role_row.code,
-        allowed_app_ids_json=json.dumps(sorted(set(body.allowed_app_ids))),
+        allowed_app_ids_json=json.dumps(clean_app_ids),
         active=True,
     )
     db.add(u)
@@ -2506,28 +3921,71 @@ async def update_admin_user(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改平台成员")
     u = await db.get(AdminUser, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="成员不存在")
+    cur_role_row = (await db.execute(select(Role).where(Role.code == u.role))).scalar_one_or_none()
+    is_self = principal.user_id is not None and u.id == principal.user_id
+    if cur_role_row is not None and not is_self:
+        _assert_principal_dominates_role(
+            principal,
+            cur_role_row.code,
+            _safe_json_loads(cur_role_row.permissions_json, []),
+            cur_role_row.data_scope,
+            "修改",
+        )
+    elif u.role in RESERVED_SUPER_ROLE_CODES and not principal.is_super_admin:
+        raise HTTPException(status_code=403, detail="仅超级管理员可修改超级管理员或全通配符角色账号")
     changes: list[str] = []
     if body.display_name is not None:
         u.display_name = body.display_name.strip() or u.username
+    if body.email is not None:
+        u.email = _validate_optional_email(body.email)
+        changes.append("email")
     if body.role is not None:
         role_row = (await db.execute(select(Role).where(Role.code == body.role.strip()))).scalar_one_or_none()
         if role_row is None:
             raise HTTPException(status_code=400, detail=f"角色不存在: {body.role}")
+        if is_self and role_row.code != u.role:
+            raise HTTPException(status_code=400, detail="不能修改当前登录账号自身的角色，以防权限锁定")
+        _assert_principal_dominates_role(
+            principal,
+            role_row.code,
+            _safe_json_loads(role_row.permissions_json, []),
+            role_row.data_scope,
+            "授予",
+        )
+        old_role = u.role
         u.role = role_row.code
+        if old_role != role_row.code:
+            u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
         changes.append(f"role={role_row.code}")
     if body.allowed_app_ids is not None:
-        u.allowed_app_ids_json = json.dumps(sorted(set(body.allowed_app_ids)))
-        changes.append(f"apps={len(body.allowed_app_ids)}")
+        clean_app_ids = sorted(set(body.allowed_app_ids))
+        if not principal.is_super_admin and principal.data_scope != "all":
+            if is_self:
+                raise HTTPException(status_code=403, detail="安全策略：不可自行扩展自身负责的应用范围")
+            all_vks = (await db.execute(select(VirtualKey))).scalars().all()
+            own_ids = {vk.id for vk in all_vks if principal.can_access_app(vk)}
+            if not set(clean_app_ids).issubset(own_ids):
+                raise HTTPException(status_code=403, detail="安全策略：不可为成员分配超出自身数据范围的应用权限")
+        u.allowed_app_ids_json = json.dumps(clean_app_ids)
+        changes.append(f"apps={len(clean_app_ids)}")
     if body.active is not None:
+        if is_self and not body.active:
+            raise HTTPException(status_code=400, detail="不能停用当前登录的自身账号")
+        was_active = bool(u.active)
         u.active = body.active
+        if was_active and not body.active:
+            u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
         changes.append(f"active={body.active}")
     if body.password:
-        if len(body.password) < 6:
-            raise HTTPException(status_code=400, detail="密码长度不能少于 6 位")
+        if len(body.password.strip()) < 6:
+            raise HTTPException(status_code=400, detail="密码去除首尾空白后长度不能少于 6 位")
         u.password_hash = hash_password(body.password)
+        u.token_version = int(getattr(u, "token_version", 1) or 1) + 1
         changes.append("password_reset")
     await db.commit()
     await db.refresh(u)
@@ -2551,10 +4009,26 @@ async def delete_admin_user(
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可删除平台成员")
     u = await db.get(AdminUser, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="成员不存在")
+    if principal.user_id is not None and u.id == principal.user_id:
+        raise HTTPException(status_code=400, detail="不能删除当前登录的自身账号")
+    cur_role_row = (await db.execute(select(Role).where(Role.code == u.role))).scalar_one_or_none()
+    if cur_role_row is not None:
+        _assert_principal_dominates_role(
+            principal,
+            cur_role_row.code,
+            _safe_json_loads(cur_role_row.permissions_json, []),
+            cur_role_row.data_scope,
+            "删除",
+        )
+    elif u.role in RESERVED_SUPER_ROLE_CODES and not principal.is_super_admin:
+        raise HTTPException(status_code=403, detail="仅超级管理员可删除超级管理员或全通配符角色账号")
     uname = u.username
+    await db.execute(update(VirtualKey).where(VirtualKey.owner_user_id == user_id).values(owner_user_id=None))
     await db.delete(u)
     await db.commit()
     await record_admin_audit(
@@ -2594,25 +4068,39 @@ async def export_admin_audit_csv(
     resource_type: str = Query(default="all"),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(2000)
+    max_rows = 2000
+    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(max_rows + 1)
     if resource_type and resource_type != "all":
         stmt = stmt.where(AdminAuditLog.resource_type == resource_type)
-    rows = (await db.execute(stmt)).scalars().all()
+    rows = list((await db.execute(stmt)).scalars().all())
+    truncated = len(rows) > max_rows
+    if truncated:
+        rows = rows[:max_rows]
+
+    tz_offset_h = int(settings.omnigate_timezone_offset_hours)
+    tz_label = f"UTC{tz_offset_h:+d}"
+    tz_delta = timedelta(hours=tz_offset_h)
+
+    def _safe_csv_cell(val: Any) -> Any:
+        if isinstance(val, str) and val and (val[0] in ("\t", "\r", "\n") or val.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")):
+            return "'" + val
+        return val
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["时间(UTC)", "操作人", "角色", "动作", "资源类型", "操作对象", "变更明细", "来源 IP"])
+    writer.writerow([f"时间({tz_label})", "操作人", "角色", "动作", "资源类型", "操作对象", "变更明细", "来源 IP"])
     for r in rows:
+        local_dt = _to_local_csv_dt(r.created_at, tz_delta)
         writer.writerow(
             [
-                r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
-                r.actor_username,
-                r.actor_role,
-                r.action,
-                r.resource_type,
-                r.resource_name,
-                r.detail,
-                r.client_ip,
+                local_dt.strftime("%Y-%m-%d %H:%M:%S") if local_dt else "",
+                _safe_csv_cell(r.actor_username),
+                _safe_csv_cell(r.actor_role),
+                _safe_csv_cell(r.action),
+                _safe_csv_cell(r.resource_type),
+                _safe_csv_cell(r.resource_name),
+                _safe_csv_cell(r.detail),
+                _safe_csv_cell(r.client_ip),
             ]
         )
     csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
@@ -2620,7 +4108,10 @@ async def export_admin_audit_csv(
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-OmniGate-Truncated": "true" if truncated else "false",
+        },
     )
 
 
@@ -2632,11 +4123,37 @@ class ConfigImportRequest(BaseModel):
     dry_run: bool = False
 
 
-@router.get("/config/export", dependencies=[Depends(require_perm("rbac:manage"))])
-async def export_config_bundle(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    """导出脱敏后的平台配置快照（插件、Prompt 模板、角色、动态菜单），不包含任何上游密钥。"""
-    plugins_rows = (await db.execute(select(PluginConfig).order_by(PluginConfig.priority))).scalars().all()
-    prompts_rows = (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
+def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
+    try:
+        val = json.loads(raw or "")
+        return val if isinstance(val, type(fallback)) else fallback
+    except Exception:
+        return fallback
+
+
+@router.get("/config/export")
+async def export_config_bundle(
+    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """导出脱敏后的平台配置快照（插件、Prompt 模板、路由规则、角色、动态菜单），不包含任何上游密钥。"""
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="安全策略：仅全局数据视野管理员可导出平台配置快照")
+    plugins_rows = (
+        (await db.execute(select(PluginConfig).order_by(PluginConfig.priority))).scalars().all()
+        if principal.has_perm("plugins:read")
+        else []
+    )
+    prompts_rows = (
+        (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
+        if principal.has_perm("prompts:read")
+        else []
+    )
+    rules_rows = (
+        (await db.execute(select(RoutingRule).order_by(RoutingRule.priority, RoutingRule.id))).scalars().all()
+        if principal.has_perm("models:read")
+        else []
+    )
     roles_rows = (await db.execute(select(Role).order_by(Role.id))).scalars().all()
     menus_rows = (await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all()
     menu_code_by_id = {m.id: m.code for m in menus_rows}
@@ -2651,7 +4168,7 @@ async def export_config_bundle(db: AsyncSession = Depends(get_db)) -> dict[str, 
                 "enabled": p.enabled,
                 "priority": p.priority,
                 "fail_mode": p.fail_mode,
-                "config": json.loads(p.config_json or "{}"),
+                "config": _safe_json_loads(p.config_json, {}),
             }
             for p in plugins_rows
         ],
@@ -2666,16 +4183,32 @@ async def export_config_bundle(db: AsyncSession = Depends(get_db)) -> dict[str, 
             }
             for pt in prompts_rows
         ],
+        "routing_rules": [
+            {
+                "name": rr.name,
+                "description": rr.description,
+                "priority": rr.priority,
+                "enabled": rr.enabled,
+                "match_model": rr.match_model,
+                "match_department": rr.match_department,
+                "match_app_id": rr.match_app_id,
+                "min_chars": rr.min_chars,
+                "require_tools": rr.require_tools,
+                "require_media": rr.require_media,
+                "target_models": _safe_json_loads(rr.target_models_json, []),
+            }
+            for rr in rules_rows
+        ],
         "roles": [
             {
                 "code": r.code,
                 "name": r.name,
                 "description": r.description,
                 "data_scope": r.data_scope,
-                "permissions": json.loads(r.permissions_json or "[]"),
+                "permissions": _safe_json_loads(r.permissions_json, []),
             }
             for r in roles_rows
-            if r.code != "super_admin"
+            if r.code not in RESERVED_SUPER_ROLE_CODES
         ],
         "menus": [
             {
@@ -2706,82 +4239,362 @@ async def import_config_bundle(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     bundle = body.bundle or {}
-    if bundle.get("schema_version") != "omnigate.config.v1":
+    if not isinstance(bundle, dict) or bundle.get("schema_version") != "omnigate.config.v1":
         raise HTTPException(status_code=400, detail="不支持的配置快照版本（需要 omnigate.config.v1）")
 
-    summary = {"plugins_updated": 0, "prompts_upserted": 0, "roles_upserted": 0, "menus_upserted": 0}
+    summary = {
+        "plugins_updated": 0,
+        "prompts_upserted": 0,
+        "routing_rules_upserted": 0,
+        "roles_upserted": 0,
+        "menus_upserted": 0,
+    }
+
+    def _safe_int(val: Any, default: int, field_label: str) -> int:
+        if val is None or val == "":
+            return default
+        try:
+            if isinstance(val, bool):
+                raise ValueError("bool")
+            return int(val)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"配置字段 {field_label} 必须是有效整数") from exc
+
+    # Pre-validate permissions & inputs BEFORE creating/pruning any backup ConfigSnapshot so rejected
+    # requests (400/403) can never spam or erase real historical snapshots.
+    plugins_list = bundle.get("plugins") if isinstance(bundle.get("plugins"), list) else []
+    prompts_list = bundle.get("prompts") if isinstance(bundle.get("prompts"), list) else []
+    rules_list = bundle.get("routing_rules") if isinstance(bundle.get("routing_rules"), list) else []
+    raw_menus_list = bundle.get("menus") if isinstance(bundle.get("menus"), list) else []
+    roles_list = bundle.get("roles") if isinstance(bundle.get("roles"), list) else []
+
+    if plugins_list and not principal.is_super_admin:
+        if not principal.has_perm("plugins:write") or principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：导入插件配置需要全局 plugins:write 权限")
+    if prompts_list and not principal.is_super_admin:
+        if not principal.has_perm("prompts:write") or principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：导入 Prompt 模板需要全局 prompts:write 权限")
+    if rules_list and not principal.is_super_admin:
+        if not principal.has_perm("models:write") or principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：导入路由规则需要全局 models:write 权限")
+    if raw_menus_list and not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="安全策略：导入动态菜单与按钮需要全局数据视野权限")
+
+    for p_in in plugins_list:
+        if not isinstance(p_in, dict):
+            continue
+        pname = str(p_in.get("plugin_name") or p_in.get("name") or "").strip()
+        if not pname:
+            continue
+        raw_enabled = p_in.get("enabled")
+        if "enabled" in p_in and raw_enabled is not None and not isinstance(raw_enabled, bool):
+            raise HTTPException(status_code=400, detail=f"插件 {pname} 的 enabled 字段必须是布尔值")
+        if p_in.get("priority") is not None:
+            prio_chk = _safe_int(p_in.get("priority"), 0, f"plugins.{pname}.priority")
+            if prio_chk < 1 or prio_chk > 999:
+                raise HTTPException(status_code=400, detail=f"插件 {pname} 的 priority 必须在 1~999 之间")
+        _validate_plugin_update_payload(
+            pname,
+            principal,
+            enabled=raw_enabled if isinstance(raw_enabled, bool) else None,
+            fail_mode=str(p_in["fail_mode"]) if p_in.get("fail_mode") is not None else None,
+            config=p_in.get("config") if isinstance(p_in.get("config"), dict) else None,
+        )
+
+    for rr_in in rules_list:
+        if not isinstance(rr_in, dict):
+            continue
+        rname = str(rr_in.get("name") or "").strip()
+        raw_targets = rr_in.get("target_models")
+        targets = [str(m).strip() for m in raw_targets if str(m).strip()] if isinstance(raw_targets, list) else []
+        if not rname or not targets:
+            continue
+        _safe_int(rr_in.get("priority"), 10, f"routing_rules.{rname}.priority")
+        _safe_int(rr_in.get("min_chars"), 0, f"routing_rules.{rname}.min_chars")
+        if rr_in.get("match_app_id") is not None:
+            _safe_int(rr_in.get("match_app_id"), 0, f"routing_rules.{rname}.match_app_id")
+
+    for pt_in in prompts_list:
+        if not isinstance(pt_in, dict):
+            continue
+        pname = str(pt_in.get("name") or "").strip()
+        pcontent = str(pt_in.get("content") or "").strip()
+        if not pname or not pcontent:
+            continue
+        raw_scope = str(pt_in.get("target_scope") or "global").strip()
+        if raw_scope != "global":
+            if raw_scope.startswith("model:") and len(raw_scope) > 6:
+                pass
+            elif raw_scope.startswith("app:") and raw_scope[4:].isdigit():
+                pass
+            else:
+                raise HTTPException(status_code=400, detail=f"Prompt 模板「{pname}」的 target_scope 不合法：{raw_scope}")
+
+    existing_menus_check = {m.code: m for m in (await db.execute(select(MenuItem))).scalars().all()}
+    for m_in in raw_menus_list:
+        if not isinstance(m_in, dict):
+            continue
+        code = str(m_in.get("code") or "").strip()
+        if not code or not _SAFE_MENU_CODE_RE.match(code):
+            continue
+        node_type = str(m_in.get("node_type") or "menu").strip()
+        if node_type not in {"directory", "menu", "button"}:
+            raise HTTPException(status_code=400, detail=f"菜单 {code} 的 node_type 不合法：{node_type}")
+        route_type = str(m_in.get("route_type") or "builtin")
+        if route_type not in {"builtin", "iframe", "external"}:
+            route_type = "builtin"
+        _safe_int(m_in.get("sort_order"), 100, f"menus.{code}.sort_order")
+        cur_m_chk = existing_menus_check.get(code)
+        eff_node_type = cur_m_chk.node_type if cur_m_chk is not None else node_type
+        _validate_menu_url(str(m_in.get("external_url") or ""), route_type if eff_node_type == "menu" else "builtin")
+
+    existing_roles_check = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
+    for r_in in roles_list:
+        if not isinstance(r_in, dict):
+            continue
+        rcode = str(r_in.get("code") or "").strip().lower()
+        if not rcode or rcode in RESERVED_SUPER_ROLE_CODES or not _SAFE_ROLE_CODE_RE.match(rcode):
+            continue
+        raw_perms = r_in.get("permissions") if isinstance(r_in.get("permissions"), list) else []
+        dscope = r_in.get("data_scope") if r_in.get("data_scope") in {"all", "own"} else "all"
+        _assert_principal_dominates_role(principal, rcode, raw_perms, dscope, "导入")
+        cur_r = existing_roles_check.get(rcode)
+        if cur_r is not None:
+            _assert_principal_dominates_role(
+                principal, cur_r.code, _safe_json_loads(cur_r.permissions_json, []), cur_r.data_scope, "覆盖"
+            )
+
+    if not body.dry_run:
+        await create_config_snapshot(
+            db,
+            actor_username=principal.username,
+            change_summary="导入 JSON 配置快照前自动备份",
+        )
 
     # 1. Plugins
-    for p_in in bundle.get("plugins", []) or []:
+    for p_in in plugins_list:
+        if not isinstance(p_in, dict):
+            continue
         pname = str(p_in.get("plugin_name") or p_in.get("name") or "").strip()
         if not pname:
             continue
         row = await db.get(PluginConfig, pname)
         if row is not None:
+            raw_enabled = p_in.get("enabled")
+            if "enabled" in p_in and raw_enabled is not None and not isinstance(raw_enabled, bool):
+                raise HTTPException(status_code=400, detail=f"插件 {pname} 的 enabled 字段必须是布尔值")
+            prio_val = _safe_int(p_in.get("priority"), row.priority, f"plugins.{pname}.priority") if p_in.get("priority") is not None else None
+            if prio_val is not None and (prio_val < 1 or prio_val > 999):
+                raise HTTPException(status_code=400, detail=f"插件 {pname} 的 priority 必须在 1~999 之间")
+            sanitized_cfg = _validate_plugin_update_payload(
+                pname,
+                principal,
+                enabled=raw_enabled if isinstance(raw_enabled, bool) else None,
+                fail_mode=str(p_in["fail_mode"]) if p_in.get("fail_mode") is not None else None,
+                config=p_in.get("config") if isinstance(p_in.get("config"), dict) else None,
+            )
             summary["plugins_updated"] += 1
             if not body.dry_run:
-                row.enabled = bool(p_in.get("enabled", row.enabled))
-                if p_in.get("priority") is not None:
-                    row.priority = int(p_in["priority"])
+                if isinstance(raw_enabled, bool):
+                    row.enabled = raw_enabled
+                if prio_val is not None:
+                    row.priority = prio_val
                 if p_in.get("fail_mode") in {"closed", "open"}:
                     row.fail_mode = p_in["fail_mode"]
-                if isinstance(p_in.get("config"), dict):
-                    row.config_json = json.dumps(p_in["config"], ensure_ascii=False)
+                if sanitized_cfg is not None:
+                    row.config_json = json.dumps(sanitized_cfg, ensure_ascii=False)
 
     # 2. Prompts
     existing_prompts = {pt.name: pt for pt in (await db.execute(select(PromptTemplate))).scalars().all()}
-    for pt_in in bundle.get("prompts", []) or []:
+    prompts_list = bundle.get("prompts") if isinstance(bundle.get("prompts"), list) else []
+    if prompts_list and not principal.is_super_admin:
+        if not principal.has_perm("prompts:write") or principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：导入 Prompt 模板需要全局 prompts:write 权限")
+    for pt_in in prompts_list:
+        if not isinstance(pt_in, dict):
+            continue
         name = str(pt_in.get("name") or "").strip()
         content = str(pt_in.get("content") or "").strip()
         if not name or not content:
             continue
+        inject_mode = str(pt_in.get("inject_mode") or "prepend")
+        if inject_mode not in {"prepend", "append", "replace"}:
+            inject_mode = "prepend"
+        raw_scope = str(pt_in.get("target_scope") or "global").strip()
+        if raw_scope != "global":
+            if raw_scope.startswith("model:") and len(raw_scope) > 6:
+                pass
+            elif raw_scope.startswith("app:") and raw_scope[4:].isdigit():
+                pass
+            else:
+                raise HTTPException(status_code=400, detail=f"Prompt 模板「{name}」的 target_scope 不合法：{raw_scope}")
         summary["prompts_upserted"] += 1
         if not body.dry_run:
             cur = existing_prompts.get(name)
             if cur is None:
-                db.add(
-                    PromptTemplate(
-                        name=name,
-                        description=str(pt_in.get("description") or ""),
-                        content=content,
-                        target_scope=str(pt_in.get("target_scope") or "global"),
-                        inject_mode=str(pt_in.get("inject_mode") or "prepend"),
-                        enabled=bool(pt_in.get("enabled", True)),
-                        version=1,
-                    )
+                new_pt = PromptTemplate(
+                    name=name,
+                    description=str(pt_in.get("description") or ""),
+                    content=content,
+                    target_scope=raw_scope,
+                    inject_mode=inject_mode,
+                    enabled=bool(pt_in.get("enabled", True)),
+                    version=1,
                 )
+                db.add(new_pt)
+                existing_prompts[name] = new_pt
             else:
                 if cur.content != content:
                     cur.version = int(cur.version or 1) + 1
                 cur.content = content
-                cur.description = str(pt_in.get("description") or cur.description)
-                cur.target_scope = str(pt_in.get("target_scope") or cur.target_scope)
-                cur.inject_mode = str(pt_in.get("inject_mode") or cur.inject_mode)
+                if "description" in pt_in:
+                    cur.description = str(pt_in.get("description") or "")
+                cur.target_scope = raw_scope
+                cur.inject_mode = inject_mode
                 cur.enabled = bool(pt_in.get("enabled", cur.enabled))
 
-    # 3. Menus (upsert directories -> menus -> buttons in order)
+    # 2b. Routing Rules (optional; keyed by composite identity so same-name rules with different matchers don't collide)
+    rules_list = bundle.get("routing_rules") if isinstance(bundle.get("routing_rules"), list) else []
+    if rules_list and not principal.is_super_admin:
+        if not principal.has_perm("models:write") or principal.data_scope != "all":
+            raise HTTPException(status_code=403, detail="安全策略：导入路由规则需要全局 models:write 权限")
+    if rules_list:
+        def _rule_key(name: str, match_model: str, match_dept: str, match_app_id: int | None) -> tuple[str, str, str, int | None]:
+            return (name, match_model or "*", match_dept or "", match_app_id)
+
+        all_existing_rules = list((await db.execute(select(RoutingRule))).scalars().all())
+        existing_rules = {
+            _rule_key(rr.name, rr.match_model, rr.match_department, rr.match_app_id): rr
+            for rr in all_existing_rules
+        }
+        existing_by_name: dict[str, list[RoutingRule]] = {}
+        for rr in all_existing_rules:
+            existing_by_name.setdefault(rr.name, []).append(rr)
+        incoming_name_counts: dict[str, int] = {}
+        for rr_in in rules_list:
+            if isinstance(rr_in, dict):
+                rn = str(rr_in.get("name") or "").strip()
+                if rn:
+                    incoming_name_counts[rn] = incoming_name_counts.get(rn, 0) + 1
+
+        for rr_in in rules_list:
+            if not isinstance(rr_in, dict):
+                continue
+            rname = str(rr_in.get("name") or "").strip()
+            raw_targets = rr_in.get("target_models")
+            targets = [str(m).strip() for m in raw_targets if str(m).strip()] if isinstance(raw_targets, list) else []
+            if not rname or not targets:
+                continue
+            rr_prio = _safe_int(rr_in.get("priority"), 10, f"routing_rules.{rname}.priority")
+            rr_min_chars = max(0, _safe_int(rr_in.get("min_chars"), 0, f"routing_rules.{rname}.min_chars"))
+            rr_app_id = _safe_int(rr_in.get("match_app_id"), 0, f"routing_rules.{rname}.match_app_id") if rr_in.get("match_app_id") is not None else None
+            if rr_app_id is not None and rr_app_id <= 0:
+                rr_app_id = None
+            rr_model = str(rr_in.get("match_model") or "*")
+            rr_dept = str(rr_in.get("match_department") or "")
+            rkey = _rule_key(rname, rr_model, rr_dept, rr_app_id)
+            summary["routing_rules_upserted"] += 1
+            if not body.dry_run:
+                cur_rr = existing_rules.get(rkey)
+                # Fall back to single-rule-by-name upsert ONLY when unambiguous (unique in both DB & bundle)
+                if cur_rr is None and incoming_name_counts.get(rname, 0) == 1 and len(existing_by_name.get(rname, [])) == 1:
+                    cur_rr = existing_by_name[rname][0]
+                if cur_rr is None:
+                    new_rr = RoutingRule(
+                        name=rname,
+                        description=str(rr_in.get("description") or ""),
+                        priority=rr_prio,
+                        enabled=bool(rr_in.get("enabled", True)),
+                        match_model=rr_model,
+                        match_department=rr_dept,
+                        match_app_id=rr_app_id,
+                        min_chars=rr_min_chars,
+                        require_tools=bool(rr_in.get("require_tools", False)),
+                        require_media=bool(rr_in.get("require_media", False)),
+                        target_models_json=json.dumps(targets, ensure_ascii=False),
+                    )
+                    db.add(new_rr)
+                    existing_rules[rkey] = new_rr
+                    existing_by_name.setdefault(rname, []).append(new_rr)
+                else:
+                    old_key = _rule_key(cur_rr.name, cur_rr.match_model, cur_rr.match_department, cur_rr.match_app_id)
+                    if "description" in rr_in:
+                        cur_rr.description = str(rr_in.get("description") or "")
+                    cur_rr.priority = rr_prio
+                    cur_rr.enabled = bool(rr_in.get("enabled", cur_rr.enabled))
+                    cur_rr.match_model = rr_model
+                    if "match_department" in rr_in:
+                        cur_rr.match_department = rr_dept
+                    if "match_app_id" in rr_in:
+                        cur_rr.match_app_id = rr_app_id
+                    cur_rr.min_chars = rr_min_chars
+                    cur_rr.require_tools = bool(rr_in.get("require_tools", cur_rr.require_tools))
+                    cur_rr.require_media = bool(rr_in.get("require_media", cur_rr.require_media))
+                    cur_rr.target_models_json = json.dumps(targets, ensure_ascii=False)
+                    if old_key != rkey:
+                        existing_rules.pop(old_key, None)
+                        existing_rules[rkey] = cur_rr
+
+    # 3. Menus (upsert directories -> menus -> buttons in order so parent_code always resolves)
     existing_menus = {m.code: m for m in (await db.execute(select(MenuItem))).scalars().all()}
-    for m_in in bundle.get("menus", []) or []:
+    menus_list = bundle.get("menus") if isinstance(bundle.get("menus"), list) else []
+    _node_order = {"directory": 0, "menu": 1, "button": 2}
+    menus_list = sorted(
+        [m for m in menus_list if isinstance(m, dict)],
+        key=lambda m: _node_order.get(str(m.get("node_type") or "menu").strip(), 1),
+    )
+    for m_in in menus_list:
+        if not isinstance(m_in, dict):
+            continue
         code = str(m_in.get("code") or "").strip()
         if not code or not _SAFE_MENU_CODE_RE.match(code):
             continue
+        node_type = str(m_in.get("node_type") or "menu").strip()
+        if node_type not in {"directory", "menu", "button"}:
+            raise HTTPException(status_code=400, detail=f"菜单 {code} 的 node_type 不合法：{node_type}")
+        route_type = str(m_in.get("route_type") or "builtin")
+        if route_type not in {"builtin", "iframe", "external"}:
+            route_type = "builtin"
+        sort_order_val = _safe_int(m_in.get("sort_order"), 100, f"menus.{code}.sort_order")
+        cur_m_pre = existing_menus.get(code)
+        eff_node_type = cur_m_pre.node_type if cur_m_pre is not None else node_type
+        validated_ext_url = _validate_menu_url(
+            str(m_in.get("external_url") or ""),
+            route_type if eff_node_type == "menu" else "builtin",
+        )
         summary["menus_upserted"] += 1
         if not body.dry_run:
             pcode = m_in.get("parent_code")
-            pid = existing_menus[pcode].id if (pcode and pcode in existing_menus) else None
+            pid = existing_menus[pcode].id if (isinstance(pcode, str) and pcode in existing_menus) else None
             cur_m = existing_menus.get(code)
+            perm_code = str(m_in.get("perm_code") or "").strip()
+            if perm_code and not _SAFE_PERM_CODE_RE.match(perm_code):
+                perm_code = ""
             if cur_m is None:
+                resolved_pid: int | None = None
+                if node_type == "directory":
+                    resolved_pid = None
+                    perm_code = ""
+                elif pid is not None:
+                    parent_obj = next((pm for pm in existing_menus.values() if pm.id == pid), None)
+                    if parent_obj is not None and (
+                        (node_type == "menu" and parent_obj.node_type == "directory")
+                        or (node_type == "button" and parent_obj.node_type == "menu")
+                    ):
+                        resolved_pid = pid
+                if node_type == "button" and resolved_pid is None:
+                    continue
                 new_m = MenuItem(
-                    parent_id=pid,
+                    parent_id=resolved_pid,
                     code=code,
                     name=str(m_in.get("name") or code),
-                    node_type=str(m_in.get("node_type") or "menu"),
-                    route_type=str(m_in.get("route_type") or "builtin"),
+                    node_type=node_type,
+                    route_type=route_type if node_type == "menu" else "builtin",
                     component_key=str(m_in.get("component_key") or ""),
-                    external_url=_validate_menu_url(str(m_in.get("external_url") or ""), str(m_in.get("route_type") or "builtin")),
-                    perm_code=str(m_in.get("perm_code") or ""),
+                    external_url=validated_ext_url,
+                    perm_code=perm_code,
                     icon=str(m_in.get("icon") or ""),
-                    sort_order=int(m_in.get("sort_order", 100)),
+                    sort_order=sort_order_val,
                     visible=bool(m_in.get("visible", True)),
                     enabled=bool(m_in.get("enabled", True)),
                     is_system=False,
@@ -2792,43 +4605,107 @@ async def import_config_bundle(
                 existing_menus[code] = new_m
             else:
                 cur_m.name = str(m_in.get("name") or cur_m.name)
-                cur_m.sort_order = int(m_in.get("sort_order", cur_m.sort_order))
+                cur_m.sort_order = sort_order_val
                 cur_m.visible = bool(m_in.get("visible", cur_m.visible))
+                if "icon" in m_in:
+                    cur_m.icon = str(m_in.get("icon") or "")
                 if cur_m.code != "menu_rbac":
                     cur_m.enabled = bool(m_in.get("enabled", cur_m.enabled))
-                cur_m.description = str(m_in.get("description") or cur_m.description)
+                if "parent_code" in m_in and cur_m.node_type != "directory":
+                    if pid is None and cur_m.node_type != "button":
+                        cur_m.parent_id = None
+                    elif pid is not None and pid != cur_m.id:
+                        parent_obj = next((pm for pm in existing_menus.values() if pm.id == pid), None)
+                        valid_parent = (
+                            parent_obj is not None
+                            and (
+                                (cur_m.node_type == "menu" and parent_obj.node_type == "directory")
+                                or (cur_m.node_type == "button" and parent_obj.node_type == "menu")
+                            )
+                        )
+                        if valid_parent:
+                            # Guard against cycle
+                            id_map = {pm.id: pm for pm in existing_menus.values()}
+                            cursor = parent_obj
+                            seen_ids = {cur_m.id}
+                            has_cycle = False
+                            while cursor is not None:
+                                if cursor.id in seen_ids:
+                                    has_cycle = True
+                                    break
+                                seen_ids.add(cursor.id)
+                                cursor = id_map.get(cursor.parent_id) if cursor.parent_id is not None else None
+                            if not has_cycle:
+                                cur_m.parent_id = pid
+                if not cur_m.is_system:
+                    if cur_m.node_type == "menu":
+                        cur_m.route_type = route_type
+                        cur_m.component_key = str(m_in.get("component_key") or cur_m.component_key)
+                        cur_m.external_url = validated_ext_url
+                    if cur_m.node_type in {"menu", "button"} and perm_code:
+                        cur_m.perm_code = perm_code
+                if "description" in m_in:
+                    cur_m.description = str(m_in.get("description") or "")
 
     # 4. Roles
     _, extra_codes = await get_all_menus_and_perm_codes(db)
     existing_roles = {r.code: r for r in (await db.execute(select(Role))).scalars().all()}
-    for r_in in bundle.get("roles", []) or []:
-        rcode = str(r_in.get("code") or "").strip().lower()
-        if not rcode or rcode == "super_admin" or not _SAFE_ROLE_CODE_RE.match(rcode):
+    changed_role_codes: set[str] = set()
+    roles_list = bundle.get("roles") if isinstance(bundle.get("roles"), list) else []
+    for r_in in roles_list:
+        if not isinstance(r_in, dict):
             continue
+        rcode = str(r_in.get("code") or "").strip().lower()
+        if not rcode or rcode in RESERVED_SUPER_ROLE_CODES or not _SAFE_ROLE_CODE_RE.match(rcode):
+            continue
+        raw_perms = r_in.get("permissions") if isinstance(r_in.get("permissions"), list) else []
+        dscope = r_in.get("data_scope") if r_in.get("data_scope") in {"all", "own"} else "all"
+        has_wildcard = any(str(p).strip() == "*" for p in raw_perms)
+        _assert_principal_dominates_role(principal, rcode, raw_perms, dscope, "导入")
+        cur_r = existing_roles.get(rcode)
+        if cur_r is not None:
+            _assert_principal_dominates_role(
+                principal,
+                cur_r.code,
+                _safe_json_loads(cur_r.permissions_json, []),
+                cur_r.data_scope,
+                "覆盖",
+            )
         summary["roles_upserted"] += 1
         if not body.dry_run:
-            perms = expand_permissions(r_in.get("permissions") or [], extra_codes)
-            dscope = r_in.get("data_scope") if r_in.get("data_scope") in {"all", "own"} else "all"
-            cur_r = existing_roles.get(rcode)
+            perms = ["*"] if has_wildcard else expand_permissions(raw_perms, extra_codes)
+            new_perms_json = json.dumps(perms, ensure_ascii=False)
             if cur_r is None:
-                db.add(
-                    Role(
-                        code=rcode,
-                        name=str(r_in.get("name") or rcode),
-                        description=str(r_in.get("description") or ""),
-                        is_system=False,
-                        data_scope=dscope,
-                        permissions_json=json.dumps(perms, ensure_ascii=False),
-                    )
+                new_r = Role(
+                    code=rcode,
+                    name=str(r_in.get("name") or rcode),
+                    description=str(r_in.get("description") or ""),
+                    is_system=False,
+                    data_scope=dscope,
+                    permissions_json=new_perms_json,
                 )
+                db.add(new_r)
+                existing_roles[rcode] = new_r
             else:
+                if cur_r.data_scope != dscope or cur_r.permissions_json != new_perms_json:
+                    changed_role_codes.add(rcode)
                 cur_r.name = str(r_in.get("name") or cur_r.name)
                 cur_r.description = str(r_in.get("description") or cur_r.description)
                 cur_r.data_scope = dscope
-                cur_r.permissions_json = json.dumps(perms, ensure_ascii=False)
+                cur_r.permissions_json = new_perms_json
 
     if not body.dry_run:
-        await db.commit()
+        if changed_role_codes:
+            await db.execute(
+                update(AdminUser)
+                .where(AdminUser.role.in_(changed_role_codes))
+                .values(token_version=func.coalesce(AdminUser.token_version, 1) + 1)
+            )
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="导入配置失败：存在冲突的唯一标识") from exc
         await plugin_manager.sync_from_db(db)
         await record_admin_audit(
             db,
@@ -2836,7 +4713,7 @@ async def import_config_bundle(
             action="config.import",
             resource_type="config",
             resource_name="JSON 配置快照",
-            detail=f"plugins={summary['plugins_updated']}, prompts={summary['prompts_upserted']}, roles={summary['roles_upserted']}, menus={summary['menus_upserted']}",
+            detail=f"plugins={summary['plugins_updated']}, prompts={summary['prompts_upserted']}, rules={summary['routing_rules_upserted']}, roles={summary['roles_upserted']}, menus={summary['menus_upserted']}",
             request=request,
         )
     return {"ok": True, "dry_run": body.dry_run, "summary": summary}
@@ -2851,13 +4728,117 @@ class ExternalPluginSourceRequest(BaseModel):
     code: str
 
 
-@router.get("/plugins/external-files", dependencies=[Depends(require_perm("plugins:ide"))])
+_FORBIDDEN_PLUGIN_IMPORTS = {
+    "os",
+    "subprocess",
+    "sys",
+    "ctypes",
+    "importlib",
+    "shutil",
+    "socket",
+    "pathlib",
+    "pickle",
+    "marshal",
+    "pty",
+    "signal",
+    "multiprocessing",
+    "builtins",
+    "urllib",
+    "http",
+    "httpx",
+    "requests",
+    "aiohttp",
+    "sqlalchemy",
+    "sqlite3",
+    "webbrowser",
+    "tempfile",
+    "glob",
+    "inspect",
+    "io",
+    "codecs",
+    "runpy",
+    "code",
+    "importlib_metadata",
+}
+_FORBIDDEN_PLUGIN_CALLS = {
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "open",
+    "breakpoint",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
+}
+_FORBIDDEN_PLUGIN_ATTRS = {
+    "__subclasses__",
+    "__builtins__",
+    "__globals__",
+    "__code__",
+    "__import__",
+    "__loader__",
+    "__spec__",
+    "__bases__",
+    "__mro__",
+    "__dict__",
+}
+
+
+def _validate_external_plugin_ast(code: str, filename: str) -> None:
+    """Static AST security guard for Plugin IDE preventing arbitrary OS/filesystem/network/sandbox escape."""
+    try:
+        tree = ast.parse(code, filename=filename, mode="exec")
+    except SyntaxError as exc:
+        raise HTTPException(status_code=400, detail=f"Python 语法检查未通过（第 {exc.lineno} 行）：{exc.msg}") from exc
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = (alias.name or "").split(".", 1)[0]
+                if root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"安全策略拦截：外部插件禁止导入高危模块「{alias.name}」",
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            root_mod = mod_name.split(".", 1)[0]
+            if node.level > 0 or root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：外部插件禁止从「{mod_name or '.'}」导入模块",
+                )
+            if mod_name.startswith("app.") and mod_name not in {"app.core.plugin_engine", "app.core.errors"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：外部插件仅允许从 app.core.plugin_engine / app.core.errors 导入，禁止访问「{mod_name}」",
+                )
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PLUGIN_CALLS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：外部插件禁止调用高危内置函数「{node.func.id}()」",
+                )
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_PLUGIN_ATTRS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全策略拦截：外部插件禁止访问受限反射属性「{node.attr}」",
+                )
+
+
+@router.get("/plugins/external-files", dependencies=[Depends(require_super_admin)])
 async def list_external_plugin_files() -> list[dict[str, Any]]:
     target_dir = resolve_plugins_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = target_dir.resolve()
     files: list[dict[str, Any]] = []
     for py_file in sorted(target_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
+        if py_file.name.startswith("_") or py_file.is_symlink() or py_file.resolve().parent != resolved_root:
             continue
         files.append(
             {
@@ -2874,22 +4855,42 @@ async def save_external_plugin_file(
     filename: str,
     body: ExternalPluginSourceRequest,
     request: Request,
-    principal: AuthPrincipal = Depends(require_perm("plugins:ide")),
+    principal: AuthPrincipal = Depends(require_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
         raise HTTPException(status_code=400, detail="文件名不合法（仅允许字母开头、字母数字下划线 + .py 后缀）")
-    try:
-        compile(body.code, filename, "exec")
-    except SyntaxError as exc:
-        raise HTTPException(status_code=400, detail=f"Python 语法检查未通过（第 {exc.lineno} 行）：{exc.msg}") from exc
+    if not body.code or not body.code.strip():
+        raise HTTPException(status_code=400, detail="插件代码不能为空")
+    if len(body.code.encode("utf-8")) > 262144:
+        raise HTTPException(status_code=400, detail="插件代码体积超出 256 KB 上限")
+    _validate_external_plugin_ast(body.code, filename)
 
     target_dir = resolve_plugins_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     target_file = target_dir / filename
+    if target_file.is_symlink() or target_file.resolve().parent != target_dir.resolve():
+        raise HTTPException(status_code=400, detail="非法插件文件路径（禁止越界符号链接）")
+
+    existed_before = target_file.exists()
+    prev_content = target_file.read_text(encoding="utf-8") if existed_before else None
     target_file.write_text(body.code, encoding="utf-8")
 
     reload_res = load_external_plugins()
+    file_errs = [e for e in (reload_res.get("errors") or []) if e.get("file") == filename]
+    if file_errs:
+        # Roll back broken plugin file so disk & runtime stay consistent
+        if existed_before and prev_content is not None:
+            target_file.write_text(prev_content, encoding="utf-8")
+        else:
+            target_file.unlink(missing_ok=True)
+        load_external_plugins()
+        await plugin_manager.sync_from_db(db)
+        raise HTTPException(
+            status_code=400,
+            detail=f"插件加载失败，已自动回滚：{file_errs[0].get('error', '未知错误')}",
+        )
+
     await plugin_manager.sync_from_db(db)
     await record_admin_audit(
         db, principal, action="plugin_ide.save", resource_type="plugin", resource_name=filename, request=request
@@ -2901,22 +4902,32 @@ async def save_external_plugin_file(
 async def delete_external_plugin_file(
     filename: str,
     request: Request,
-    principal: AuthPrincipal = Depends(require_perm("plugins:ide")),
+    principal: AuthPrincipal = Depends(require_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if not _SAFE_PLUGIN_FILENAME_RE.match(filename):
         raise HTTPException(status_code=400, detail="文件名不合法")
     target_dir = resolve_plugins_dir()
     target_file = target_dir / filename
+    if target_file.is_symlink() or target_file.resolve().parent != target_dir.resolve():
+        raise HTTPException(status_code=400, detail="非法插件文件路径（禁止越界符号链接）")
     if not target_file.exists():
         raise HTTPException(status_code=404, detail="外部插件文件不存在")
+
+    before_ext = {p.name for p in plugin_manager.all_plugins() if plugin_manager.is_external(p.name)}
     target_file.unlink()
     reload_res = load_external_plugins()
+    after_ext = {p.name for p in plugin_manager.all_plugins() if plugin_manager.is_external(p.name)}
+    removed_names = before_ext - after_ext
+    if removed_names:
+        await db.execute(delete(KeyPluginOverride).where(KeyPluginOverride.plugin_name.in_(removed_names)))
+        await db.execute(delete(PluginConfig).where(PluginConfig.name.in_(removed_names)))
+        await db.commit()
     await plugin_manager.sync_from_db(db)
     await record_admin_audit(
         db, principal, action="plugin_ide.delete", resource_type="plugin", resource_name=filename, request=request
     )
-    return {"ok": True, "deleted": filename, "reload": reload_res}
+    return {"ok": True, "deleted": filename, "removed_plugins": sorted(removed_names), "reload": reload_res}
 
 
 # ==================== DIAGNOSTICS: LIVE ERROR CODE CATALOG (#9) ====================
@@ -3001,13 +5012,23 @@ async def get_error_catalog(
             "customized": False,
         },
         {
-            "code": "rate_limit_exceeded",
+            "code": "rpm_limit_exceeded",
             "http_status": 429,
             "source": "gateway",
             "plugin": "rate_limit",
             "retryable": True,
-            "message": "触发 RPM / TPM 滑动窗口限流",
-            "suggestion": "遵循响应头 Retry-After 秒数退避重试",
+            "message": "触发 RPM 每分钟请求数滑动窗口限流",
+            "suggestion": "遵循响应头 Retry-After 秒数退避重试，或在应用模型授权中调高 RPM 上限",
+            "customized": False,
+        },
+        {
+            "code": "tpm_limit_exceeded",
+            "http_status": 429,
+            "source": "gateway",
+            "plugin": "rate_limit",
+            "retryable": True,
+            "message": "触发 TPM 每分钟 Token 吞吐量滑动窗口限流",
+            "suggestion": "遵循响应头 Retry-After 秒数退避重试、精简上下文或调高 TPM 上限",
             "customized": False,
         },
         {
@@ -3021,7 +5042,7 @@ async def get_error_catalog(
             "customized": False,
         },
         {
-            "code": "prompt_injection_detected",
+            "code": "prompt_injection_blocked",
             "http_status": 403,
             "source": "gateway",
             "plugin": "prompt_injection_guard",
@@ -3101,10 +5122,19 @@ def _resolve_sqlite_db_path() -> Path | None:
     return p if p.exists() else None
 
 
-@router.get("/maintenance/storage-info", dependencies=[Depends(require_perm("logs:read"))])
-async def get_storage_info(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+@router.get("/maintenance/storage-info")
+async def get_storage_info(
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可查看平台存储概览")
     audit_count = int((await db.scalar(select(func.count(AuditLog.id)))) or 0)
-    admin_audit_count = int((await db.scalar(select(func.count(AdminAuditLog.id)))) or 0)
+    admin_audit_count = (
+        int((await db.scalar(select(func.count(AdminAuditLog.id)))) or 0)
+        if principal.has_perm("admin_audit:read")
+        else 0
+    )
     oldest_audit = await db.scalar(select(func.min(AuditLog.created_at)))
     db_path = _resolve_sqlite_db_path()
     db_size_bytes = db_path.stat().st_size if db_path else 0
@@ -3121,18 +5151,24 @@ async def get_storage_info(db: AsyncSession = Depends(get_db)) -> dict[str, Any]
 async def cleanup_expired_logs(
     body: LogCleanupRequest,
     request: Request,
-    principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
+    principal: AuthPrincipal = Depends(require_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """按保留天数安全清理历史代理审计日志与可选管理操作审计日志。"""
     db_path = _resolve_sqlite_db_path()
     size_before = db_path.stat().st_size if db_path else 0
 
+    from app.db.models import QualityEvalRecord, ShadowCompareRecord
+
     cutoff = datetime.now(timezone.utc) - timedelta(days=body.retention_days)
     if body.retention_days == 0:
         res_audit = await db.execute(delete(AuditLog))
+        await db.execute(delete(QualityEvalRecord))
+        await db.execute(delete(ShadowCompareRecord))
     else:
         res_audit = await db.execute(delete(AuditLog).where(AuditLog.created_at < cutoff))
+        await db.execute(delete(QualityEvalRecord).where(QualityEvalRecord.created_at < cutoff))
+        await db.execute(delete(ShadowCompareRecord).where(ShadowCompareRecord.created_at < cutoff))
     deleted_audit = int(res_audit.rowcount or 0)
 
     deleted_admin = 0
@@ -3149,6 +5185,10 @@ async def cleanup_expired_logs(
         try:
             await db.execute(text("PRAGMA optimize"))
             await db.commit()
+            if ":memory:" not in settings.omnigate_database_url:
+                async with engine.connect() as vconn:
+                    vconn = await vconn.execution_options(isolation_level="AUTOCOMMIT")
+                    await vconn.execute(text("VACUUM"))
         except Exception:
             pass
 
@@ -3171,3 +5211,295 @@ async def cleanup_expired_logs(
         "db_size_before_kb": round(size_before / 1024, 1),
         "db_size_after_kb": round(size_after / 1024, 1),
     }
+
+
+# ==================== MODEL SUNSET NOTIFICATIONS & SMTP SETTINGS ====================
+
+
+class SmtpConfigUpdateRequest(BaseModel):
+    enabled: bool = False
+    host: str = ""
+    port: int = 587
+    username: str = ""
+    password: str | None = None
+    from_email: str = ""
+    use_tls: bool = True
+    use_ssl: bool = False
+    extra_recipients: str = ""
+
+
+class SmtpTestRequest(BaseModel):
+    to_email: str = ""
+
+
+@router.post("/models/{model_id}/sunset-notify")
+async def trigger_model_sunset_notify(
+    model_id: int,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """立即向所有用户发送指定模型的下线预警（邮件 + 站内通知）"""
+    result = await db.execute(
+        select(ProviderModel)
+        .options(selectinload(ProviderModel.provider))
+        .where(ProviderModel.id == model_id)
+    )
+    pm = result.scalar_one_or_none()
+    if pm is None:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    if pm.sunset_at is None:
+        raise HTTPException(status_code=400, detail="该模型尚未设置计划下线时间")
+    summary = await dispatch_model_sunset_notification(db, pm, phase="upcoming")
+    await record_admin_audit(
+        db,
+        principal,
+        action="model.sunset_notify_manual",
+        resource_type="model",
+        resource_name=pm.model_name,
+        detail=f"channels={summary['channels']}, email={summary['email_sent']} ({len(summary['email_recipients'])}人)",
+        request=request,
+    )
+    return {"ok": True, **summary}
+
+
+@router.post("/notifications/check-sunsets")
+async def run_sunset_check_now(
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """立即执行一次模型下线巡检并派发到期预警/自动停用"""
+    return await check_and_dispatch_model_sunsets(db)
+
+
+@router.get("/notifications")
+async def list_in_app_notifications(
+    limit: int = Query(default=40, ge=1, le=100),
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """获取当前用户的站内通知列表、未读数以及即将下线的模型预告"""
+    uname = principal.username or "admin"
+    rows = (
+        await db.execute(
+            select(InAppNotification)
+            .where(or_(InAppNotification.recipient_username == "*", InAppNotification.recipient_username == uname))
+            .order_by(desc(InAppNotification.id))
+            .limit(limit)
+        )
+    ).scalars().all()
+    notif_ids = [r.id for r in rows]
+    read_ids: set[int] = set()
+    if notif_ids:
+        read_ids = set(
+            (
+                await db.execute(
+                    select(NotificationRead.notification_id).where(
+                        NotificationRead.username == uname,
+                        NotificationRead.notification_id.in_(notif_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    items = [
+        {
+            "id": r.id,
+            "title": r.title,
+            "content": r.content,
+            "level": r.level,
+            "category": r.category,
+            "related_model": r.related_model,
+            "is_read": r.id in read_ids,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+    read_subq = select(NotificationRead.notification_id).where(NotificationRead.username == uname)
+    unread_count = int(
+        (
+            await db.scalar(
+                select(func.count(InAppNotification.id)).where(
+                    or_(InAppNotification.recipient_username == "*", InAppNotification.recipient_username == uname),
+                    InAppNotification.id.not_in(read_subq),
+                )
+            )
+        )
+        or 0
+    )
+
+    # Also return upcoming sunset models for quick overview banner (only for enabled providers)
+    now = datetime.now(timezone.utc)
+    sunset_models = (
+        await db.execute(
+            select(ProviderModel)
+            .join(Provider, ProviderModel.provider_id == Provider.id)
+            .options(selectinload(ProviderModel.provider))
+            .where(
+                Provider.enabled.is_(True),
+                ProviderModel.enabled.is_(True),
+                ProviderModel.sunset_at.is_not(None),
+            )
+            .order_by(ProviderModel.sunset_at)
+        )
+    ).scalars().all()
+    upcoming = []
+    for pm in sunset_models:
+        s_at = pm.sunset_at
+        if s_at is None:
+            continue
+        if s_at.tzinfo is None:
+            s_at = s_at.replace(tzinfo=timezone.utc)
+        hours_left = round((s_at - now).total_seconds() / 3600, 1)
+        upcoming.append(
+            {
+                "model_id": pm.id,
+                "model_name": pm.model_name,
+                "provider_name": pm.provider.name if pm.provider else "",
+                "sunset_at": s_at.isoformat(),
+                "hours_left": hours_left,
+                "notice_hours": int(pm.sunset_notice_hours or 24),
+                "replacement_model": pm.sunset_replacement_model or "",
+                "note": pm.sunset_note or "",
+                "notified": pm.sunset_notified_at is not None,
+            }
+        )
+
+    return {"items": items, "unread_count": unread_count, "upcoming_sunsets": upcoming}
+
+
+@router.post("/notifications/{notif_id}/read")
+async def mark_notification_read(
+    notif_id: int,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    uname = principal.username or "admin"
+    notif = await db.get(InAppNotification, notif_id)
+    if notif is None or notif.recipient_username not in {"*", uname}:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    exists = (
+        await db.execute(
+            select(NotificationRead).where(
+                NotificationRead.notification_id == notif_id,
+                NotificationRead.username == uname,
+            )
+        )
+    ).scalar_one_or_none()
+    if exists is None:
+        db.add(NotificationRead(notification_id=notif_id, username=uname))
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+    return {"ok": True, "id": notif_id}
+
+
+@router.post("/notifications/read-all")
+async def mark_all_notifications_read(
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    uname = principal.username or "admin"
+    all_ids = list(
+        (
+            await db.execute(
+                select(InAppNotification.id).where(
+                    or_(InAppNotification.recipient_username == "*", InAppNotification.recipient_username == uname)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if all_ids:
+        existing = set(
+            (
+                await db.execute(
+                    select(NotificationRead.notification_id).where(
+                        NotificationRead.username == uname,
+                        NotificationRead.notification_id.in_(all_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for nid in all_ids:
+            if nid not in existing:
+                db.add(NotificationRead(notification_id=nid, username=uname))
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+    return {"ok": True, "marked": len(all_ids)}
+
+
+@router.get("/settings/smtp")
+async def get_smtp_settings(
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可查看 SMTP 配置")
+    cfg = await load_smtp_config(db, mask_password=True)
+    recipients = await collect_all_recipient_emails(db, str(cfg.get("extra_recipients") or ""))
+    return {**cfg, "recipient_count": len(recipients), "recipient_preview": recipients[:10]}
+
+
+@router.put("/settings/smtp")
+async def update_smtp_settings(
+    body: SmtpConfigUpdateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可修改 SMTP 配置")
+    cfg = await save_smtp_config(db, body.model_dump())
+    recipients = await collect_all_recipient_emails(db, str(cfg.get("extra_recipients") or ""))
+    await record_admin_audit(
+        db,
+        principal,
+        action="settings.smtp_update",
+        resource_type="config",
+        resource_name=cfg.get("host") or "smtp",
+        detail=f"enabled={cfg.get('enabled')}, port={cfg.get('port')}, recipients={len(recipients)}",
+        request=request,
+    )
+    return {**cfg, "recipient_count": len(recipients), "recipient_preview": recipients[:10]}
+
+
+@router.post("/settings/smtp/test")
+async def test_smtp_settings(
+    body: SmtpTestRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可测试 SMTP 配置")
+    to_email = body.to_email.strip()
+    if to_email:
+        to_email = _validate_optional_email(to_email)
+        recipients = [to_email]
+    else:
+        raise HTTPException(status_code=400, detail="请指定测试收件人邮箱 (to_email)，避免向全平台用户群发测试邮件")
+    ok, detail = await send_email_via_smtp(
+        db,
+        recipients,
+        subject="[OmniGate] 邮件通知通道连通性测试",
+        text_body="这是一封来自 OmniGate AI 模型代理网关的测试邮件，说明您的 SMTP 邮件通道配置成功。",
+        html_body="<p>这是一封来自 <strong>OmniGate AI 模型代理网关</strong> 的测试邮件，说明您的 SMTP 邮件通道配置成功。</p>",
+    )
+    await record_admin_audit(
+        db,
+        principal,
+        action="settings.smtp_test",
+        resource_type="config",
+        resource_name=recipients[0],
+        detail=f"ok={ok}, detail={str(detail)[:160]}",
+        request=request,
+    )
+    return {"ok": ok, "detail": detail, "recipients": recipients}

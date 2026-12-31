@@ -56,6 +56,7 @@ ALL_PERMISSION_CODES: list[str] = [
 PERMISSION_LABEL_MAP: dict[str, str] = {
     item["code"]: item["label"] for grp in PERMISSION_GROUPS for item in grp["items"]
 }
+RESERVED_SUPER_ROLE_CODES: frozenset[str] = frozenset({"super_admin", "admin"})
 
 DEFAULT_SYSTEM_ROLES: list[dict[str, Any]] = [
     {
@@ -101,7 +102,6 @@ DEFAULT_SYSTEM_ROLES: list[dict[str, Any]] = [
             "prompts:read",
             "apps:read",
             "apps:write",
-            "apps:grant",
             "tester:use",
             "overview:read",
             "logs:read",
@@ -465,12 +465,25 @@ def serialize_menu_row(m: Any) -> dict[str, Any]:
 
 def build_menu_tree(rows: list[Any]) -> list[dict[str, Any]]:
     ordered = sorted(rows, key=lambda x: (int(x.sort_order or 0), x.id))
+    row_map = {r.id: r for r in ordered}
     nodes = {r.id: serialize_menu_row(r) for r in ordered}
     roots: list[dict[str, Any]] = []
+
+    def _creates_cycle(node_id: int, parent_id: int) -> bool:
+        seen = {node_id}
+        cur: int | None = parent_id
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            p_row = row_map.get(cur)
+            cur = p_row.parent_id if p_row is not None else None
+        return False
+
     for r in ordered:
         node = nodes[r.id]
         pid = r.parent_id
-        if pid is not None and pid in nodes and pid != r.id:
+        if pid is not None and pid in nodes and pid != r.id and not _creates_cycle(r.id, pid):
             nodes[pid]["children"].append(node)
         else:
             roots.append(node)
@@ -486,9 +499,32 @@ def build_user_sidebar_tree(
     """Build visible & authorized Directory -> Menu tree for the current user's sidebar."""
     perm_set = set(user_perms)
     ordered = sorted(rows, key=lambda x: (int(x.sort_order or 0), x.id))
+    row_map = {r.id: r for r in ordered}
+
+    def _creates_cycle(node_id: int, parent_id: int) -> bool:
+        seen = {node_id}
+        cur: int | None = parent_id
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            p_row = row_map.get(cur)
+            cur = p_row.parent_id if p_row is not None else None
+        return False
+
     by_parent: dict[int | None, list[Any]] = {}
     for r in ordered:
-        by_parent.setdefault(r.parent_id, []).append(r)
+        eff_parent = (
+            r.parent_id
+            if (
+                r.parent_id is not None
+                and r.parent_id in row_map
+                and r.parent_id != r.id
+                and not _creates_cycle(r.id, r.parent_id)
+            )
+            else None
+        )
+        by_parent.setdefault(eff_parent, []).append(r)
 
     def _menu_allowed(menu_row: Any) -> bool:
         if not menu_row.enabled or not menu_row.visible:
@@ -505,20 +541,26 @@ def build_user_sidebar_tree(
                 return True
         return False
 
+    def _collect_dir_menus(dir_id: int, visited: set[int]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for c in by_parent.get(dir_id, []):
+            if c.id in visited:
+                continue
+            visited.add(c.id)
+            if c.node_type == "menu" and _menu_allowed(c):
+                out.append(serialize_menu_row(c))
+            elif c.node_type == "directory" and c.enabled and c.visible:
+                out.extend(_collect_dir_menus(c.id, visited))
+        return out
+
     groups: list[dict[str, Any]] = []
     orphan_menus: list[dict[str, Any]] = []
 
-    for r in ordered:
-        if r.parent_id is not None:
-            continue
+    for r in by_parent.get(None, []):
         if r.node_type == "directory":
             if not r.enabled or not r.visible:
                 continue
-            child_menus = [
-                serialize_menu_row(c)
-                for c in by_parent.get(r.id, [])
-                if c.node_type == "menu" and _menu_allowed(c)
-            ]
+            child_menus = _collect_dir_menus(r.id, {r.id})
             if child_menus:
                 d_node = serialize_menu_row(r)
                 d_node["children"] = child_menus

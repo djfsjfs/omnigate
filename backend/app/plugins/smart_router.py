@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.core.plugin_engine import BasePlugin, PluginContext
+from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
 
 
 class SmartRouterPlugin(BasePlugin):
@@ -102,13 +102,15 @@ class SmartRouterPlugin(BasePlugin):
                 for item in content:
                     if not isinstance(item, dict):
                         continue
-                    if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    if item.get("type") in {"text", "input_text"} and isinstance(item.get("text"), str):
                         parts.append(item["text"])
                     elif item.get("type") in {"image_url", "image", "video_url", "input_audio"}:
                         has_media = True
         return "\n".join(parts), has_media
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
+        if "embeddings" in ctx.tags or "budget_downgrade" in ctx.tags:
+            return None
         trigger_model = str(config.get("trigger_model") or "auto-route").strip()
         if not trigger_model or ctx.logical_model != trigger_model:
             return None
@@ -128,10 +130,16 @@ class SmartRouterPlugin(BasePlugin):
             reasons.append("包含多模态媒体")
         if route_tools and ctx.extra_params.get("tools"):
             reasons.append("携带 Tool Calling")
+        thinking_param = ctx.extra_params.get("thinking")
+        thinking_enabled = bool(thinking_param) and not (
+            isinstance(thinking_param, dict) and str(thinking_param.get("type") or "").strip().lower() == "disabled"
+        )
+        effort_raw = str(ctx.extra_params.get("reasoning_effort") or "").strip().lower()
+        effort_enabled = bool(effort_raw) and effort_raw not in {"none", "off", "disabled"}
         if route_thinking and (
-            ctx.extra_params.get("enable_thinking")
-            or ctx.extra_params.get("thinking")
-            or ctx.extra_params.get("reasoning_effort")
+            ctx.extra_params.get("enable_thinking") is True
+            or thinking_enabled
+            or effort_enabled
         ):
             reasons.append("开启深度思考")
         if len(full_text) >= length_threshold:
@@ -150,14 +158,117 @@ class SmartRouterPlugin(BasePlugin):
             tier = "simple"
             reason_desc = f"短文本常规问答（{len(full_text)} 字符）"
 
+        def _is_permitted(model_name: str) -> bool:
+            if ctx.key_record is None:
+                return True
+            access_mode = (getattr(ctx.key_record, "model_access_mode", None) or "all").strip().lower()
+            grants = list(getattr(ctx.key_record, "model_grants", None) or [])
+            enabled_grant_map = {g.model_name: g for g in grants if g.enabled}
+            legacy_allowed = [
+                m.strip() for m in (getattr(ctx.key_record, "allowed_models", None) or "*").split(",") if m.strip()
+            ]
+            if access_mode == "restricted":
+                return model_name in enabled_grant_map
+            if legacy_allowed and "*" not in legacy_allowed:
+                return model_name in legacy_allowed or model_name in enabled_grant_map
+            return True
+
+        # Enforce app model grants & legacy allowed_models so auto-route never escalates to an unauthorized model
+        if ctx.key_record is not None:
+            if not _is_permitted(target):
+                alt = simple_model if target == complex_model else complex_model
+                if _is_permitted(alt):
+                    target = alt
+                    tier = "simple" if target == simple_model else "complex"
+                    reason_desc = f"{reason_desc}（按应用授权回退至已授权模型 {alt}）"
+                else:
+                    raise PluginBlockError(
+                        403,
+                        "model_not_allowed",
+                        f"应用「{ctx.key_record.name}」未获得智能路由目标模型「{target}」的访问授权",
+                        self.name,
+                    )
+
+        # Verify target model actually has at least one healthy, ready, region-compliant candidate before routing to it
+        if ctx.db is not None:
+            from sqlalchemy import select
+            from sqlalchemy.orm import selectinload
+            from app.core.circuit_breaker import circuit_breakers
+            from app.core.providers import breaker_key_for_api_key, provider_registry
+            from app.db.models import Provider, ProviderModel
+            from app.plugins.router_fallback import RouterFallbackPlugin
+
+            allowed_regions, region_conflict = RouterFallbackPlugin._resolve_allowed_regions(ctx)
+
+            async def _is_model_available(model_name: str) -> bool:
+                if region_conflict:
+                    return False
+                pms = (
+                    await ctx.db.execute(
+                        select(ProviderModel)
+                        .join(Provider, ProviderModel.provider_id == Provider.id)
+                        .options(selectinload(ProviderModel.provider).selectinload(Provider.api_keys))
+                        .where(
+                            ProviderModel.model_name == model_name,
+                            ProviderModel.enabled.is_(True),
+                            Provider.enabled.is_(True),
+                        )
+                    )
+                ).scalars().all()
+                for pm in pms:
+                    prov = pm.provider
+                    if allowed_regions is not None:
+                        prov_region = (getattr(prov, "region_tag", "") or "").strip().lower()
+                        if not prov_region or prov_region not in allowed_regions:
+                            continue
+                    if (
+                        pm.stop_on_free_exhausted
+                        and pm.free_quota_tokens > 0
+                        and pm.used_free_tokens >= pm.free_quota_tokens
+                    ):
+                        continue
+                    adapter = provider_registry.get(prov.adapter_type)
+                    if not adapter.preset.requires_api_key and not prov.api_keys:
+                        bk = breaker_key_for_api_key(prov.name, "免Key")
+                        if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                            return True
+                        continue
+                    ready_keys = [k for k in prov.api_keys if k.enabled and adapter.is_key_ready(prov, k)]
+                    if not ready_keys:
+                        continue
+                    if pm.bound_key_id is not None and not pm.fallback_to_backup_keys:
+                        primary_k = next((k for k in ready_keys if k.id == pm.bound_key_id), None)
+                        if primary_k is None:
+                            continue
+                        bk = breaker_key_for_api_key(prov.name, primary_k.label)
+                        if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                            return True
+                    else:
+                        for k in ready_keys:
+                            bk = breaker_key_for_api_key(prov.name, k.label)
+                            if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                                return True
+                return False
+
+            if not await _is_model_available(target):
+                alt = simple_model if target == complex_model else complex_model
+                if alt != target and _is_permitted(alt) and await _is_model_available(alt):
+                    target = alt
+                    tier = "simple" if target == simple_model else "complex"
+                    reason_desc = f"{reason_desc}（首选模型不可用，自动回退至 {alt}）"
+
+        if ctx.key_record is not None:
+            grants = list(getattr(ctx.key_record, "model_grants", None) or [])
+            enabled_grant_map = {g.model_name: g for g in grants if g.enabled}
+            ctx.model_grant = enabled_grant_map.get(target)
+
         ctx.logical_model = target
         ctx.add_tag(f"smart_route:{tier}")
 
-        # Sync per-model grant limit if app has specific grant on resolved model
-        if ctx.key_record is not None:
-            grants = list(getattr(ctx.key_record, "model_grants", None) or [])
-            matched = next((g for g in grants if g.enabled and g.model_name == target), None)
-            if matched is not None:
-                ctx.model_grant = matched
+        # If rate_limit already ran before smart_router (custom priority), enforce target model's RPM/TPM limit
+        if ctx.rate_limit_tpm_bucket:
+            from app.plugins import rate_limit_plugin
+
+            await rate_limit_plugin.enforce_rerouted_model_limit(ctx)
 
         return f"智能分流：{trigger_model} → {target}（{reason_desc}）"

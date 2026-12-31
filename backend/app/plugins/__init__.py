@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from app.core.plugin_engine import plugin_manager
+from app.plugins.agent_loop_guard import AgentLoopGuardPlugin
 from app.plugins.auth_quota import AuthQuotaPlugin
 from app.plugins.billing_audit import BillingAuditPlugin
 from app.plugins.context_guard import ContextGuardPlugin
+from app.plugins.cost_anomaly_guard import CostAnomalyGuardPlugin
+from app.plugins.end_user_quota import EndUserQuotaPlugin
 from app.plugins.output_guard import OutputGuardPlugin
 from app.plugins.pii_guard import PiiGuardPlugin
 from app.plugins.prompt_inject import PromptInjectPlugin
@@ -15,6 +18,9 @@ from app.plugins.semantic_cache import SemanticCachePlugin
 from app.plugins.smart_router import SmartRouterPlugin
 
 auth_quota_plugin = AuthQuotaPlugin()
+end_user_quota_plugin = EndUserQuotaPlugin()
+cost_anomaly_guard_plugin = CostAnomalyGuardPlugin()
+agent_loop_guard_plugin = AgentLoopGuardPlugin()
 smart_router_plugin = SmartRouterPlugin()
 prompt_inject_plugin = PromptInjectPlugin()
 rate_limit_plugin = RateLimitPlugin()
@@ -31,6 +37,9 @@ billing_audit_plugin = BillingAuditPlugin()
 def register_builtin_plugins() -> None:
     for plugin in [
         auth_quota_plugin,
+        end_user_quota_plugin,
+        cost_anomaly_guard_plugin,
+        agent_loop_guard_plugin,
         smart_router_plugin,
         prompt_inject_plugin,
         rate_limit_plugin,

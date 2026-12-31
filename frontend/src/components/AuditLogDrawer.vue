@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import type { AuditLogItem } from '../api/client'
 
 defineProps<{
@@ -8,23 +9,49 @@ defineProps<{
   pluginTitle: (name: string) => string
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'close'): void
   (e: 'copy', text: string, label: string): void
   (e: 'replay', log: AuditLogItem): void
 }>()
+
+const copiedKey = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
+let prevFocusedEl: HTMLElement | null = null
+
+onMounted(() => {
+  prevFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  nextTick(() => closeBtnRef.value?.focus())
+})
+onUnmounted(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
+  prevFocusedEl?.focus?.()
+})
+
+function copyLocal(key: string, text: string, label: string) {
+  emit('copy', text, label)
+  copiedKey.value = key
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = ''
+  }, 1500)
+}
 </script>
 
 <template>
   <div
     @click.self="$emit('close')"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="og-audit-drawer-title"
     class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
   >
     <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
       <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
         <div class="space-y-1 min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="font-semibold text-sm">审计日志详情</span>
+            <span id="og-audit-drawer-title" class="font-semibold text-sm">审计日志详情</span>
             <span
               :class="log.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'"
               class="px-2 py-0.5 rounded font-mono font-semibold"
@@ -38,27 +65,43 @@ defineEmits<{
             <span>·</span>
             <span>{{ formatTime(log.created_at) }}</span>
             <button
-              @click="$emit('copy', log.request_id, 'Request ID')"
+              type="button"
+              @click="copyLocal('req_id', log.request_id, 'Request ID')"
               class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+              :style="copiedKey === 'req_id' ? 'color: var(--og-success-text)' : ''"
             >
-              复制 ID
+              {{ copiedKey === 'req_id' ? '✓ 已复制' : '复制 ID' }}
             </button>
           </div>
         </div>
-        <button @click="$emit('close')" class="og-icon-btn">✕</button>
+        <button ref="closeBtnRef" type="button" aria-label="关闭审计日志详情" @click="$emit('close')" class="og-icon-btn">✕</button>
       </div>
 
       <div class="p-5 overflow-y-auto flex-1 space-y-4">
-        <div class="og-surface border rounded-xl p-3.5 grid grid-cols-2 gap-3">
-          <div>
+        <div class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="min-w-0">
             <div class="og-muted">调用应用 Key</div>
-            <div class="font-mono font-medium mt-0.5">{{ log.key_value }}</div>
+            <div class="font-mono font-medium mt-0.5 break-all">{{ log.key_value }}</div>
           </div>
-          <div>
+          <div class="min-w-0">
             <div class="og-muted">目标模型 → 命中供应商</div>
-            <div class="font-mono font-medium mt-0.5">
+            <div class="font-mono font-medium mt-0.5 break-all">
               {{ log.logical_model }} → {{ log.provider_name }}
               <span v-if="log.provider_key_label">[{{ log.provider_key_label }}]</span>
+            </div>
+          </div>
+          <div v-if="log.department || log.caller_user" class="min-w-0">
+            <div class="og-muted">所属部门 / 终端用户</div>
+            <div class="font-mono font-medium mt-0.5 break-all">
+              {{ log.department || '默认部门' }}
+              <span v-if="log.caller_user" class="og-muted"> · {{ log.caller_user }}</span>
+            </div>
+          </div>
+          <div v-if="log.caller_trace_id || (log.cost_tags && log.cost_tags.length)" class="min-w-0">
+            <div class="og-muted">Trace ID / 成本标签</div>
+            <div class="flex flex-wrap items-center gap-1 mt-0.5">
+              <span v-if="log.caller_trace_id" class="font-mono text-[11px] truncate max-w-[180px]" :title="log.caller_trace_id">{{ log.caller_trace_id }}</span>
+              <span v-for="ct in log.cost_tags || []" :key="ct" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">{{ ct }}</span>
             </div>
           </div>
         </div>
@@ -82,15 +125,32 @@ defineEmits<{
           </div>
         </div>
 
+        <div
+          v-if="(log.cached_tokens || 0) > 0 || (log.cache_write_tokens || 0) > 0 || (log.free_tokens_consumed || 0) > 0"
+          class="og-surface border rounded-xl px-3.5 py-2.5 flex flex-wrap items-center gap-3 font-mono text-[11px]"
+        >
+          <span v-if="(log.cached_tokens || 0) > 0" style="color: var(--og-success-text)">
+            Prompt 缓存命中: {{ (log.cached_tokens || 0).toLocaleString() }} tok
+          </span>
+          <span v-if="(log.cache_write_tokens || 0) > 0" class="og-muted">
+            缓存写入: {{ (log.cache_write_tokens || 0).toLocaleString() }} tok
+          </span>
+          <span v-if="(log.free_tokens_consumed || 0) > 0" style="color: var(--og-accent-text)">
+            免费额度抵扣: {{ (log.free_tokens_consumed || 0).toLocaleString() }} tok
+          </span>
+        </div>
+
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
             <span class="font-semibold">请求内容摘要 (Prompt Preview)</span>
             <button
               v-if="log.prompt_preview"
-              @click="$emit('copy', log.prompt_preview, '请求摘要')"
+              type="button"
+              @click="copyLocal('preview', log.prompt_preview, '请求摘要')"
               class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer"
+              :style="copiedKey === 'preview' ? 'color: var(--og-success-text)' : ''"
             >
-              复制
+              {{ copiedKey === 'preview' ? '✓ 已复制' : '复制' }}
             </button>
           </div>
           <div class="og-code border rounded-xl p-3 font-mono whitespace-pre-wrap break-all leading-relaxed">
@@ -129,10 +189,11 @@ defineEmits<{
             <span>回放到在线调试</span>
           </button>
           <button
-            @click="$emit('copy', JSON.stringify(log, null, 2), '完整审计日志 JSON')"
+            type="button"
+            @click="copyLocal('json', JSON.stringify(log, null, 2), '完整审计日志 JSON')"
             class="og-badge-accent px-3 py-2 rounded-lg font-medium cursor-pointer"
           >
-            复制完整 JSON
+            {{ copiedKey === 'json' ? '✓ 已复制 JSON' : '复制完整 JSON' }}
           </button>
         </div>
         <button @click="$emit('close')" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">

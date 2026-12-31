@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import json
+import random
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from app.core.adaptive_router import adaptive_router
 from app.core.circuit_breaker import circuit_breakers
 from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext, RouteCandidate
 from app.core.providers import breaker_key_for_api_key, provider_registry
-from app.db.models import Provider, ProviderModel
+from app.db.models import Provider, ProviderModel, RoutingRule
 
 
 class RouterFallbackPlugin(BasePlugin):
@@ -27,6 +30,8 @@ class RouterFallbackPlugin(BasePlugin):
         "circuit_fail_threshold": 3,
         "cooldown_seconds": 30,
         "fallback_chains": ["chat-smart -> chat-fast"],
+        "adaptive_routing_enabled": False,
+        "adaptive_min_floor_ratio": 0.1,
         "shadow_enabled": False,
         "shadow_source_model": "chat-smart",
         "shadow_target_model": "chat-fast",
@@ -58,6 +63,21 @@ class RouterFallbackPlugin(BasePlugin):
             "label": "跨模型降级链（每行一条：主模型 -> 备模型1 -> 备模型2）",
             "type": "string_list",
             "description": "当主模型下所有供应商与 API Key 均不可用或报错时，按链顺序自动降级至备选逻辑模型。",
+        },
+        {
+            "key": "adaptive_routing_enabled",
+            "label": "启用动态延迟/健康度感知路由 (EWMA)",
+            "type": "boolean",
+            "description": "当同名模型挂载多个上游供应商时，结合近 5 分钟 EWMA 延迟与错误率动态调整选路权重，变慢或抖动节点自动降权。",
+        },
+        {
+            "key": "adaptive_min_floor_ratio",
+            "label": "动态路由最小保底探测比例 (0~0.25)",
+            "type": "number",
+            "min": 0.0,
+            "max": 0.25,
+            "step": 0.02,
+            "description": "为降权节点保留少量探测流量，待其延迟/成功率恢复后平滑回切。",
         },
         {
             "key": "shadow_enabled",
@@ -101,13 +121,57 @@ class RouterFallbackPlugin(BasePlugin):
                         result.append(target)
         return result
 
+    @staticmethod
+    def _parse_region_set(raw: str | None) -> set[str]:
+        if not raw:
+            return set()
+        return {r.strip().lower() for r in str(raw).replace(";", ",").split(",") if r.strip() and r.strip() != "*"}
+
+    @classmethod
+    def _resolve_allowed_regions(cls, ctx: PluginContext) -> tuple[set[str] | None, bool]:
+        """Return (effective_allowed_regions_or_None, conflict_empty).
+        Combines VirtualKey.allowed_regions and request header X-OmniGate-Allowed-Regions."""
+        app_regions = cls._parse_region_set(getattr(ctx.key_record, "allowed_regions", "") if ctx.key_record else "")
+        req_regions = cls._parse_region_set(ctx.extra_params.get("_allowed_regions"))
+        if app_regions and req_regions:
+            inter = app_regions & req_regions
+            return (inter, True) if not inter else (inter, False)
+        if app_regions:
+            return app_regions, False
+        if req_regions:
+            return req_regions, False
+        return None, False
+
+    @staticmethod
+    def _weighted_order_by_priority(keys: list[Any]) -> list[Any]:
+        """Order keys by ascending priority; within same priority tier, apply weighted random selection (R6)."""
+        tiers: dict[int, list[Any]] = {}
+        for k in keys:
+            tiers.setdefault(int(getattr(k, "priority", 1) or 1), []).append(k)
+        ordered: list[Any] = []
+        for prio in sorted(tiers.keys()):
+            tier = list(tiers[prio])
+            if len(tier) <= 1:
+                ordered.extend(tier)
+                continue
+            pool = list(tier)
+            while pool:
+                weights = [max(1, int(getattr(x, "weight", 1) or 1)) for x in pool]
+                picked = random.choices(pool, weights=weights, k=1)[0]
+                ordered.append(picked)
+                pool.remove(picked)
+        return ordered
+
     async def _collect_candidates_for_model(
         self,
         ctx: PluginContext,
         model_name: str,
         *,
         is_cross_model_fallback: bool = False,
-    ) -> tuple[list[RouteCandidate], list[str], list[str]]:
+        adaptive_enabled: bool = False,
+        adaptive_floor: float = 0.1,
+        allowed_regions: set[str] | None = None,
+    ) -> tuple[list[RouteCandidate], list[str], list[str], list[str]]:
         assert ctx.db is not None
         result = await ctx.db.execute(
             select(ProviderModel)
@@ -125,69 +189,95 @@ class RouterFallbackPlugin(BasePlugin):
         )
         matched_models = list(result.scalars().all())
         if not matched_models:
-            return [], [], []
+            return [], [], [], []
 
         real_candidates: list[RouteCandidate] = []
         mock_candidates: list[RouteCandidate] = []
         skipped_reasons: list[str] = []
         missing_key_providers: list[str] = []
+        region_blocked_reasons: list[str] = []
 
         for pm in matched_models:
-            if pm.stop_on_free_exhausted and pm.free_quota_tokens > 0 and pm.used_free_tokens >= pm.free_quota_tokens:
+            prov = pm.provider
+            if allowed_regions is not None:
+                prov_region = (getattr(prov, "region_tag", "") or "").strip().lower()
+                if not prov_region or prov_region not in allowed_regions:
+                    region_blocked_reasons.append(
+                        f"{prov.name}(区域:{prov_region or '未标注'}∉{','.join(sorted(allowed_regions))})"
+                    )
+                    continue
+
+            if (
+                not getattr(pm, "is_always_free", False)
+                and pm.stop_on_free_exhausted
+                and pm.free_quota_tokens > 0
+                and pm.used_free_tokens >= pm.free_quota_tokens
+            ):
                 skipped_reasons.append(f"{pm.provider.name}::{pm.model_name}(免费额度已用完即停)")
                 continue
 
-            prov = pm.provider
             adapter = provider_registry.get(prov.adapter_type)
             bucket = mock_candidates if prov.adapter_type == "mock" else real_candidates
 
             if not adapter.preset.requires_api_key and not prov.api_keys:
                 bk = breaker_key_for_api_key(prov.name, "免Key")
-                if circuit_breakers.is_available(bk):
+                if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
                     mode = "fallback_model" if is_cross_model_fallback else "bound"
                     bucket.append(RouteCandidate(prov, pm, None, mode))
                 else:
                     skipped_reasons.append(bk)
                 continue
 
-            ready_keys = sorted(
-                [k for k in prov.api_keys if k.enabled and adapter.is_key_ready(prov, k)],
-                key=lambda k: (k.priority, k.id),
-            )
-            if not ready_keys:
+            raw_ready_keys = [k for k in prov.api_keys if k.enabled and adapter.is_key_ready(prov, k)]
+            if not raw_ready_keys:
                 missing_key_providers.append(prov.name)
                 continue
 
-            primary_key = None
             if pm.bound_key_id is not None:
+                ready_keys = self._weighted_order_by_priority(raw_ready_keys)
                 primary_key = next((k for k in ready_keys if k.id == pm.bound_key_id), None)
                 if primary_key is None:
                     skipped_reasons.append(f"{prov.name}::绑定Key不可用")
-            else:
-                primary_key = ready_keys[0]
-
-            if primary_key is not None:
-                bk = breaker_key_for_api_key(prov.name, primary_key.label)
-                if circuit_breakers.is_available(bk):
-                    mode = "fallback_model" if is_cross_model_fallback else "bound"
-                    bucket.append(RouteCandidate(prov, pm, primary_key, mode))
                 else:
-                    skipped_reasons.append(f"{bk}(已熔断)")
-
-            if pm.fallback_to_backup_keys:
-                for backup_k in ready_keys:
-                    if primary_key is not None and backup_k.id == primary_key.id:
-                        continue
-                    bk = breaker_key_for_api_key(prov.name, backup_k.label)
-                    if circuit_breakers.is_available(bk):
-                        mode = "fallback_model" if is_cross_model_fallback else "fallback_backup"
-                        bucket.append(RouteCandidate(prov, pm, backup_k, mode))
+                    bk = breaker_key_for_api_key(prov.name, primary_key.label)
+                    if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                        mode = "fallback_model" if is_cross_model_fallback else "bound"
+                        bucket.append(RouteCandidate(prov, pm, primary_key, mode))
                     else:
                         skipped_reasons.append(f"{bk}(已熔断)")
 
+                if pm.fallback_to_backup_keys:
+                    for backup_k in ready_keys:
+                        if primary_key is not None and backup_k.id == primary_key.id:
+                            continue
+                        bk = breaker_key_for_api_key(prov.name, backup_k.label)
+                        if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                            mode = "fallback_model" if is_cross_model_fallback else "fallback_backup"
+                            bucket.append(RouteCandidate(prov, pm, backup_k, mode))
+                        else:
+                            skipped_reasons.append(f"{bk}(已熔断)")
+            else:
+                # B10: In weighted pool mode (bound_key_id is None), filter OPEN keys BEFORE weighted pick
+                selectable_keys = []
+                for k in raw_ready_keys:
+                    bk = breaker_key_for_api_key(prov.name, k.label)
+                    if circuit_breakers.can_select(bk, probe_timeout_sec=prov.timeout_sec):
+                        selectable_keys.append(k)
+                    else:
+                        skipped_reasons.append(f"{bk}(已熔断)")
+                if not selectable_keys:
+                    continue
+                ordered_pool = self._weighted_order_by_priority(selectable_keys)
+                primary_key = ordered_pool[0]
+                mode = "fallback_model" if is_cross_model_fallback else "bound"
+                bucket.append(RouteCandidate(prov, pm, primary_key, mode))
+                if pm.fallback_to_backup_keys:
+                    for backup_k in ordered_pool[1:]:
+                        b_mode = "fallback_model" if is_cross_model_fallback else "fallback_backup"
+                        bucket.append(RouteCandidate(prov, pm, backup_k, b_mode))
+
         chosen = real_candidates if real_candidates else mock_candidates
-        # Canary / Weighted Traffic Routing (#1): when >=2 distinct ProviderModel rows share traffic_weight > 0,
-        # pick primary model group by weight and keep remaining groups as automatic failover backups.
+        # Adaptive EWMA Latency/Health Routing (#1) or Static Canary Weighted Routing
         if not is_cross_model_fallback and len(chosen) >= 2:
             groups: dict[int, list[RouteCandidate]] = {}
             group_weights: dict[int, int] = {}
@@ -195,8 +285,44 @@ class RouterFallbackPlugin(BasePlugin):
                 pmid = cand.provider_model.id
                 groups.setdefault(pmid, []).append(cand)
                 group_weights[pmid] = max(0, int(getattr(cand.provider_model, "traffic_weight", 0) or 0))
+            group_ids = list(groups.keys())
             weighted_ids = [pmid for pmid, w in group_weights.items() if w > 0]
-            if len(weighted_ids) >= 2:
+            if adaptive_enabled and len(group_ids) >= 2:
+                # Z12: Mirror static canary semantics when a single canary node has weight < 100
+                effective_weights = dict(group_weights)
+                if len(weighted_ids) >= 2:
+                    active_ids = weighted_ids
+                elif not weighted_ids:
+                    active_ids = group_ids
+                else:
+                    canary_id = weighted_ids[0]
+                    canary_w = group_weights[canary_id]
+                    if canary_w < 100:
+                        primary_standby = next(g for g in group_ids if g != canary_id)
+                        active_ids = [primary_standby, canary_id]
+                        effective_weights[primary_standby] = max(1, 100 - canary_w)
+                        effective_weights[canary_id] = canary_w
+                    else:
+                        active_ids = [canary_id]
+                if len(active_ids) >= 2:
+                    picked_id, probs = adaptive_router.pick_primary_group(
+                        active_ids, effective_weights, min_floor_ratio=adaptive_floor
+                    )
+                    reordered = list(groups[picked_id])
+                    for pmid, cands in groups.items():
+                        if pmid != picked_id:
+                            reordered.extend(cands)
+                    chosen = reordered
+                    ctx.extra_params["_canary_hit_note"] = f"动态延迟路由(概率 {int(probs.get(picked_id, 0) * 100)}%)"
+                    ctx.add_tag("adaptive_route")
+                elif len(active_ids) == 1:
+                    picked_id = active_ids[0]
+                    reordered = list(groups[picked_id])
+                    for pmid, cands in groups.items():
+                        if pmid != picked_id:
+                            reordered.extend(cands)
+                    chosen = reordered
+            elif len(weighted_ids) >= 2:
                 import random
 
                 weights = [group_weights[pmid] for pmid in weighted_ids]
@@ -210,33 +336,174 @@ class RouterFallbackPlugin(BasePlugin):
                 chosen = reordered
                 ctx.extra_params["_canary_hit_note"] = f"灰度分流(权重 {picked_w}/{total_w})"
                 ctx.add_tag("canary")
+            elif len(weighted_ids) == 1 and len(group_ids) >= 2:
+                import random
 
-        return chosen, skipped_reasons, missing_key_providers
+                canary_id = weighted_ids[0]
+                canary_w = group_weights[canary_id]
+                primary_standby = next(g for g in group_ids if g != canary_id)
+                if canary_w >= 100 or random.random() < (canary_w / 100.0):
+                    picked_id = canary_id
+                    note_w = min(100, canary_w)
+                else:
+                    picked_id = primary_standby
+                    note_w = max(0, 100 - canary_w)
+                reordered = list(groups[picked_id])
+                for pmid, cands in groups.items():
+                    if pmid != picked_id:
+                        reordered.extend(cands)
+                chosen = reordered
+                ctx.extra_params["_canary_hit_note"] = f"灰度分流(权重 {note_w}/100)"
+                ctx.add_tag("canary")
+
+        return chosen, skipped_reasons, missing_key_providers, region_blocked_reasons
+
+    async def _match_routing_rule(self, ctx: PluginContext) -> tuple[str, list[str]] | None:
+        """Evaluate active conditional RoutingRule entries by priority -> (rule_name, ordered_model_chain)."""
+        assert ctx.db is not None
+        rules = (
+            await ctx.db.execute(
+                select(RoutingRule).where(RoutingRule.enabled.is_(True)).order_by(RoutingRule.priority, RoutingRule.id)
+            )
+        ).scalars().all()
+        if not rules:
+            return None
+
+        dept = (getattr(ctx.key_record, "department", "") if ctx.key_record else "") or ""
+        app_id = ctx.key_record.id if ctx.key_record else None
+        has_tools = bool(ctx.extra_params.get("tools"))
+        total_chars = 0
+        has_media = False
+        for m in ctx.messages:
+            c = m.get("content")
+            if isinstance(c, str):
+                total_chars += len(c)
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict):
+                        if part.get("type") in {"text", "input_text"}:
+                            total_chars += len(str(part.get("text") or ""))
+                        elif part.get("type") in {"image_url", "image", "video_url", "input_audio"}:
+                            has_media = True
+
+        orig_model = getattr(ctx, "original_model", "") or ctx.logical_model
+        for rule in rules:
+            if (
+                rule.match_model
+                and rule.match_model != "*"
+                and rule.match_model != ctx.logical_model
+                and rule.match_model != orig_model
+            ):
+                continue
+            if rule.match_department and rule.match_department != dept:
+                continue
+            if rule.match_app_id is not None and rule.match_app_id != app_id:
+                continue
+            if rule.min_chars > 0 and total_chars < rule.min_chars:
+                continue
+            if rule.require_tools and not has_tools:
+                continue
+            if rule.require_media and not has_media:
+                continue
+            try:
+                chain = [str(x).strip() for x in json.loads(rule.target_models_json or "[]") if str(x).strip()]
+            except json.JSONDecodeError:
+                chain = []
+            allowed_chain = [m for m in chain if self._is_model_allowed_for_app(ctx, m)]
+            if allowed_chain:
+                return rule.name, allowed_chain
+        return None
+
+    @staticmethod
+    def _is_model_allowed_for_app(ctx: PluginContext, model_name: str) -> bool:
+        vk = ctx.key_record
+        if vk is None:
+            return True
+        grants = list(getattr(vk, "model_grants", None) or [])
+        mode = (getattr(vk, "model_access_mode", None) or "all").strip().lower()
+        if mode == "restricted":
+            return any(g.enabled and g.model_name == model_name for g in grants)
+        legacy = [m.strip() for m in (getattr(vk, "allowed_models", None) or "*").split(",") if m.strip()]
+        if legacy and "*" not in legacy:
+            return (model_name in legacy) or any(g.enabled and g.model_name == model_name for g in grants)
+        return True
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         if ctx.db is None:
             raise PluginBlockError(500, "db_unavailable", "数据库会话不可用", self.name)
 
-        circuit_breakers.fail_threshold = int(config.get("circuit_fail_threshold", 3))
-        circuit_breakers.cooldown_seconds = int(config.get("cooldown_seconds", 30))
+        if not ctx.extra_params.get("_is_dry_run"):
+            circuit_breakers.fail_threshold = max(1, int(config.get("circuit_fail_threshold") or 3))
+            circuit_breakers.cooldown_seconds = max(5, int(config.get("cooldown_seconds") or 30))
 
-        primary_candidates, skipped_reasons, missing_key_providers = await self._collect_candidates_for_model(
-            ctx, ctx.logical_model, is_cross_model_fallback=False
+        # Check conditional RoutingRule builder (#3) first (enforcing app model whitelist).
+        # Never override a budget soft-cap downgrade, context_guard large-window reroute, or embeddings call.
+        matched_rule = (
+            None
+            if ("budget_downgrade" in ctx.tags or "context_reroute" in ctx.tags or "embeddings" in ctx.tags)
+            else await self._match_routing_rule(ctx)
+        )
+        rule_name = ""
+        target_primary_model = ctx.logical_model
+        rule_fallbacks: list[str] = []
+        if matched_rule is not None:
+            cand_rule_name, allowed_chain = matched_rule
+            if allowed_chain:
+                rule_name = cand_rule_name
+                target_primary_model = allowed_chain[0]
+                rule_fallbacks = allowed_chain[1:]
+                ctx.logical_model = target_primary_model
+                if ctx.key_record is not None:
+                    grants = list(getattr(ctx.key_record, "model_grants", None) or [])
+                    ctx.model_grant = next((g for g in grants if g.enabled and g.model_name == target_primary_model), None)
+                from app.plugins import rate_limit_plugin
+
+                await rate_limit_plugin.enforce_rerouted_model_limit(ctx)
+                ctx.add_tag("rule_route")
+
+        allowed_regions, region_conflict = self._resolve_allowed_regions(ctx)
+        if region_conflict:
+            raise PluginBlockError(
+                403,
+                "region_compliance_blocked",
+                "数据出境合规拦截：请求头要求的区域与当前应用允许的区域白名单无交集",
+                self.name,
+            )
+
+        primary_candidates, skipped_reasons, missing_key_providers, region_blocked = await self._collect_candidates_for_model(
+            ctx,
+            target_primary_model,
+            is_cross_model_fallback=False,
+            adaptive_enabled=bool(config.get("adaptive_routing_enabled", False)),
+            adaptive_floor=float(config.get("adaptive_min_floor_ratio", 0.1) or 0.1),
+            allowed_regions=allowed_regions,
         )
 
-        # Cross-model fallback chain candidates
-        fallback_models = self._parse_fallback_models(ctx.logical_model, config.get("fallback_chains"))
+        # Cross-model fallback chain candidates (Rule chain + global fallback_chains, filtered by app grants)
+        fallback_models = list(rule_fallbacks)
+        for fb in self._parse_fallback_models(target_primary_model, config.get("fallback_chains")):
+            if fb not in fallback_models and fb != target_primary_model and self._is_model_allowed_for_app(ctx, fb):
+                fallback_models.append(fb)
         cross_candidates: list[RouteCandidate] = []
         for fb_model in fallback_models:
-            fb_cands, fb_skipped, _ = await self._collect_candidates_for_model(
-                ctx, fb_model, is_cross_model_fallback=True
+            fb_cands, fb_skipped, _, fb_reg_blocked = await self._collect_candidates_for_model(
+                ctx, fb_model, is_cross_model_fallback=True, allowed_regions=allowed_regions
             )
             cross_candidates.extend(fb_cands)
             if not fb_cands and fb_skipped:
                 skipped_reasons.extend(fb_skipped)
+            if not fb_cands and fb_reg_blocked:
+                region_blocked.extend(fb_reg_blocked)
 
         candidates = primary_candidates + cross_candidates
         if not candidates:
+            if region_blocked and not skipped_reasons and not missing_key_providers:
+                raise PluginBlockError(
+                    403,
+                    "region_compliance_blocked",
+                    f"数据合规区域拦截：模型 {ctx.logical_model} 无满足区域白名单的上游供应商（{', '.join(region_blocked)}）",
+                    self.name,
+                )
             if not skipped_reasons and not missing_key_providers:
                 raise PluginBlockError(
                     404,
@@ -258,12 +525,19 @@ class RouterFallbackPlugin(BasePlugin):
                 self.name,
             )
 
+        if allowed_regions is not None:
+            ctx.add_tag(f"region:{getattr(candidates[0].provider, 'region_tag', '') or 'compliant'}")
+
         ctx.route_candidates = candidates
         ctx.selected_candidate = candidates[0]
         first = candidates[0]
 
         # Attach shadow target metadata if sampled
-        if bool(config.get("shadow_enabled", False)) and not ctx.extra_params.get("_is_shadow"):
+        if (
+            bool(config.get("shadow_enabled", False))
+            and not ctx.extra_params.get("_is_shadow")
+            and not ctx.extra_params.get("_skip_shadow")
+        ):
             src = str(config.get("shadow_source_model") or "").strip()
             dst = str(config.get("shadow_target_model") or "").strip()
             rate = max(0.0, min(1.0, float(config.get("shadow_sample_rate", 0.1) or 0.0)))
@@ -282,7 +556,7 @@ class RouterFallbackPlugin(BasePlugin):
                 f"跨模型降级至：{first.provider_model.model_name} ({first.provider.name} [Key: {first.key_label}])"
             )
 
-        if first.binding_mode == "fallback_backup" or skipped_reasons:
+        if first.binding_mode == "fallback_backup":
             ctx.fallback_triggered = True
             ctx.add_tag("fallback")
             return (
@@ -292,7 +566,8 @@ class RouterFallbackPlugin(BasePlugin):
 
         fb_note = f"，跨模型备选 {len(cross_candidates)} 个" if cross_candidates else ""
         canary_note = ctx.extra_params.pop("_canary_hit_note", "")
-        prefix = f"{canary_note} → " if canary_note else "命中绑定主 Key："
+        rule_prefix = f"命中规则「{rule_name}」→ " if rule_name else ""
+        prefix = f"{rule_prefix}{canary_note} → " if canary_note else f"{rule_prefix}命中绑定主 Key："
         return (
             f"{prefix}{first.provider.name} / {first.provider_model.upstream_model} "
             f"[Key: {first.key_label}]（兜底备 Key {max(0, len(primary_candidates) - 1)} 个{fb_note}）"

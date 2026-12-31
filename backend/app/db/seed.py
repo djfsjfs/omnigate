@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.rbac import DEFAULT_SYSTEM_MENUS, DEFAULT_SYSTEM_ROLES
+from app.core.security import is_hashed_app_key, make_stored_app_key
 from app.db.models import (
     AppModelGrant,
     KeyPluginOverride,
@@ -211,8 +212,13 @@ async def seed_initial_data(db: AsyncSession) -> None:
 
     key_count = await db.scalar(select(func.count(VirtualKey.id)))
     if not key_count:
+        demo_val, demo_hash, demo_mask = make_stored_app_key("sk-omni-demo-88a1")
+        cs_val, cs_hash, cs_mask = make_stored_app_key("sk-omni-cs-41f9")
+        test_val, test_hash, test_mask = make_stored_app_key("sk-omni-test-00e2")
         app_demo = VirtualKey(
-            key_value="sk-omni-demo-88a1",
+            key_value=demo_val,
+            key_hash=demo_hash,
+            key_masked=demo_mask,
             name="订单研发组-后端服务",
             allowed_models="*",
             model_access_mode="all",
@@ -223,7 +229,9 @@ async def seed_initial_data(db: AsyncSession) -> None:
             active=True,
         )
         app_cs = VirtualKey(
-            key_value="sk-omni-cs-41f9",
+            key_value=cs_val,
+            key_hash=cs_hash,
+            key_masked=cs_mask,
             name="智能客服工单系统",
             allowed_models="chat-smart,chat-fast",
             model_access_mode="restricted",
@@ -234,7 +242,9 @@ async def seed_initial_data(db: AsyncSession) -> None:
             active=True,
         )
         app_test = VirtualKey(
-            key_value="sk-omni-test-00e2",
+            key_value=test_val,
+            key_hash=test_hash,
+            key_masked=test_mask,
             name="临时压测应用（已停用）",
             allowed_models="chat-fast",
             model_access_mode="restricted",
@@ -272,11 +282,30 @@ async def seed_initial_data(db: AsyncSession) -> None:
         )
         db.add(
             KeyPluginOverride(
-                key_value="sk-omni-cs-41f9",
+                key_value=cs_val,
                 plugin_name="prompt_injection_guard",
                 enabled=True,
             )
         )
+    else:
+        # Transparently migrate legacy plaintext VirtualKey rows to hashed at-rest storage
+        legacy_vks = (await db.execute(select(VirtualKey))).scalars().all()
+        for vk in legacy_vks:
+            if not is_hashed_app_key(vk.key_value):
+                old_plain = vk.key_value
+                stored_val, k_hash, k_mask = make_stored_app_key(old_plain)
+                vk.key_value = stored_val
+                vk.key_hash = k_hash
+                vk.key_masked = k_mask
+                ovs = (
+                    await db.execute(select(KeyPluginOverride).where(KeyPluginOverride.key_value == old_plain))
+                ).scalars().all()
+                for ov in ovs:
+                    ov.key_value = stored_val
+            elif not vk.key_hash:
+                vk.key_hash = vk.key_value.split(":", 1)[1]
+                if not vk.key_masked:
+                    vk.key_masked = f"sk-omni-••••{vk.key_hash[-4:]}"
 
     # Idempotently seed built-in RBAC system roles (never overwrites user edits)
     existing_role_codes = set((await db.execute(select(Role.code))).scalars().all())

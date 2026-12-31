@@ -35,8 +35,12 @@ class PromptInjectPlugin(BasePlugin):
 
     @staticmethod
     def _render_template(raw: str, ctx: PluginContext) -> str:
+        from datetime import timedelta, timezone
+        from app.config import settings
+
         app_name = ctx.key_record.name if ctx.key_record else "未知应用"
-        today = datetime.now().strftime("%Y-%m-%d")
+        tz = timezone(timedelta(hours=int(settings.omnigate_timezone_offset_hours)))
+        today = datetime.now(tz).strftime("%Y-%m-%d")
         return (
             raw.replace("{{app_name}}", app_name)
             .replace("{{model}}", ctx.logical_model)
@@ -44,7 +48,7 @@ class PromptInjectPlugin(BasePlugin):
         )
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        if ctx.db is None:
+        if ctx.db is None or ctx.extra_params.get("_skip_prompt_inject"):
             return None
 
         scopes = ["global", f"model:{ctx.logical_model}"]
@@ -62,18 +66,20 @@ class PromptInjectPlugin(BasePlugin):
             return None
 
         # Priority: app:<id> > model:<logical_model> > global
-        scope_rank = {
-            f"app:{ctx.key_record.id}": 3 if ctx.key_record else 0,
+        scope_rank: dict[str, int] = {
             f"model:{ctx.logical_model}": 2,
             "global": 1,
         }
+        if ctx.key_record is not None:
+            scope_rank[f"app:{ctx.key_record.id}"] = 3
         chosen = max(rows, key=lambda r: (scope_rank.get(r.target_scope, 0), r.id))
 
         rendered = self._render_template(chosen.content, ctx).strip()
         if not rendered:
             return None
 
-        existing_sys_idx = next((i for i, m in enumerate(ctx.messages) if m.get("role") == "system"), None)
+        sys_roles = {"system", "developer"}
+        existing_sys_idx = next((i for i, m in enumerate(ctx.messages) if m.get("role") in sys_roles), None)
         allow_existing = bool(config.get("allow_override_existing_system", True))
 
         if existing_sys_idx is not None and not allow_existing:
@@ -82,14 +88,24 @@ class PromptInjectPlugin(BasePlugin):
         mode = (chosen.inject_mode or "prepend").lower()
         if existing_sys_idx is None:
             ctx.messages.insert(0, {"role": "system", "content": rendered})
+        elif mode == "replace":
+            # Replace and remove any extra client system/developer prompts to enforce enterprise lockdown
+            ctx.messages = [m for m in ctx.messages if m.get("role") not in sys_roles]
+            ctx.messages.insert(0, {"role": "system", "content": rendered})
         else:
-            existing_content = str(ctx.messages[existing_sys_idx].get("content") or "")
-            if mode == "replace":
-                ctx.messages[existing_sys_idx]["content"] = rendered
-            elif mode == "append":
-                ctx.messages[existing_sys_idx]["content"] = (existing_content + "\n\n" + rendered).strip()
+            raw_existing = ctx.messages[existing_sys_idx].get("content")
+            if isinstance(raw_existing, list):
+                part = {"type": "text", "text": rendered}
+                if mode == "append":
+                    ctx.messages[existing_sys_idx]["content"] = [*raw_existing, part]
+                else:
+                    ctx.messages[existing_sys_idx]["content"] = [part, *raw_existing]
             else:
-                ctx.messages[existing_sys_idx]["content"] = (rendered + "\n\n" + existing_content).strip()
+                existing_content = str(raw_existing or "")
+                if mode == "append":
+                    ctx.messages[existing_sys_idx]["content"] = (existing_content + "\n\n" + rendered).strip()
+                else:
+                    ctx.messages[existing_sys_idx]["content"] = (rendered + "\n\n" + existing_content).strip()
 
         ctx.add_tag("prompt_hub")
         return f"已注入 Prompt 模板「{chosen.name} v{chosen.version}」（作用域 {chosen.target_scope} · {mode}）"

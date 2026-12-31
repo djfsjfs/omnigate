@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, type ErrorCatalogEntry } from '../api/client'
+
+const props = defineProps<{
+  gatewayOrigin?: string
+}>()
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -12,6 +16,12 @@ const items = ref<ErrorCatalogEntry[]>([])
 const schemaSample = ref<Record<string, unknown>>({})
 const search = ref('')
 const filterMode = ref<'all' | 'retryable' | 'custom'>('all')
+
+const filterCounts = computed(() => ({
+  all: items.value.length,
+  retryable: items.value.filter((it) => it.retryable).length,
+  custom: items.value.filter((it) => it.customized).length,
+}))
 
 const filteredItems = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -28,10 +38,12 @@ const filteredItems = computed(() => {
   })
 })
 
-const retrySnippet = `import time
+const retrySnippet = computed(() => {
+  const origin = (props.gatewayOrigin || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080')).replace(/\/+$/, '')
+  return `import time
 from openai import OpenAI, APIStatusError
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-omni-your-key")
+client = OpenAI(base_url="${origin}/v1", api_key="sk-omni-your-key")
 
 for attempt in range(3):
     try:
@@ -44,14 +56,42 @@ for attempt in range(3):
             raise  # 401/402/403/400 等非可重试错误立即终止
         wait = int(err.get("retry_after") or (2 ** attempt))
         time.sleep(min(wait, 30))`
+})
+
+const loadError = ref('')
+const copiedKey = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+let mounted = true
+
+function copyWithFeedback(key: string, text: string, label: string) {
+  emit('copy', text, label)
+  copiedKey.value = key
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = ''
+    copiedTimer = null
+  }, 1500)
+}
+
+onUnmounted(() => {
+  mounted = false
+  if (copiedTimer) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+})
 
 onMounted(async () => {
   try {
     const res = await api.getErrorCatalog()
+    if (!mounted) return
     items.value = res.items
     schemaSample.value = res.schema_sample
+  } catch (e: unknown) {
+    if (!mounted) return
+    loadError.value = `加载错误码手册失败：${e instanceof Error ? e.message : String(e)}`
   } finally {
-    loading.value = false
+    if (mounted) loading.value = false
   }
 })
 </script>
@@ -59,34 +99,42 @@ onMounted(async () => {
 <template>
   <div
     @click.self="$emit('close')"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="og-errcat-title"
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto"
   >
     <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full max-h-[86vh] flex flex-col overflow-hidden my-auto">
       <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3 shrink-0">
         <div>
-          <h3 class="font-semibold text-sm">智能体错误码手册与重试协议</h3>
+          <h3 id="og-errcat-title" class="font-semibold text-sm">智能体错误码手册与重试协议</h3>
           <div class="og-muted mt-0.5">实时汇总网关标准异常与策略中心自定义错误码，供 Agent 开发者精确实现退避重试。</div>
         </div>
-        <button @click="$emit('close')" class="og-icon-btn">✕</button>
+        <button type="button" aria-label="关闭错误码手册" @click="$emit('close')" class="og-icon-btn">✕</button>
       </div>
 
       <div class="p-5 overflow-y-auto flex-1 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <input
-            v-model="search"
-            placeholder="搜索错误码 / HTTP 状态 / 插件名..."
-            class="og-input border rounded-lg px-3 py-1.5 w-64"
-          />
-          <div class="flex items-center gap-1.5">
+          <div class="og-search-box w-full sm:w-72">
+            <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+            <input
+              v-model="search"
+              placeholder="搜索错误码 / HTTP 状态 / 插件名..."
+              class="og-input w-full border rounded-lg py-1.5"
+            />
+            <button v-if="search" type="button" aria-label="清空搜索" @click="search = ''" class="og-search-clear">✕</button>
+          </div>
+          <div class="flex items-center gap-1.5 flex-wrap">
             <button
               v-for="tab in [
-                { id: 'all' as const, label: '全部错误码' },
-                { id: 'retryable' as const, label: '仅看可重试' },
-                { id: 'custom' as const, label: '自定义覆盖' },
+                { id: 'all' as const, label: `全部 (${filterCounts.all})` },
+                { id: 'retryable' as const, label: `可重试 (${filterCounts.retryable})` },
+                { id: 'custom' as const, label: `自定义 (${filterCounts.custom})` },
               ]"
               :key="tab.id"
+              type="button"
               @click="filterMode = tab.id"
-              :class="filterMode === tab.id ? 'bg-indigo-600 text-white border-indigo-600' : 'og-btn-ghost'"
+              :class="filterMode === tab.id ? 'og-seg-active' : 'og-btn-ghost'"
               class="px-2.5 py-1 rounded-lg border cursor-pointer"
             >
               {{ tab.label }}
@@ -95,7 +143,8 @@ onMounted(async () => {
         </div>
 
         <div class="og-card border rounded-xl overflow-hidden">
-          <table class="w-full text-left">
+          <div class="overflow-x-auto max-h-72 overflow-y-auto">
+          <table class="w-full text-left min-w-[600px] og-table-sticky">
             <thead class="og-surface og-muted border-b og-border">
               <tr>
                 <th class="px-3 py-2 font-medium">HTTP</th>
@@ -109,14 +158,27 @@ onMounted(async () => {
               <tr v-if="loading">
                 <td colspan="5" class="px-4 py-6 text-center og-muted">加载中...</td>
               </tr>
+              <tr v-else-if="loadError">
+                <td colspan="5" class="px-4 py-6 text-center" style="color: var(--og-danger-text)">{{ loadError }}</td>
+              </tr>
               <tr v-else-if="!filteredItems.length">
                 <td colspan="5" class="px-4 py-6 text-center og-muted">无匹配的错误码条目</td>
               </tr>
               <tr v-for="it in filteredItems" :key="`${it.plugin}-${it.code}-${it.customized}`" class="og-row-hover">
                 <td class="px-3 py-2.5 font-mono font-semibold">{{ it.http_status }}</td>
                 <td class="px-3 py-2.5 font-mono">
-                  <span style="color: var(--og-accent-text)">{{ it.code }}</span>
-                  <span v-if="it.customized" class="og-badge-warn ml-1.5 px-1.5 py-0.5 rounded text-[10px]">自定义</span>
+                  <div class="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      @click="copyWithFeedback(`code:${it.plugin}:${it.code}`, it.code, `错误码 ${it.code}`)"
+                      :title="'点击复制 ' + it.code"
+                      class="hover:underline cursor-pointer text-left"
+                      :style="copiedKey === `code:${it.plugin}:${it.code}` ? 'color: var(--og-success-text)' : 'color: var(--og-accent-text)'"
+                    >
+                      {{ copiedKey === `code:${it.plugin}:${it.code}` ? '✓ 已复制' : it.code }}
+                    </button>
+                    <span v-if="it.customized" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">自定义</span>
+                  </div>
                 </td>
                 <td class="px-3 py-2.5 font-mono og-muted">{{ it.plugin }}</td>
                 <td class="px-3 py-2.5">
@@ -131,6 +193,7 @@ onMounted(async () => {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -138,24 +201,30 @@ onMounted(async () => {
             <div class="flex items-center justify-between">
               <span class="font-semibold">统一异常 JSON 响应结构</span>
               <button
-                @click="emit('copy', JSON.stringify(schemaSample, null, 2), '异常 JSON 示例')"
+                v-if="!loading && !loadError && Object.keys(schemaSample).length"
+                type="button"
+                @click="copyWithFeedback('schema', JSON.stringify(schemaSample, null, 2), '异常 JSON 示例')"
                 class="og-action-link"
-                style="color: var(--og-accent-text)"
+                :style="copiedKey === 'schema' ? 'color: var(--og-success-text)' : 'color: var(--og-accent-text)'"
               >
-                复制
+                {{ copiedKey === 'schema' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
-            <pre class="og-code border rounded-lg p-2.5 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ JSON.stringify(schemaSample, null, 2) }}</pre>
+            <div v-if="loading" class="og-skeleton h-28 rounded-lg" />
+            <div v-else-if="loadError" class="og-badge-danger px-3 py-2 rounded-lg">{{ loadError }}</div>
+            <pre v-else-if="Object.keys(schemaSample).length" class="og-code border rounded-lg p-2.5 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ JSON.stringify(schemaSample, null, 2) }}</pre>
+            <div v-else class="og-muted py-4 text-center">暂无异常结构示例</div>
           </div>
           <div class="og-surface border rounded-xl p-3 space-y-2">
             <div class="flex items-center justify-between">
               <span class="font-semibold">Python Agent 自动退避重试模板</span>
               <button
-                @click="emit('copy', retrySnippet, 'Python 重试代码')"
+                type="button"
+                @click="copyWithFeedback('retry', retrySnippet, 'Python 重试代码')"
                 class="og-action-link"
-                style="color: var(--og-accent-text)"
+                :style="copiedKey === 'retry' ? 'color: var(--og-success-text)' : 'color: var(--og-accent-text)'"
               >
-                复制代码
+                {{ copiedKey === 'retry' ? '✓ 已复制' : '复制代码' }}
               </button>
             </div>
             <pre class="og-code border rounded-lg p-2.5 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ retrySnippet }}</pre>

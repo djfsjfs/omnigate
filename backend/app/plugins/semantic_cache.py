@@ -15,18 +15,24 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 
 def _extract_user_query(messages: list[dict[str, Any]]) -> str:
+    # Skip multi-turn assistant/tool conversations or unknown roles so unrelated threads never collide
+    if any(msg.get("role") not in {"user", "system", "developer"} for msg in messages):
+        return ""
     parts: list[str] = []
     for msg in messages:
-        role = msg.get("role")
-        if role not in {"user", "system"}:
-            continue
         content = msg.get("content")
         if isinstance(content, str):
             parts.append(content)
         elif isinstance(content, list):
             for item in content:
-                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                if not isinstance(item, dict):
+                    return ""
+                itype = item.get("type")
+                if itype in {"text", "input_text"} and isinstance(item.get("text"), str):
                     parts.append(item["text"])
+                else:
+                    # Multimodal blocks (image_url / image / video_url / input_audio) must bypass text-only semantic cache
+                    return ""
     return " ".join(parts).strip()
 
 
@@ -130,11 +136,39 @@ class SemanticCachePlugin(BasePlugin):
         self._entries.clear()
 
     @staticmethod
-    def _tenant_id(api_key: str) -> str:
-        return hashlib.sha256((api_key or "anonymous").encode("utf-8")).hexdigest()[:16]
+    def _tenant_id(ctx: PluginContext) -> str:
+        scope_id = (ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key) or "anonymous"
+        return hashlib.sha256(scope_id.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _effective_region_scope(ctx: PluginContext) -> str:
+        from app.plugins.router_fallback import RouterFallbackPlugin
+
+        regs, conflict = RouterFallbackPlugin._resolve_allowed_regions(ctx)
+        if conflict:
+            return "__conflict__"
+        return ",".join(sorted(regs)) if regs else ""
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        if ctx.cache_hit or ctx.simulate_429 or ctx.extra_params.get("tools") or ctx.extra_params.get("response_format"):
+        # Z12: Bypass semantic cache when caller explicitly requests thinking/reasoning mode
+        thinking_cfg = ctx.extra_params.get("thinking")
+        reasoning_effort = str(ctx.extra_params.get("reasoning_effort") or "").strip().lower()
+        wants_reasoning = (
+            bool(ctx.extra_params.get("enable_thinking"))
+            or (isinstance(thinking_cfg, dict) and str(thinking_cfg.get("type") or "").lower() == "enabled")
+            or (bool(reasoning_effort) and reasoning_effort not in {"none", "off", "disabled"})
+        )
+        if (
+            ctx.cache_hit
+            or ctx.pii_hit
+            or ctx.pii_map
+            or ctx.extra_params.get("_skip_response_cache")
+            or ctx.extra_params.get("_is_shadow")
+            or ctx.simulate_429
+            or ctx.extra_params.get("tools")
+            or ctx.extra_params.get("response_format")
+            or wants_reasoning
+        ):
             return None
 
         query = _extract_user_query(ctx.messages)
@@ -142,7 +176,13 @@ class SemanticCachePlugin(BasePlugin):
         if not vec:
             return None
 
-        tenant = self._tenant_id(ctx.api_key)
+        # Snapshot original requested logical model & effective region scope before router_fallback
+        region_scope = self._effective_region_scope(ctx)
+        if region_scope == "__conflict__":
+            return None
+        cache_model = f"{ctx.logical_model}@@{region_scope}" if region_scope else ctx.logical_model
+        ctx.extra_params["_semantic_cache_model"] = cache_model
+        tenant = self._tenant_id(ctx)
         threshold = float(config.get("similarity_threshold", 0.78))
         now = time.monotonic()
 
@@ -154,7 +194,7 @@ class SemanticCachePlugin(BasePlugin):
             if entry.expires_at <= now:
                 continue
             alive.append(entry)
-            if entry.tenant == tenant and entry.model == ctx.logical_model:
+            if entry.tenant == tenant and entry.model == cache_model:
                 score = _cosine_similarity(vec, norm, entry.vector, entry.norm)
                 if score > best_score:
                     best_score = score
@@ -171,8 +211,24 @@ class SemanticCachePlugin(BasePlugin):
         return f"语义缓存未命中（最高相似度 {best_score:.2f} < {threshold:.2f}）"
 
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
+        cand = ctx.selected_candidate
+        is_cross_fallback = (
+            "cross_model_fallback" in ctx.tags
+            or (
+                cand is not None
+                and (cand.binding_mode == "fallback_model" or cand.provider_model.model_name != ctx.logical_model)
+            )
+        )
         if (
             ctx.cache_hit
+            or ctx.pii_hit
+            or ctx.pii_map
+            or ctx.simulate_429
+            or is_cross_fallback
+            or ctx.extra_params.get("_is_shadow")
+            or ctx.extra_params.get("_skip_response_cache")
+            or ctx.extra_params.get("response_format")
+            or ctx.output_guard_hit
             or ctx.status_code != 200
             or not ctx.response_text
             or ctx.response_tool_calls
@@ -186,17 +242,20 @@ class SemanticCachePlugin(BasePlugin):
         if not vec:
             return None
 
-        ttl = int(config.get("ttl_seconds", 3600))
-        max_entries = int(config.get("max_entries", 300))
-        if len(self._entries) >= max_entries:
+        ttl = max(1, int(config.get("ttl_seconds", 3600) or 3600))
+        max_entries = int(config.get("max_entries", 300) or 0)
+        if max_entries <= 0:
+            return None
+        while len(self._entries) >= max_entries:
             self._entries.pop(0)
 
         # Store pre-restored text so plaintext PII is never cached
         cache_text = ctx.raw_response_text or ctx.response_text
+        cache_model = str(ctx.extra_params.get("_semantic_cache_model") or ctx.logical_model)
         self._entries.append(
             SemanticCacheEntry(
-                tenant=self._tenant_id(ctx.api_key),
-                model=ctx.logical_model,
+                tenant=self._tenant_id(ctx),
+                model=cache_model,
                 vector=vec,
                 norm=norm,
                 text=cache_text,
