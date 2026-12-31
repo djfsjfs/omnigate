@@ -146,8 +146,8 @@ class VirtualKey(Base):
     allowed_models: Mapped[str] = mapped_column(String(255), default="*")
     allowed_regions: Mapped[str] = mapped_column(String(255), default="")  # 逗号分隔合规区域白名单，空=不限
     model_access_mode: Mapped[str] = mapped_column(String(16), default="all")  # all | restricted
-    rpm_limit: Mapped[int] = mapped_column(Integer, default=60)
-    tpm_limit: Mapped[int] = mapped_column(Integer, default=100000)
+    rpm_limit: Mapped[int] = mapped_column(Integer, default=0)
+    tpm_limit: Mapped[int] = mapped_column(Integer, default=0)
     budget_cny: Mapped[float] = mapped_column(Float, default=50.0)
     used_cny: Mapped[float] = mapped_column(Float, default=0.0)
     soft_budget_pct: Mapped[int] = mapped_column(Integer, default=0)  # 0=关闭; 1~99=触发软上限自动降级百分比
