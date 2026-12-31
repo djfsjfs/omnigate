@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
-import type { AuditLogItem } from '../api/client'
+import { api, type AuditLogItem } from '../api/client'
 
-defineProps<{
+const props = defineProps<{
   log: AuditLogItem
   canReplay: boolean
   formatTime: (iso: string | null) => string
@@ -19,6 +19,25 @@ const copiedKey = ref('')
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 const closeBtnRef = ref<HTMLButtonElement | null>(null)
 let prevFocusedEl: HTMLElement | null = null
+const loadingCapture = ref(false)
+const captureLoaded = ref(false)
+const captureError = ref('')
+const capturedResponse = ref<{ response_text?: string; reasoning_text?: string; finish_reason?: string } | null>(null)
+
+async function loadObjectCapture() {
+  if (loadingCapture.value) return
+  loadingCapture.value = true
+  captureError.value = ''
+  try {
+    const res = await api.getLogReplayPayload(props.log.id)
+    capturedResponse.value = res.response_capture || null
+    captureLoaded.value = true
+  } catch (e: unknown) {
+    captureError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    loadingCapture.value = false
+  }
+}
 
 onMounted(() => {
   prevFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -138,6 +157,40 @@ function copyLocal(key: string, text: string, label: string) {
           <span v-if="(log.free_tokens_consumed || 0) > 0" style="color: var(--og-accent-text)">
             免费额度抵扣: {{ (log.free_tokens_consumed || 0).toLocaleString() }} tok
           </span>
+        </div>
+
+        <div
+          v-if="log.payload_uri || log.trace_ref"
+          class="og-surface border rounded-xl p-3 space-y-1.5 text-[11px]"
+        >
+          <div class="font-semibold flex items-center justify-between gap-2">
+            <span>外部存储指针</span>
+            <button
+              v-if="log.payload_uri && !captureLoaded"
+              type="button"
+              :disabled="loadingCapture"
+              @click="loadObjectCapture"
+              class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50"
+            >
+              {{ loadingCapture ? '拉取中...' : '查看对象存储响应快照' }}
+            </button>
+          </div>
+          <div v-if="log.trace_ref" class="font-mono og-muted break-all">文档链路: {{ log.trace_ref }}</div>
+          <div v-if="log.payload_uri" class="font-mono og-muted break-all">对象载荷: {{ log.payload_uri }}</div>
+          <div v-if="captureError" style="color: var(--og-danger-text)">拉取失败：{{ captureError }}</div>
+          <div v-if="captureLoaded && capturedResponse" class="pt-1 space-y-1.5">
+            <div v-if="capturedResponse.reasoning_text" class="og-code border rounded-lg p-2.5 font-mono whitespace-pre-wrap break-all">
+              <div class="og-muted text-[10px] mb-1">深度思考 (Reasoning)</div>
+              {{ capturedResponse.reasoning_text }}
+            </div>
+            <div v-if="capturedResponse.response_text" class="og-code border rounded-lg p-2.5 font-mono whitespace-pre-wrap break-all">
+              <div class="og-muted text-[10px] mb-1">脱敏完整回复 (Response)</div>
+              {{ capturedResponse.response_text }}
+            </div>
+          </div>
+          <div v-else-if="captureLoaded && !capturedResponse" class="og-muted">
+            该对象快照仅包含请求重放负载（未开启完整响应留存）。
+          </div>
         </div>
 
         <div class="space-y-1.5">

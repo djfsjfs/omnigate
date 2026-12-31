@@ -1120,22 +1120,34 @@ async def list_quality_evals(
         }
         for r in agg_rows
     ]
-    items = [
-        {
-            "id": r.id,
-            "request_id": r.request_id,
-            "logical_model": r.logical_model,
-            "provider_name": r.provider_name,
-            "judge_model": r.judge_model,
-            "score": r.score,
-            "dimensions": json.loads(r.dimensions_json) if r.dimensions_json else {},
-            "reason": r.reason,
-            "prompt_preview": r.prompt_preview,
-            "response_preview": r.response_preview,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        }
-        for r in rows
-    ]
+    from app.core.log_storage import log_storage
+
+    detail_docs = await log_storage.load_detail_docs(
+        "quality_eval_details",
+        [r.request_id for r in rows if getattr(r, "detail_ref", "")],
+    )
+    items = []
+    for r in rows:
+        ext = detail_docs.get(r.request_id) or {}
+        dims = ext.get("dimensions") if isinstance(ext.get("dimensions"), dict) else (
+            json.loads(r.dimensions_json) if r.dimensions_json else {}
+        )
+        items.append(
+            {
+                "id": r.id,
+                "request_id": r.request_id,
+                "logical_model": r.logical_model,
+                "provider_name": r.provider_name,
+                "judge_model": r.judge_model,
+                "score": r.score,
+                "dimensions": dims,
+                "reason": str(ext.get("reason") or r.reason or ""),
+                "prompt_preview": str(ext.get("prompt_preview") or r.prompt_preview or ""),
+                "response_preview": str(ext.get("response_preview") or r.response_preview or ""),
+                "detail_ref": getattr(r, "detail_ref", "") or "",
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
     return {"items": items, "by_model": summary, "config": quality_judge.get_config()}
 
 

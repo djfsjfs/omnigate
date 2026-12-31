@@ -13,7 +13,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.adaptive_router import adaptive_router
-from app.core.batch_runner import batch_runner, serialize_batch_job
+from app.core.batch_runner import batch_runner, serialize_batch_job, serialize_batch_job_async
+from app.core.log_storage import log_storage
 from app.core.config_snapshots import (
     compute_bundle_diff,
     create_config_snapshot,
@@ -201,28 +202,35 @@ async def list_shadow_compares(
             }
         )
 
-    items = [
-        {
-            "id": r.id,
-            "primary_request_id": r.primary_request_id,
-            "primary_model": r.primary_model,
-            "shadow_model": r.shadow_model,
-            "primary_ms": r.primary_ms,
-            "shadow_ms": r.shadow_ms,
-            "primary_cost_cny": round(r.primary_cost_cny, 6),
-            "shadow_cost_cny": round(r.shadow_cost_cny, 6),
-            "primary_tokens": r.primary_tokens,
-            "shadow_tokens": r.shadow_tokens,
-            "primary_score": r.primary_score,
-            "shadow_score": r.shadow_score,
-            "shadow_status": r.shadow_status,
-            "prompt_preview": r.prompt_preview,
-            "primary_preview": r.primary_preview,
-            "shadow_preview": r.shadow_preview,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        }
-        for r in rows
-    ]
+    shadow_details = await log_storage.load_detail_docs(
+        "shadow_compare_details",
+        [r.primary_request_id for r in rows if getattr(r, "detail_ref", "")],
+    )
+    items = []
+    for r in rows:
+        ext = shadow_details.get(r.primary_request_id) or {}
+        items.append(
+            {
+                "id": r.id,
+                "primary_request_id": r.primary_request_id,
+                "primary_model": r.primary_model,
+                "shadow_model": r.shadow_model,
+                "primary_ms": r.primary_ms,
+                "shadow_ms": r.shadow_ms,
+                "primary_cost_cny": round(r.primary_cost_cny, 6),
+                "shadow_cost_cny": round(r.shadow_cost_cny, 6),
+                "primary_tokens": r.primary_tokens,
+                "shadow_tokens": r.shadow_tokens,
+                "primary_score": r.primary_score,
+                "shadow_score": r.shadow_score,
+                "shadow_status": r.shadow_status,
+                "prompt_preview": str(ext.get("prompt_preview") or r.prompt_preview or ""),
+                "primary_preview": str(ext.get("primary_preview") or r.primary_preview or ""),
+                "shadow_preview": str(ext.get("shadow_preview") or r.shadow_preview or ""),
+                "detail_ref": getattr(r, "detail_ref", "") or "",
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
     return {"items": items, "by_pair": summary, "config": shadow_cfg}
 
 
@@ -628,13 +636,16 @@ async def get_log_replay_payload(
     allowed_keys = await _visible_key_filters_v2(db, principal)
     if allowed_keys is not None and row.key_value not in allowed_keys:
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权查看该请求的回放负载")
-    if row.request_payload_json:
-        try:
-            payload = json.loads(row.request_payload_json)
-            if isinstance(payload, dict) and payload.get("messages"):
-                return {"full_captured": True, "payload": payload}
-        except json.JSONDecodeError:
-            pass
+    loaded = await log_storage.load_audit_payload(row)
+    response_capture = loaded.get("response_capture") if isinstance(loaded, dict) else None
+    if isinstance(loaded, dict) and loaded.get("messages"):
+        clean_payload = {k: v for k, v in loaded.items() if k != "response_capture"}
+        return {
+            "full_captured": True,
+            "payload": clean_payload,
+            "payload_uri": getattr(row, "payload_uri", "") or "",
+            "response_capture": response_capture,
+        }
     return {
         "full_captured": False,
         "payload": {
@@ -643,6 +654,8 @@ async def get_log_replay_payload(
             "temperature": None,
             "max_tokens": None,
         },
+        "payload_uri": getattr(row, "payload_uri", "") or "",
+        "response_capture": response_capture,
     }
 
 
@@ -735,6 +748,7 @@ async def create_batch_job(
     if active_cnt >= 20:
         raise HTTPException(status_code=429, detail="该应用在途批量任务数已达上限（20），请等待现有任务完成后再提交")
     bid = f"batch_{uuid.uuid4().hex[:12]}"
+    blob_in = await log_storage.write_batch_input(bid, body.items)
     job = BatchJob(
         batch_id=bid,
         name=(body.name or f"批量任务 {clean_model}").strip()[:120],
@@ -745,7 +759,8 @@ async def create_batch_job(
         off_peak_only=body.off_peak_only,
         concurrency=body.concurrency,
         total_items=len(body.items),
-        input_items_json=serialized_items,
+        input_items_json=blob_in.inline_json,
+        input_uri=blob_in.uri,
         created_by=principal.username,
     )
     db.add(job)
@@ -775,7 +790,7 @@ async def get_batch_job(
     if job is None:
         raise HTTPException(status_code=404, detail="批量任务不存在")
     await _require_batch_access(db, principal, job)
-    return {"item": serialize_batch_job(job, include_results=True)}
+    return {"item": await serialize_batch_job_async(job, include_results=True)}
 
 
 @governance_v2_router.post("/batches/{batch_id}/run-now")
@@ -800,7 +815,7 @@ async def run_batch_job_now(
     await _audit(db, principal, action="batch.run", resource_type="batch", resource_name=batch_id, request=request)
     if latest is None:
         return {"ok": True, "run_result": res, "item": None}
-    return {"ok": True, "run_result": res, "item": serialize_batch_job(latest, include_results=True)}
+    return {"ok": True, "run_result": res, "item": await serialize_batch_job_async(latest, include_results=True)}
 
 
 @governance_v2_router.post("/batches/{batch_id}/cancel")
@@ -836,12 +851,7 @@ async def download_batch_results_jsonl(
     if job is None:
         raise HTTPException(status_code=404, detail="批量任务不存在")
     await _require_batch_access(db, principal, job)
-    try:
-        rows = json.loads(job.results_json or "[]")
-        if not isinstance(rows, list):
-            rows = []
-    except json.JSONDecodeError:
-        rows = []
+    rows = await log_storage.load_batch_results(job)
     jsonl = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows)
     return PlainTextResponse(
         content=jsonl,
@@ -863,6 +873,7 @@ async def delete_batch_job(
     await _require_batch_access(db, principal, job)
     if batch_runner.is_running(batch_id):
         batch_runner.mark_cancelled(batch_id)
+    await log_storage.delete_batch_blobs(job)
     await db.delete(job)
     await db.commit()
     await _audit(db, principal, action="batch.delete", resource_type="batch", resource_name=batch_id, request=request)
@@ -936,6 +947,7 @@ async def public_create_batch(
     if active_cnt >= 20:
         raise HTTPException(status_code=429, detail="该应用在途批量任务数已达上限（20），请等待现有任务完成后再提交")
     bid = f"batch_{uuid.uuid4().hex[:12]}"
+    blob_in = await log_storage.write_batch_input(bid, body.items)
     job = BatchJob(
         batch_id=bid,
         name=(body.name or f"API Batch {clean_model}").strip()[:120],
@@ -946,7 +958,8 @@ async def public_create_batch(
         off_peak_only=body.off_peak_only,
         concurrency=body.concurrency,
         total_items=len(body.items),
-        input_items_json=serialized_items,
+        input_items_json=blob_in.inline_json,
+        input_uri=blob_in.uri,
         created_by=vk.name,
     )
     db.add(job)
@@ -967,7 +980,7 @@ async def public_get_batch(
     job = (await db.execute(select(BatchJob).where(BatchJob.batch_id == batch_id, BatchJob.app_id == vk.id))).scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=404, detail="Batch 不存在或无权查看")
-    return {**serialize_batch_job(job, include_results=True), "id": job.batch_id, "object": "batch"}
+    return {**(await serialize_batch_job_async(job, include_results=True)), "id": job.batch_id, "object": "batch"}
 
 
 # ---------------------------------------------------------------------------

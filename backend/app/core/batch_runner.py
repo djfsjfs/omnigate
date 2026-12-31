@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.log_storage import log_storage
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.pricing import is_model_in_off_peak
 from app.core.upstream import execute_non_stream_with_fallback
@@ -128,10 +129,7 @@ class BatchJobRunner:
                 await db.commit()
                 return {"ok": False, "status": "failed"}
 
-            try:
-                items = json.loads(job.input_items_json or "[]")
-            except json.JSONDecodeError:
-                items = []
+            items = await log_storage.load_batch_input(job)
             if not isinstance(items, list) or not items:
                 job.status = "failed"
                 job.error_message = "批量输入条目为空或格式不合法"
@@ -263,7 +261,9 @@ class BatchJobRunner:
                     job.failed_items = failed
                     job.total_tokens = total_tokens
                     job.total_cost_cny = round(total_cost, 6)
-                    job.results_json = json.dumps(results, ensure_ascii=False)
+                    blob_res = await log_storage.write_batch_results(batch_id, results)
+                    job.results_json = blob_res.inline_json
+                    job.results_uri = blob_res.uri
                     if batch_id in self._cancelled or job.status == "cancelled":
                         job.status = "cancelled"
                     elif completed == 0 and failed > 0:
@@ -295,6 +295,8 @@ def serialize_batch_job(job: BatchJob, *, include_results: bool = False) -> dict
         "total_tokens": job.total_tokens,
         "total_cost_cny": round(float(job.total_cost_cny or 0.0), 6),
         "error_message": job.error_message,
+        "input_uri": getattr(job, "input_uri", "") or "",
+        "results_uri": getattr(job, "results_uri", "") or "",
         "created_by": job.created_by,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
@@ -304,6 +306,13 @@ def serialize_batch_job(job: BatchJob, *, include_results: bool = False) -> dict
             out["results"] = json.loads(job.results_json or "[]")
         except json.JSONDecodeError:
             out["results"] = []
+    return out
+
+
+async def serialize_batch_job_async(job: BatchJob, *, include_results: bool = False) -> dict[str, Any]:
+    out = serialize_batch_job(job, include_results=False)
+    if include_results:
+        out["results"] = await log_storage.load_batch_results(job)
     return out
 
 

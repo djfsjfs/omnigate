@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.alerts import alert_dispatcher
+from app.core.log_storage import log_storage
 from app.db.database import AsyncSessionLocal
 from app.db.models import QualityEvalRecord, SystemSetting
 
@@ -130,6 +131,21 @@ class QualityJudgeManager:
         safe_response = replay_capture.sanitize_text(response or "")
 
         try:
+            q_detail = await log_storage.write_detail_doc(
+                "quality_eval_details",
+                request_id,
+                {
+                    "request_id": request_id,
+                    "logical_model": logical_model,
+                    "provider_name": provider_name,
+                    "judge_model": used_judge,
+                    "score": score,
+                    "dimensions": dims,
+                    "reason": reason[:500],
+                    "prompt_preview": safe_prompt[:220],
+                    "response_preview": safe_response[:220],
+                },
+            )
             async with AsyncSessionLocal() as db:
                 db.add(
                     QualityEvalRecord(
@@ -138,10 +154,11 @@ class QualityJudgeManager:
                         provider_name=provider_name,
                         judge_model=used_judge,
                         score=score,
-                        dimensions_json=json.dumps(dims, ensure_ascii=False),
-                        reason=reason[:500],
-                        prompt_preview=safe_prompt[:220],
-                        response_preview=safe_response[:220],
+                        dimensions_json="{}" if q_detail.stored_externally else json.dumps(dims, ensure_ascii=False),
+                        reason="" if q_detail.stored_externally else reason[:500],
+                        prompt_preview="" if q_detail.stored_externally else safe_prompt[:220],
+                        response_preview="" if q_detail.stored_externally else safe_response[:220],
+                        detail_ref=q_detail.detail_ref,
                     )
                 )
                 await db.commit()

@@ -250,6 +250,8 @@ class AuditLog(Base):
     prompt_preview: Mapped[str] = mapped_column(String(240), default="")
     request_payload_json: Mapped[str] = mapped_column(Text, default="")
     plugin_trace_json: Mapped[str] = mapped_column(Text, default="[]")
+    payload_uri: Mapped[str] = mapped_column(String(512), default="")
+    trace_ref: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
@@ -485,6 +487,7 @@ class QualityEvalRecord(Base):
     reason: Mapped[str] = mapped_column(String(512), default="")
     prompt_preview: Mapped[str] = mapped_column(String(240), default="")
     response_preview: Mapped[str] = mapped_column(String(240), default="")
+    detail_ref: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
@@ -529,6 +532,7 @@ class ShadowCompareRecord(Base):
     prompt_preview: Mapped[str] = mapped_column(String(240), default="")
     primary_preview: Mapped[str] = mapped_column(String(240), default="")
     shadow_preview: Mapped[str] = mapped_column(String(240), default="")
+    detail_ref: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
@@ -594,6 +598,8 @@ class BatchJob(Base):
     total_cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
     input_items_json: Mapped[str] = mapped_column(Text, default="[]")
     results_json: Mapped[str] = mapped_column(Text, default="[]")
+    input_uri: Mapped[str] = mapped_column(String(512), default="")
+    results_uri: Mapped[str] = mapped_column(String(512), default="")
     error_message: Mapped[str] = mapped_column(String(512), default="")
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

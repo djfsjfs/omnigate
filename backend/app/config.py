@@ -30,6 +30,29 @@ class Settings(BaseSettings):
     # Pluggable Redis Backend (leave empty for local zero-dependency in-memory mode)
     omnigate_redis_url: str = ""
 
+    # Pluggable Multi-Tier Log Storage (Document/Search Store + Object Storage)
+    omnigate_doc_store_backend: str = "inline"  # inline | mongodb | elasticsearch | custom
+    omnigate_mongo_url: str = ""
+    omnigate_mongo_db: str = "omnigate_logs"
+    omnigate_es_url: str = ""
+    omnigate_es_api_key: str = ""
+    omnigate_es_index_prefix: str = "omnigate"
+    omnigate_doc_ttl_days: int = 30
+
+    omnigate_object_store_backend: str = "inline"  # inline | local | s3 | custom
+    omnigate_object_local_dir: str = "./data/objects"
+    omnigate_s3_endpoint: str = ""
+    omnigate_s3_bucket: str = "omnigate-logs"
+    omnigate_s3_region: str = "us-east-1"
+    omnigate_s3_access_key: str = ""
+    omnigate_s3_secret_key: str = ""
+    omnigate_s3_prefix: str = "omnigate"
+    omnigate_s3_addressing_style: str = "auto"  # auto | path | virtual
+
+    omnigate_log_archive_on_cleanup: bool = True
+    omnigate_capture_full_response: bool = False
+    omnigate_runtime_log_format: str = "text"  # text | json
+
     # Optional SMTP Mail Server (can also be configured live in Admin Console -> Notifications)
     omnigate_smtp_host: str = ""
     omnigate_smtp_port: int = 587

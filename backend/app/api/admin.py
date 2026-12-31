@@ -25,6 +25,7 @@ from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.concurrency import concurrency_limiter
 from app.core.config_snapshots import create_config_snapshot
+from app.core.log_storage import log_storage
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
@@ -2344,6 +2345,7 @@ async def list_logs(
     status: str = Query(default="all"),  # all | ok | error
     q: str = Query(default=""),
     model: str = Query(default=""),
+    plugin: str = Query(default=""),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     paginated: bool = Query(default=False),
@@ -2366,26 +2368,41 @@ async def list_logs(
         filters.append(AuditLog.status_code != 200)
     if model.strip():
         filters.append(AuditLog.logical_model == model.strip())
+    plugin_clean = plugin.strip()
     q_clean = q.strip()
+    if plugin_clean:
+        doc_plugin_rids = await log_storage.search_audit_request_ids(plugin_name=plugin_clean, limit=500)
+        escaped_p = plugin_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        inline_match = AuditLog.plugin_trace_json.ilike(f'%"{escaped_p}"%', escape="\\")
+        if doc_plugin_rids is not None:
+            if doc_plugin_rids:
+                filters.append(or_(AuditLog.request_id.in_(doc_plugin_rids), inline_match))
+            else:
+                filters.append(inline_match)
+        else:
+            filters.append(inline_match)
     if q_clean:
         escaped_q = q_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like_pat = f"%{escaped_q}%"
-        filters.append(
-            or_(
-                AuditLog.request_id.ilike(like_pat, escape="\\"),
-                AuditLog.logical_model.ilike(like_pat, escape="\\"),
-                AuditLog.provider_name.ilike(like_pat, escape="\\"),
-                AuditLog.key_value.ilike(like_pat, escape="\\"),
-                AuditLog.department.ilike(like_pat, escape="\\"),
-                AuditLog.caller_user.ilike(like_pat, escape="\\"),
-                AuditLog.caller_trace_id.ilike(like_pat, escape="\\"),
-                AuditLog.cost_tags.ilike(like_pat, escape="\\"),
-                AuditLog.prompt_preview.ilike(like_pat, escape="\\"),
-            )
-        )
+        q_clauses: list[Any] = [
+            AuditLog.request_id.ilike(like_pat, escape="\\"),
+            AuditLog.logical_model.ilike(like_pat, escape="\\"),
+            AuditLog.provider_name.ilike(like_pat, escape="\\"),
+            AuditLog.key_value.ilike(like_pat, escape="\\"),
+            AuditLog.department.ilike(like_pat, escape="\\"),
+            AuditLog.caller_user.ilike(like_pat, escape="\\"),
+            AuditLog.caller_trace_id.ilike(like_pat, escape="\\"),
+            AuditLog.cost_tags.ilike(like_pat, escape="\\"),
+            AuditLog.prompt_preview.ilike(like_pat, escape="\\"),
+        ]
+        doc_q_rids = await log_storage.search_audit_request_ids(query=q_clean, limit=200)
+        if doc_q_rids:
+            q_clauses.append(AuditLog.request_id.in_(doc_q_rids))
+        filters.append(or_(*q_clauses))
 
     stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
     rows = (await db.execute(stmt)).scalars().all()
+    trace_map = await log_storage.load_audit_traces(rows)
     items = [
         {
             "id": row.id,
@@ -2409,7 +2426,9 @@ async def list_logs(
             "caller_trace_id": getattr(row, "caller_trace_id", "") or "",
             "cost_tags": [t for t in (getattr(row, "cost_tags", "") or "").split(",") if t],
             "prompt_preview": row.prompt_preview,
-            "plugin_trace": _safe_json_loads(row.plugin_trace_json, []),
+            "payload_uri": getattr(row, "payload_uri", "") or "",
+            "trace_ref": getattr(row, "trace_ref", "") or "",
+            "plugin_trace": trace_map.get(row.request_id, []),
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }
         for row in rows
@@ -5138,12 +5157,16 @@ async def get_storage_info(
     oldest_audit = await db.scalar(select(func.min(AuditLog.created_at)))
     db_path = _resolve_sqlite_db_path()
     db_size_bytes = db_path.stat().st_size if db_path else 0
+    ls_health = await log_storage.health_check()
     return {
         "audit_logs_count": audit_count,
         "admin_audit_logs_count": admin_audit_count,
         "oldest_audit_at": oldest_audit.isoformat() if oldest_audit else None,
         "db_size_bytes": db_size_bytes,
         "db_size_kb": round(db_size_bytes / 1024, 1),
+        "log_storage": ls_health,
+        "archive_on_cleanup_default": log_storage.archive_on_cleanup,
+        "capture_full_response": log_storage.capture_full_response,
     }
 
 
@@ -5154,13 +5177,34 @@ async def cleanup_expired_logs(
     principal: AuthPrincipal = Depends(require_super_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """按保留天数安全清理历史代理审计日志与可选管理操作审计日志。"""
+    """按保留天数安全清理历史代理审计日志与可选管理操作审计日志（支持清理前先归档至对象存储）。"""
     db_path = _resolve_sqlite_db_path()
     size_before = db_path.stat().st_size if db_path else 0
 
     from app.db.models import QualityEvalRecord, ShadowCompareRecord
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=body.retention_days)
+    cutoff_or_none = None if body.retention_days == 0 else cutoff
+
+    should_archive = (
+        log_storage.archive_on_cleanup
+        if body.archive_before_delete is None
+        else bool(body.archive_before_delete)
+    )
+    archive_result: dict[str, Any] = {"archived": False, "archive_uris": [], "counts": {}, "reason": "skipped"}
+    if should_archive and log_storage.blob_store.is_external:
+        try:
+            archive_result = await log_storage.archive_expired(
+                db,
+                cutoff=cutoff_or_none,
+                include_admin_audit=body.include_admin_audit,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"归档至对象存储失败，已中止清理以防数据丢失：{exc}",
+            ) from exc
+
     if body.retention_days == 0:
         res_audit = await db.execute(delete(AuditLog))
         await db.execute(delete(QualityEvalRecord))
@@ -5180,6 +5224,7 @@ async def cleanup_expired_logs(
         deleted_admin = int(res_admin.rowcount or 0)
 
     await db.commit()
+    deleted_doc_records = await log_storage.cleanup_document_store(cutoff_or_none)
 
     if body.optimize_db and settings.omnigate_database_url.startswith("sqlite"):
         try:
@@ -5192,13 +5237,17 @@ async def cleanup_expired_logs(
         except Exception:
             pass
 
+    archive_uris = archive_result.get("archive_uris") or []
     await record_admin_audit(
         db,
         principal,
         action="maintenance.cleanup_logs",
         resource_type="config",
         resource_name=f"保留 {body.retention_days} 天",
-        detail=f"deleted_audit={deleted_audit}, deleted_admin={deleted_admin}",
+        detail=(
+            f"deleted_audit={deleted_audit}, deleted_admin={deleted_admin}, "
+            f"archived={len(archive_uris)} files"
+        ),
         request=request,
     )
 
@@ -5208,9 +5257,90 @@ async def cleanup_expired_logs(
         "retention_days": body.retention_days,
         "deleted_audit_logs": deleted_audit,
         "deleted_admin_audit_logs": deleted_admin,
+        "deleted_doc_records": deleted_doc_records,
+        "archived": bool(archive_result.get("archived")),
+        "archive_uris": archive_uris,
         "db_size_before_kb": round(size_before / 1024, 1),
         "db_size_after_kb": round(size_after / 1024, 1),
     }
+
+
+# ==================== PLUGGABLE LOG STORAGE SETTINGS (HOT RECONFIGURE) ====================
+
+
+class LogStorageSettingsRequest(BaseModel):
+    doc_store_backend: str = "inline"
+    mongo_url: str = ""
+    clear_mongo_url: bool = False
+    mongo_db: str = "omnigate_logs"
+    es_url: str = ""
+    es_api_key: str = ""
+    clear_es_api_key: bool = False
+    es_index_prefix: str = "omnigate"
+    doc_ttl_days: int = 30
+
+    object_store_backend: str = "inline"
+    object_local_dir: str = "./data/objects"
+    s3_endpoint: str = ""
+    s3_bucket: str = "omnigate-logs"
+    s3_region: str = "us-east-1"
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    clear_s3_secret_key: bool = False
+    s3_prefix: str = "omnigate"
+    s3_addressing_style: str = "auto"
+
+    archive_on_cleanup: bool = True
+    capture_full_response: bool = False
+
+
+@router.get("/settings/log-storage")
+async def get_log_storage_settings(
+    principal: AuthPrincipal = Depends(require_super_admin),
+) -> dict[str, Any]:
+    return {
+        "config": log_storage.get_public_config(),
+        "health": await log_storage.health_check(),
+    }
+
+
+@router.post("/settings/log-storage/test")
+async def test_log_storage_settings(
+    body: LogStorageSettingsRequest,
+    principal: AuthPrincipal = Depends(require_super_admin),
+) -> dict[str, Any]:
+    try:
+        return await log_storage.test_config(body.model_dump())
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/settings/log-storage")
+async def update_log_storage_settings(
+    body: LogStorageSettingsRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        saved = await log_storage.save_config(db, body.model_dump())
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    health = await log_storage.health_check()
+    await record_admin_audit(
+        db,
+        principal,
+        action="settings.log_storage.update",
+        resource_type="config",
+        resource_name="log_storage_config",
+        detail=(
+            f"doc={saved['doc_store_backend']}, object={saved['object_store_backend']}, "
+            f"archive={saved['archive_on_cleanup']}, full_resp={saved['capture_full_response']}"
+        ),
+        request=request,
+    )
+    return {"ok": True, "config": saved, "health": health}
 
 
 # ==================== MODEL SUNSET NOTIFICATIONS & SMTP SETTINGS ====================

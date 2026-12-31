@@ -208,6 +208,43 @@ async def init_db() -> None:
                     await conn.execute(
                         text("ALTER TABLE audit_logs ADD COLUMN request_payload_json TEXT DEFAULT ''")
                     )
+                if "payload_uri" not in al_cols:
+                    await conn.execute(
+                        text("ALTER TABLE audit_logs ADD COLUMN payload_uri VARCHAR(512) DEFAULT ''")
+                    )
+                if "trace_ref" not in al_cols:
+                    await conn.execute(
+                        text("ALTER TABLE audit_logs ADD COLUMN trace_ref VARCHAR(255) DEFAULT ''")
+                    )
+
+            qe_cols = {
+                row[1] for row in (await conn.execute(text("PRAGMA table_info(quality_eval_records)"))).fetchall()
+            }
+            if qe_cols and "detail_ref" not in qe_cols:
+                await conn.execute(
+                    text("ALTER TABLE quality_eval_records ADD COLUMN detail_ref VARCHAR(255) DEFAULT ''")
+                )
+
+            sc_cols = {
+                row[1] for row in (await conn.execute(text("PRAGMA table_info(shadow_compare_records)"))).fetchall()
+            }
+            if sc_cols and "detail_ref" not in sc_cols:
+                await conn.execute(
+                    text("ALTER TABLE shadow_compare_records ADD COLUMN detail_ref VARCHAR(255) DEFAULT ''")
+                )
+
+            bj_cols = {
+                row[1] for row in (await conn.execute(text("PRAGMA table_info(batch_jobs)"))).fetchall()
+            }
+            if bj_cols:
+                if "input_uri" not in bj_cols:
+                    await conn.execute(
+                        text("ALTER TABLE batch_jobs ADD COLUMN input_uri VARCHAR(512) DEFAULT ''")
+                    )
+                if "results_uri" not in bj_cols:
+                    await conn.execute(
+                        text("ALTER TABLE batch_jobs ADD COLUMN results_uri VARCHAR(512) DEFAULT ''")
+                    )
 
             au_cols_res = await conn.execute(text("PRAGMA table_info(admin_users)"))
             au_cols = {row[1] for row in au_cols_res.fetchall()}

@@ -6,9 +6,11 @@ from typing import Any
 
 from sqlalchemy import case, select, update
 
+from app.config import settings
 from app.core.adaptive_router import adaptive_router
 from app.core.alerts import alert_dispatcher
 from app.core.finops_reports import deduct_department_budget
+from app.core.log_storage import log_storage
 from app.core.metrics import metrics_collector
 from app.core.otel_exporter import otel_exporter
 from app.core.plugin_engine import BasePlugin, PluginContext
@@ -188,6 +190,37 @@ class BillingAuditPlugin(BasePlugin):
             }
         )
 
+        replay_json = replay_capture.build_snapshot_json(ctx) if not is_shadow else ""
+        full_resp_payload: dict[str, Any] | None = None
+        if log_storage.capture_full_response and not is_shadow:
+            sanitized_reasoning = replay_capture.sanitize_text(
+                ctx.raw_response_reasoning or ctx.response_reasoning or ""
+            )
+            if sanitized_resp_preview or sanitized_reasoning:
+                full_resp_payload = {
+                    "response_text": sanitized_resp_preview,
+                    "reasoning_text": sanitized_reasoning,
+                    "finish_reason": ctx.finish_reason,
+                }
+
+        artifacts = await log_storage.write_audit_artifacts(
+            request_id=ctx.request_id,
+            plugin_trace=trace_snapshot,
+            replay_payload_json=replay_json,
+            full_response_payload=full_resp_payload,
+            meta={
+                "logical_model": (ctx.logical_model or "")[:120],
+                "provider_name": (provider_label or "")[:100],
+                "status_code": ctx.status_code,
+                "tags": list(ctx.tags),
+                "department": key_department,
+                "caller_user": (ctx.caller_user or "")[:120],
+                "prompt_preview": first_user_msg,
+                "blocked_code": ctx.blocked_code,
+                "blocked_message": ctx.blocked_message,
+            },
+        )
+
         log = AuditLog(
             request_id=ctx.request_id,
             key_value=key_masked,
@@ -209,8 +242,10 @@ class BillingAuditPlugin(BasePlugin):
             caller_trace_id=(ctx.caller_trace_id or "")[:120],
             cost_tags=(ctx.cost_tags or "")[:255],
             prompt_preview=first_user_msg,
-            request_payload_json=replay_capture.build_snapshot_json(ctx) if not is_shadow else "",
-            plugin_trace_json=json.dumps(trace_snapshot, ensure_ascii=False),
+            request_payload_json=artifacts.inline_payload_json,
+            plugin_trace_json=artifacts.inline_trace_json,
+            payload_uri=artifacts.payload_uri,
+            trace_ref=artifacts.trace_ref,
         )
         ctx.db.add(log)
         await ctx.db.commit()
@@ -346,6 +381,18 @@ class BillingAuditPlugin(BasePlugin):
                             )
                             p_score, _, _ = quality_judge._heuristic_score(primary_prompt, primary_resp)
                             s_score, _, _ = quality_judge._heuristic_score(primary_prompt, shadow_resp_safe)
+                            s_detail = await log_storage.write_detail_doc(
+                                "shadow_compare_details",
+                                primary_req_id,
+                                {
+                                    "primary_request_id": primary_req_id,
+                                    "primary_model": primary_model,
+                                    "shadow_model": str(shadow_target),
+                                    "prompt_preview": primary_prompt[:220],
+                                    "primary_preview": primary_resp[:220],
+                                    "shadow_preview": shadow_resp_safe[:220],
+                                },
+                            )
                             sdb.add(
                                 ShadowCompareRecord(
                                     primary_request_id=primary_req_id,
@@ -360,9 +407,10 @@ class BillingAuditPlugin(BasePlugin):
                                     primary_score=p_score,
                                     shadow_score=s_score,
                                     shadow_status=int(s_ctx.status_code or 200),
-                                    prompt_preview=primary_prompt[:220],
-                                    primary_preview=primary_resp[:220],
-                                    shadow_preview=shadow_resp_safe[:220],
+                                    prompt_preview="" if s_detail.stored_externally else primary_prompt[:220],
+                                    primary_preview="" if s_detail.stored_externally else primary_resp[:220],
+                                    shadow_preview="" if s_detail.stored_externally else shadow_resp_safe[:220],
+                                    detail_ref=s_detail.detail_ref,
                                 )
                             )
                             await sdb.commit()
