@@ -226,13 +226,9 @@ class RateLimitPlugin(BasePlugin):
         tpm_override = grant.tpm_limit_override if grant is not None else None
         default_rpm = int(config.get("default_rpm", 0) or 0)
         default_tpm = int(config.get("default_tpm", 0) or 0)
-        if rpm_override is None and tpm_override is None and default_rpm <= 0 and default_tpm <= 0:
-            return
 
         key = _canonical_bucket_key(ctx.key_record.key_value if ctx.key_record is not None else ctx.api_key)
         model_bucket = f"{key}::model::{ctx.logical_model}"
-        if ctx.rate_limit_tpm_bucket == model_bucket:
-            return
 
         window_sec = max(1, int(config.get("window_seconds") or 60))
         burst = max(0.1, float(config.get("burst_factor") or 1.0))
@@ -245,42 +241,47 @@ class RateLimitPlugin(BasePlugin):
         rpm_bucket = model_bucket if has_model_rpm else key
         base_rpm = (rpm_override if rpm_override is not None else default_rpm) if has_model_rpm else 0
         tpm_bucket = model_bucket if has_model_tpm else key
-        base_tpm = (tpm_override if tpm_override is not None else default_tpm) if has_model_tpm else 0
+        app_tpm = int(ctx.key_record.tpm_limit or 0) if ctx.key_record is not None else 0
+        base_tpm = (tpm_override if tpm_override is not None else default_tpm) if has_model_tpm else app_tpm
+
+        prev_bucket = ctx.rate_limit_tpm_bucket
+        if prev_bucket == model_bucket and has_model_tpm:
+            return
+        switching_tpm_bucket = bool(prev_bucket) and (tpm_bucket != prev_bucket)
+        if not has_model_rpm and not switching_tpm_bucket:
+            return
 
         max_rpm = max(1, int(base_rpm * burst)) if (enable_rpm and base_rpm > 0) else 0
-        prev_bucket = ctx.rate_limit_tpm_bucket
-        switching_tpm_bucket = has_model_tpm and (tpm_bucket != prev_bucket)
-        max_tpm = max(1, int(base_tpm * burst)) if (enable_tpm and switching_tpm_bucket and base_tpm > 0) else 0
-        if max_rpm <= 0 and max_tpm <= 0:
-            return
+        max_tpm = max(1, int(base_tpm * burst)) if (enable_tpm and (switching_tpm_bucket or has_model_tpm) and tpm_bucket != prev_bucket and base_tpm > 0) else 0
 
         est_tokens = _estimate_messages_tokens(ctx.messages)
         reroute_req_id = f"{ctx.request_id}_reroute"
-        allowed, reject_kind, cur_rpm, cur_tpm = await self._backend.check_and_reserve(
-            rpm_bucket=rpm_bucket if max_rpm > 0 else "",
-            tpm_bucket=tpm_bucket if max_tpm > 0 else "",
-            max_rpm=max_rpm,
-            max_tpm=max_tpm,
-            est_tokens=est_tokens if max_tpm > 0 else 0,
-            window_sec=window_sec,
-            request_id=reroute_req_id,
-        )
-        if not allowed and reject_kind == "rpm":
-            raise PluginBlockError(
-                429,
-                "rpm_limit_exceeded",
-                f"触发改道目标模型「{ctx.logical_model}」RPM 限流：{cur_rpm}/{max_rpm} 次/{window_sec}s，请稍后重试",
-                self.name,
+        if max_rpm > 0 or max_tpm > 0:
+            allowed, reject_kind, cur_rpm, cur_tpm = await self._backend.check_and_reserve(
+                rpm_bucket=rpm_bucket if max_rpm > 0 else "",
+                tpm_bucket=tpm_bucket if max_tpm > 0 else "",
+                max_rpm=max_rpm,
+                max_tpm=max_tpm,
+                est_tokens=est_tokens if max_tpm > 0 else 0,
+                window_sec=window_sec,
+                request_id=reroute_req_id,
             )
-        if not allowed and reject_kind == "tpm":
-            raise PluginBlockError(
-                429,
-                "tpm_limit_exceeded",
-                f"触发改道目标模型「{ctx.logical_model}」TPM 限流：{cur_tpm}+{est_tokens}/{max_tpm} tokens/{window_sec}s，请稍后重试",
-                self.name,
-            )
-        # Refund superseded pre-reroute TPM reservation ONLY when switching to a distinct model TPM bucket
-        if switching_tpm_bucket:
+            if not allowed and reject_kind == "rpm":
+                raise PluginBlockError(
+                    429,
+                    "rpm_limit_exceeded",
+                    f"触发改道目标模型「{ctx.logical_model}」RPM 限流：{cur_rpm}/{max_rpm} 次/{window_sec}s，请稍后重试",
+                    self.name,
+                )
+            if not allowed and reject_kind == "tpm":
+                raise PluginBlockError(
+                    429,
+                    "tpm_limit_exceeded",
+                    f"触发改道目标模型「{ctx.logical_model}」TPM 限流：{cur_tpm}+{est_tokens}/{max_tpm} tokens/{window_sec}s，请稍后重试",
+                    self.name,
+                )
+        # Refund superseded pre-reroute TPM reservation whenever switching TPM bucket (including model -> app fallback)
+        if switching_tpm_bucket or (has_model_tpm and prev_bucket != tpm_bucket):
             prev_req_id = ctx.rate_limit_tpm_req_id or ctx.request_id
             if prev_bucket and prev_bucket != tpm_bucket:
                 await self._backend.reconcile_tpm(
@@ -290,7 +291,7 @@ class RateLimitPlugin(BasePlugin):
                     window_sec=window_sec,
                 )
             ctx.rate_limit_tpm_bucket = tpm_bucket
-            ctx.rate_limit_tpm_req_id = reroute_req_id
+            ctx.rate_limit_tpm_req_id = reroute_req_id if max_tpm > 0 else ctx.request_id
 
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         if ctx.extra_params.get("_is_shadow"):

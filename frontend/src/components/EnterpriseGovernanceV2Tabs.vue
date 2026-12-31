@@ -376,6 +376,7 @@ async function createEndUser() {
 }
 
 async function deleteEndUser(id: number) {
+  if (v2Busy.value) return
   const ok = await askV2Confirm({
     title: '删除终端用户限额',
     message: '确定删除该终端用户的独立限额规则吗？',
@@ -384,12 +385,15 @@ async function deleteEndUser(id: number) {
     tone: 'danger',
   })
   if (!ok) return
+  v2Busy.value = `delUser:${id}`
   try {
     await api.deleteEndUserQuota(id)
     emit('toast', '已删除该终端用户限额', 'success')
     await loadTab('users_invoice')
   } catch (e) {
     emit('toast', `删除失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
   }
 }
 
@@ -463,6 +467,7 @@ async function saveInvoice() {
 }
 
 async function removeInvoice(id: number) {
+  if (v2Busy.value) return
   const ok = await askV2Confirm({
     title: '删除账单对账记录',
     message: '确定删除该条供应商账单对账记录吗？',
@@ -471,12 +476,15 @@ async function removeInvoice(id: number) {
     tone: 'danger',
   })
   if (!ok) return
+  v2Busy.value = `delInv:${id}`
   try {
     await api.deleteReconciliation(id)
     emit('toast', '已删除对账记录', 'success')
     await loadTab('users_invoice')
   } catch (e) {
     emit('toast', `删除失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
   }
 }
 
@@ -548,16 +556,21 @@ async function runBatchNow(batchId: string) {
 }
 
 async function cancelBatch(batchId: string) {
+  if (v2Busy.value) return
+  v2Busy.value = `cancelBatch:${batchId}`
   try {
     await api.cancelBatchJob(batchId)
     emit('toast', '已发送取消信号', 'info')
     await loadTab('batches')
   } catch (e) {
     emit('toast', `取消失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
   }
 }
 
 async function removeBatch(batchId: string) {
+  if (v2Busy.value) return
   const ok = await askV2Confirm({
     title: '删除离线批量任务',
     message: `确定删除批量任务 ${batchId} 及其结果吗？`,
@@ -566,12 +579,15 @@ async function removeBatch(batchId: string) {
     tone: 'danger',
   })
   if (!ok) return
+  v2Busy.value = `delBatch:${batchId}`
   try {
     await api.deleteBatchJob(batchId)
     emit('toast', '已删除该批量任务', 'success')
     await loadTab('batches')
   } catch (e) {
     emit('toast', `删除失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
   }
 }
 

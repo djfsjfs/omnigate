@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { api, type DryRunResult, type ModelSummaryItem, type VirtualKeyItem } from '../api/client'
 
 const props = defineProps<{
@@ -34,6 +34,8 @@ watch([model, appId, prompt], () => {
 })
 
 function applySample(kind: 'pii' | 'inject' | 'route') {
+  if (running.value) return
+  runSeq++
   result.value = null
   resultStale.value = false
   errorText.value = ''
@@ -49,9 +51,14 @@ function applySample(kind: 'pii' | 'inject' | 'route') {
 
 let runSeq = 0
 
+onUnmounted(() => {
+  runSeq++
+})
+
 async function runSimulation() {
   if (running.value || !prompt.value.trim()) return
   const seq = ++runSeq
+  const reqKey = JSON.stringify([model.value, appId.value, prompt.value])
   running.value = true
   errorText.value = ''
   result.value = null
@@ -64,7 +71,7 @@ async function runSimulation() {
     })
     if (seq !== runSeq) return
     result.value = res
-    resultStale.value = false
+    resultStale.value = JSON.stringify([model.value, appId.value, prompt.value]) !== reqKey
   } catch (e: unknown) {
     if (seq !== runSeq) return
     result.value = null
@@ -117,9 +124,9 @@ async function runSimulation() {
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <label class="og-muted font-medium">测试输入内容</label>
             <div class="flex items-center gap-1.5">
-              <button @click="applySample('pii')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">隐私脱敏用例</button>
-              <button @click="applySample('inject')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">提示词注入用例</button>
-              <button @click="applySample('route')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">智能分流用例</button>
+              <button type="button" :disabled="running" @click="applySample('pii')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">隐私脱敏用例</button>
+              <button type="button" :disabled="running" @click="applySample('inject')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">提示词注入用例</button>
+              <button type="button" :disabled="running" @click="applySample('route')" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">智能分流用例</button>
             </div>
           </div>
           <textarea

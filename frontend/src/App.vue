@@ -927,7 +927,7 @@ async function replayAuditLog(row: AuditLogItem) {
       testerReqTab.value = 'body_json'
       loadedRawJson = true
     } else {
-      testerBodySource.value = 'form'
+      testerBodySource.value = testerReqTab.value === 'body_json' ? 'json' : 'form'
       testerMessages.value = rawMsgs.map((m) => ({
         role: m.role === 'system' || m.role === 'assistant' ? m.role : 'user',
         content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
@@ -938,7 +938,7 @@ async function replayAuditLog(row: AuditLogItem) {
     }
     fullCaptured = !!res?.full_captured
   } else {
-    testerBodySource.value = 'form'
+    testerBodySource.value = testerReqTab.value === 'body_json' ? 'json' : 'form'
     testerMessages.value = [
       { role: 'user', content: row.prompt_preview || '请复现此请求的模型响应' },
     ]
@@ -5229,7 +5229,7 @@ function applyPreset(type: 'pii' | 'cache' | 'fallback' | 'injection' | 'tools' 
     testerSim429.value = false
     testerEnableThinking.value = true
   }
-  testerBodySource.value = 'form'
+  testerBodySource.value = testerReqTab.value === 'body_json' ? 'json' : 'form'
   if (testerReqTab.value === 'body_json') {
     testerRawBodyDraft.value = JSON.stringify(testerRequestPayload.value, null, 2)
   }
@@ -9148,6 +9148,7 @@ onUnmounted(() => {
               </div>
               <textarea
                 v-model="testerRawBodyDraft"
+                @input="testerBodySource = 'json'"
                 rows="13"
                 :class="testerRawJsonValidity.state === 'error' ? 'og-input-error' : ''"
                 class="og-code w-full border rounded-xl p-3 font-mono leading-relaxed"
@@ -10198,7 +10199,7 @@ onUnmounted(() => {
               <div
                 v-for="eb in stats.error_breakdown"
                 :key="eb.status_code"
-                @click="can('logs:read') && ((logStatusFilter = 'error'), (activeTab = 'logs'), fetchPaginatedLogs(true))"
+                @click="can('logs:read') && ((logSearchQuery = ''), (logFilter = 'all'), (logStatusFilter = 'error'), (activeTab = 'logs'), fetchPaginatedLogs(true))"
                 :class="can('logs:read') ? 'cursor-pointer hover:opacity-85' : ''"
                 class="space-y-1 transition"
               >

@@ -213,9 +213,14 @@ async function sendTestEmail() {
     emit('toast', '检测到未保存的 SMTP 修改，请先点击「保存邮件配置」后再发送测试邮件', 'warn')
     return
   }
+  const recipient = testToEmail.value.trim()
+  if (!recipient) {
+    emit('toast', '请输入测试收件人邮箱', 'warn')
+    return
+  }
   smtpTesting.value = true
   try {
-    const res = await api.testSmtpSettings(testToEmail.value.trim())
+    const res = await api.testSmtpSettings(recipient)
     emit('toast', res.detail, res.ok ? 'success' : 'warn')
   } catch (e: unknown) {
     emit('toast', `发送测试邮件失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -613,13 +618,13 @@ onMounted(() => {
             <div class="flex items-center gap-2">
               <input
                 v-model="testToEmail"
-                placeholder="输入测试收件邮箱（留空则发往已汇总的收件人）"
+                placeholder="输入测试收件邮箱（必填，如 ops@company.com）"
                 class="og-input flex-1 border rounded-lg px-3 py-2 font-mono"
               />
               <button
                 type="button"
                 @click="sendTestEmail"
-                :disabled="smtpTesting || smtpSaving || !smtpLoaded"
+                :disabled="smtpTesting || smtpSaving || !smtpLoaded || !testToEmail.trim()"
                 class="og-btn-ghost px-3.5 py-2 rounded-lg border font-medium cursor-pointer disabled:opacity-50 shrink-0"
               >
                 {{ smtpTesting ? '发送中...' : '发送测试邮件' }}

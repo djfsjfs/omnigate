@@ -159,7 +159,9 @@ def _translate_anthropic_to_openai(req: AnthropicMessagesRequest) -> tuple[list[
             if btype == "text":
                 text_or_media.append({"type": "text", "text": str(block.get("text", ""))})
             elif btype == "image":
-                src = block.get("source") or {}
+                src = block.get("source")
+                if not isinstance(src, dict):
+                    continue
                 if src.get("type") == "base64":
                     media_type = src.get("media_type", "image/png")
                     data = src.get("data", "")
@@ -191,7 +193,9 @@ def _translate_anthropic_to_openai(req: AnthropicMessagesRequest) -> tuple[list[
                         if p.get("type") == "text":
                             parts_out.append({"type": "text", "text": str(p.get("text") or "")})
                         elif p.get("type") == "image":
-                            src = p.get("source") or {}
+                            src = p.get("source")
+                            if not isinstance(src, dict):
+                                continue
                             if src.get("type") == "base64":
                                 media_type = src.get("media_type", "image/png")
                                 data = src.get("data", "")
