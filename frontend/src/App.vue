@@ -585,12 +585,20 @@ async function openSidebarMenu(m: MenuTreeNode) {
   }
   activeTab.value = target
   if (target === 'models') modelPageMode.value = 'list'
+  if (target === 'overview' && can('overview:read')) fetchOverviewStats().catch(() => {})
+  if (target === 'logs' && can('logs:read')) fetchPaginatedLogs(false).catch(() => {})
   if (target === 'rbac') {
     if (!can('rbac:manage') && can('admin_audit:read')) {
       rbacSubTab.value = 'audit'
     }
     loadRbacData()
   }
+}
+
+function onLogsCleaned() {
+  fetchPaginatedLogs(true)
+  if (can('overview:read')) fetchOverviewStats().catch(() => {})
+  if (can('admin_audit:read')) loadAdminAuditLogs().catch(() => {})
 }
 
 function menuBadge(m: MenuTreeNode): { text: string; cls: string } | null {
@@ -898,13 +906,22 @@ async function replayAuditLog(row: AuditLogItem) {
   if (res?.payload?.temperature != null) testerTemperature.value = res.payload.temperature
   if (res?.payload?.max_tokens != null) testerMaxTokens.value = res.payload.max_tokens
   if (rawMsgs.length) {
-    const needsRawJson = rawMsgs.some(
-      (m) =>
-        !['system', 'user', 'assistant'].includes(String(m.role)) ||
-        typeof m.content !== 'string' ||
-        Boolean(m.tool_calls) ||
-        Boolean(m.tool_call_id)
+    const payloadRec = res?.payload as Record<string, unknown> | undefined
+    const hasExtraStructuredParams = Boolean(
+      payloadRec &&
+        (payloadRec.tools !== undefined ||
+          payloadRec.tool_choice !== undefined ||
+          payloadRec.response_format !== undefined)
     )
+    const needsRawJson =
+      hasExtraStructuredParams ||
+      rawMsgs.some(
+        (m) =>
+          !['system', 'user', 'assistant'].includes(String(m.role)) ||
+          typeof m.content !== 'string' ||
+          Boolean(m.tool_calls) ||
+          Boolean(m.tool_call_id)
+      )
     if (needsRawJson && res?.payload) {
       const verbatimPayload: Record<string, unknown> = {
         model: res.payload.model || testerModel.value,
@@ -3914,7 +3931,7 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
         hint: `${k.department || '默认部门'} · ${k.key_masked}`,
         run: () => {
           activeTab.value = 'keys'
-          if (can('apps:grant')) openAppGrantsDrawer(k)
+          if (can('apps:grant') && isGlobalScope.value) openAppGrantsDrawer(k)
         },
       })
     }
@@ -3924,9 +3941,13 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
   return items.filter((it) => it.label.toLowerCase().includes(q) || it.hint.toLowerCase().includes(q) || it.group.toLowerCase().includes(q)).slice(0, 24)
 })
 
-function executeCommandItem(item: CommandPaletteItem) {
+async function executeCommandItem(item: CommandPaletteItem) {
   showCommandPalette.value = false
   commandQuery.value = ''
+  if (!item.id.startsWith('menu-') && item.id !== 'act-theme') {
+    const ok = await confirmLeaveDirtyContext(item.label)
+    if (!ok) return
+  }
   item.run()
 }
 
@@ -13158,7 +13179,7 @@ onUnmounted(() => {
         ref="logMaintenanceModalRef"
         :confirm-action="askConfirm"
         @close="showLogMaintenanceModal = false"
-        @cleaned="fetchPaginatedLogs(true)"
+        @cleaned="onLogsCleaned"
         @toast="showToast"
       />
     </Transition>

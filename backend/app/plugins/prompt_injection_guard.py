@@ -112,6 +112,8 @@ class PromptInjectionGuardPlugin(BasePlugin):
         # so gateway-injected Prompt Hub system prompts aren't scanned while client role spoofing is caught.
         scan_msgs = ctx.original_messages or ctx.messages
         for msg in scan_msgs:
+            if isinstance(msg.get("name"), str):
+                _check_text(msg["name"])
             raw_content = msg.get("content")
             if isinstance(raw_content, list):
                 parts = [
@@ -130,25 +132,37 @@ class PromptInjectionGuardPlugin(BasePlugin):
                 for tc in tool_calls:
                     if isinstance(tc, dict):
                         fn = tc.get("function")
-                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                            raw_args = fn["arguments"]
-                            _check_text(raw_args)
-                            # Decode JSON string escapes (\uXXXX) inside tool arguments
-                            try:
-                                parsed_args = json.loads(raw_args)
-                            except (ValueError, TypeError):
-                                parsed_args = None
-                            if parsed_args is not None:
-                                _scan_json_value(parsed_args)
+                        if isinstance(fn, dict):
+                            if isinstance(fn.get("name"), str):
+                                _check_text(fn["name"])
+                            if isinstance(fn.get("arguments"), str):
+                                raw_args = fn["arguments"]
+                                _check_text(raw_args)
+                                # Decode JSON string escapes (\uXXXX) inside tool arguments
+                                try:
+                                    parsed_args = json.loads(raw_args)
+                                except (ValueError, TypeError):
+                                    parsed_args = None
+                                if parsed_args is not None:
+                                    _scan_json_value(parsed_args)
 
             fn_call = msg.get("function_call")
-            if isinstance(fn_call, dict) and isinstance(fn_call.get("arguments"), str):
-                raw_fn_args = fn_call["arguments"]
-                _check_text(raw_fn_args)
-                try:
-                    parsed_fn_args = json.loads(raw_fn_args)
-                except (ValueError, TypeError):
-                    parsed_fn_args = None
-                if parsed_fn_args is not None:
-                    _scan_json_value(parsed_fn_args)
+            if isinstance(fn_call, dict):
+                if isinstance(fn_call.get("name"), str):
+                    _check_text(fn_call["name"])
+                if isinstance(fn_call.get("arguments"), str):
+                    raw_fn_args = fn_call["arguments"]
+                    _check_text(raw_fn_args)
+                    try:
+                        parsed_fn_args = json.loads(raw_fn_args)
+                    except (ValueError, TypeError):
+                        parsed_fn_args = None
+                    if parsed_fn_args is not None:
+                        _scan_json_value(parsed_fn_args)
+
+        # DD1: Also scan forwarded tools / functions schemas (e.g. poisoned tool descriptions)
+        for schema_key in ("tools", "functions"):
+            schema_val = (ctx.extra_params or {}).get(schema_key)
+            if schema_val is not None:
+                _scan_json_value(schema_val)
         return "提示词注入检测通过（未发现风险特征）"

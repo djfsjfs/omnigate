@@ -186,7 +186,7 @@ class CostAnomalyGuardPlugin(BasePlugin):
         app_id = ctx.key_record.id
         now = time.monotonic()
         window_sec = max(10, int(config.get("window_seconds", 300) or 300))
-        if "anomaly_frozen" in ctx.tags or "blocked" in ctx.tags or (ctx.status_code >= 400 and cost <= 0):
+        if "anomaly_frozen" in ctx.tags or (("blocked" in ctx.tags or ctx.status_code >= 400) and cost <= 0):
             # Remove provisional slot for downstream-blocked/non-billable failed requests
             if ctx.extra_params.get("_anomaly_req_recorded"):
                 dq = self._events.get(app_id)
