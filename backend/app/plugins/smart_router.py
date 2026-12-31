@@ -130,7 +130,7 @@ class SmartRouterPlugin(BasePlugin):
             reasons.append("包含多模态媒体")
         if route_tools and ctx.extra_params.get("tools"):
             reasons.append("携带 Tool Calling")
-        thinking_param = ctx.extra_params.get("thinking")
+        thinking_param = ctx.extra_params.get("thinking") or ctx.extra_params.get("_anthropic_thinking")
         thinking_enabled = bool(thinking_param) and not (
             isinstance(thinking_param, dict) and str(thinking_param.get("type") or "").strip().lower() == "disabled"
         )
