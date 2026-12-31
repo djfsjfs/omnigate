@@ -3606,6 +3606,21 @@ function clearTesterConversation() {
 function continueTesterConversation() {
   const replyText = (testerStreamText.value || testerResult.value?.content || '').trim()
   if (!replyText) return
+  if (testerBodySource.value === 'json') {
+    try {
+      const parsed = JSON.parse(testerRawBodyDraft.value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
+        parsed.messages.push({ role: 'assistant', content: replyText })
+        parsed.messages.push({ role: 'user', content: '' })
+        testerRawBodyDraft.value = JSON.stringify(parsed, null, 2)
+        testerReqTab.value = 'body_json'
+        showToast('已将本轮回复追加到 Body (JSON) 多轮上下文，可继续追问', 'info')
+        return
+      }
+    } catch {
+      // fall through to form sync
+    }
+  }
   testerMessages.value.push({ role: 'assistant', content: replyText })
   testerMessages.value.push({ role: 'user', content: '' })
   testerBodySource.value = 'form'
@@ -7088,6 +7103,7 @@ onUnmounted(() => {
                       <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted" title="路由优先级（越小越优先）">P{{ m.priority }}</span>
                       <span v-if="m.traffic_weight && m.traffic_weight > 0" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">W{{ m.traffic_weight }}</span>
                       <span v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" title="流式首字超时快速故障切换">TTFT≤{{ m.ttft_timeout_sec }}s</span>
+                      <span v-if="m.sunset_at" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`计划下线时间：${formatLogTime(m.sunset_at)}`">⏳ {{ formatSunsetCountdown(m.sunset_at) }}</span>
                     </div>
                     <div v-if="m.upstream_model !== m.model_name" class="font-mono text-[11px] og-muted truncate max-w-xs" :title="m.upstream_model">
                       → {{ m.upstream_model }}
@@ -7099,8 +7115,11 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-2.5 font-mono og-tabular whitespace-nowrap">{{ formatTokens(m.context_length) }}</td>
                   <td class="px-4 py-2.5 font-mono og-tabular whitespace-nowrap">
-                    <span>¥{{ m.price_in_per_1m }} / ¥{{ m.price_out_per_1m }}</span>
-                    <span class="og-muted ml-1">({{ m.price_cache_hit_per_1m }})</span>
+                    <span v-if="m.is_always_free" class="og-badge-success px-2 py-0.5 rounded font-medium">始终免费 (¥0)</span>
+                    <template v-else>
+                      <span>¥{{ m.price_in_per_1m }} / ¥{{ m.price_out_per_1m }}</span>
+                      <span class="og-muted ml-1">({{ m.price_cache_hit_per_1m }})</span>
+                    </template>
                   </td>
                   <td class="px-4 py-2.5 whitespace-nowrap">
                     <span :class="m.routable ? 'og-badge-success' : 'og-badge-warn'" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium">
@@ -10374,6 +10393,20 @@ onUnmounted(() => {
                         title="应用在途最大并发连接保护"
                       >
                         并发 {{ k.current_concurrency || 0 }}/{{ k.max_concurrency }}
+                      </span>
+                      <span
+                        v-if="k.rpm_limit && k.rpm_limit > 0"
+                        class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted"
+                        title="应用默认每分钟请求数限流 (RPM)"
+                      >
+                        RPM {{ k.current_rpm || 0 }}/{{ k.rpm_limit }}
+                      </span>
+                      <span
+                        v-if="k.tpm_limit && k.tpm_limit > 0"
+                        class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted"
+                        title="应用默认每分钟 Token 限流 (TPM)"
+                      >
+                        TPM {{ formatTokens(k.current_tpm || 0) }}/{{ formatTokens(k.tpm_limit) }}
                       </span>
                       <span
                         v-if="k.ip_whitelist"

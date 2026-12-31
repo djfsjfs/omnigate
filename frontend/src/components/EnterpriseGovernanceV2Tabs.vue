@@ -350,26 +350,90 @@ async function saveShadowConfig() {
 }
 
 // ---------- #6 & #7 Actions ----------
+const editingEndUserId = ref<number | null>(null)
+
+function startEditEndUser(u: EndUserQuotaItem) {
+  editingEndUserId.value = u.id
+  endUserForm.value = {
+    user_id: u.user_id,
+    display_name: u.display_name || '',
+    department: u.department || '默认部门',
+    daily_budget_cny: u.daily_budget_cny || 0,
+    monthly_budget_cny: u.monthly_budget_cny || 0,
+    rpm_limit: u.rpm_limit || 0,
+  }
+}
+
+function cancelEditEndUser() {
+  editingEndUserId.value = null
+  endUserForm.value = {
+    user_id: '',
+    display_name: '',
+    department: '默认部门',
+    daily_budget_cny: 10,
+    monthly_budget_cny: 200,
+    rpm_limit: 30,
+  }
+}
+
 async function createEndUser() {
   if (v2Busy.value) return
   if (!endUserForm.value.user_id.trim()) {
     emit('toast', '请输入终端用户 ID（对应 X-OmniGate-User 请求头）', 'warn')
     return
   }
+  const payload = {
+    display_name: endUserForm.value.display_name.trim(),
+    department: endUserForm.value.department.trim() || '默认部门',
+    daily_budget_cny: Math.max(0, Number(endUserForm.value.daily_budget_cny) || 0),
+    monthly_budget_cny: Math.max(0, Number(endUserForm.value.monthly_budget_cny) || 0),
+    rpm_limit: Math.max(0, Math.trunc(Number(endUserForm.value.rpm_limit) || 0)),
+  }
   v2Busy.value = 'createEndUser'
   try {
-    await api.createEndUserQuota({
-      ...endUserForm.value,
-      daily_budget_cny: Math.max(0, Number(endUserForm.value.daily_budget_cny) || 0),
-      monthly_budget_cny: Math.max(0, Number(endUserForm.value.monthly_budget_cny) || 0),
-      rpm_limit: Math.max(0, Math.trunc(Number(endUserForm.value.rpm_limit) || 0)),
-    })
-    endUserForm.value.user_id = ''
-    endUserForm.value.display_name = ''
-    emit('toast', '终端用户限额已创建', 'success')
+    if (editingEndUserId.value !== null) {
+      await api.updateEndUserQuota(editingEndUserId.value, payload)
+      cancelEditEndUser()
+      emit('toast', '终端用户限额已更新', 'success')
+    } else {
+      await api.createEndUserQuota({
+        user_id: endUserForm.value.user_id.trim(),
+        ...payload,
+      })
+      cancelEditEndUser()
+      emit('toast', '终端用户限额已创建', 'success')
+    }
     await loadTab('users_invoice')
   } catch (e) {
-    emit('toast', `创建失败：${errMsg(e)}`, 'error')
+    emit('toast', `${editingEndUserId.value !== null ? '更新' : '创建'}失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
+  }
+}
+
+async function toggleEndUserEnabled(u: EndUserQuotaItem) {
+  if (v2Busy.value) return
+  v2Busy.value = `toggleUser:${u.id}`
+  try {
+    await api.updateEndUserQuota(u.id, { enabled: !u.enabled })
+    emit('toast', `终端用户「${u.display_name || u.user_id}」限额已${!u.enabled ? '启用' : '停用'}`, 'success')
+    await loadTab('users_invoice')
+  } catch (e) {
+    emit('toast', `操作失败：${errMsg(e)}`, 'error')
+  } finally {
+    v2Busy.value = null
+  }
+}
+
+async function resetEndUserUsage(u: EndUserQuotaItem) {
+  if (v2Busy.value) return
+  v2Busy.value = `resetUser:${u.id}`
+  try {
+    await api.updateEndUserQuota(u.id, { used_daily_cny: 0, used_monthly_cny: 0 })
+    emit('toast', `已清零「${u.display_name || u.user_id}」今日/本月已用金额`, 'success')
+    await loadTab('users_invoice')
+  } catch (e) {
+    emit('toast', `清零失败：${errMsg(e)}`, 'error')
   } finally {
     v2Busy.value = null
   }
@@ -840,11 +904,14 @@ async function saveReplayCfg() {
       </div>
     </div>
     <div class="og-surface border rounded-xl p-4 space-y-3">
-      <div class="font-semibold">终端用户级限额管控</div>
+      <div class="flex items-center justify-between">
+        <div class="font-semibold">{{ editingEndUserId !== null ? '编辑终端用户限额' : '终端用户级限额管控' }}</div>
+        <button v-if="editingEndUserId !== null" type="button" @click="cancelEditEndUser" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">取消编辑</button>
+      </div>
       <div v-if="canManageApps" class="grid grid-cols-1 sm:grid-cols-7 gap-2.5 items-end">
         <div>
           <label class="block og-muted mb-1">用户 ID *</label>
-          <input v-model="endUserForm.user_id" autocomplete="off" placeholder="emp_1001" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+          <input v-model="endUserForm.user_id" :disabled="editingEndUserId !== null" autocomplete="off" placeholder="emp_1001" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono disabled:opacity-60" />
         </div>
         <div>
           <label class="block og-muted mb-1">显示姓名</label>
@@ -867,18 +934,24 @@ async function saveReplayCfg() {
           <input v-model.number="endUserForm.rpm_limit" type="number" min="0" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
         </div>
         <button :disabled="v2Busy === 'createEndUser'" @click="createEndUser" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
-          {{ v2Busy === 'createEndUser' ? '添加中...' : '添加限额' }}
+          {{ v2Busy === 'createEndUser' ? '保存中...' : editingEndUserId !== null ? '保存修改' : '添加限额' }}
         </button>
       </div>
       <div v-if="!endUsers.length" class="og-muted py-1">暂未配置终端用户独立限额规则。</div>
       <div v-else class="space-y-1.5 pt-1">
-        <div v-for="u in endUsers" :key="u.id" class="og-card border rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
-          <div>
+        <div v-for="u in endUsers" :key="u.id" :class="editingEndUserId === u.id ? 'og-card-selected' : ''" class="og-card border rounded-lg px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-1.5 flex-wrap">
             <span class="font-semibold">{{ u.display_name }}</span>
-            <span class="og-muted font-mono ml-1.5">({{ u.user_id }})</span>
-            <span class="og-muted ml-2">今日 ¥{{ u.used_daily_cny.toFixed(4) }}/{{ u.daily_budget_cny || '∞' }} · 本月 ¥{{ u.used_monthly_cny.toFixed(4) }}/{{ u.monthly_budget_cny || '∞' }} · RPM={{ u.rpm_limit || '∞' }}</span>
+            <span class="og-muted font-mono">({{ u.user_id }})</span>
+            <span :class="u.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded text-[10px]">{{ u.enabled ? '启用' : '停用' }}</span>
+            <span class="og-muted ml-1">今日 ¥{{ u.used_daily_cny.toFixed(4) }}/{{ u.daily_budget_cny || '∞' }} · 本月 ¥{{ u.used_monthly_cny.toFixed(4) }}/{{ u.monthly_budget_cny || '∞' }} · RPM={{ u.rpm_limit || '∞' }}</span>
           </div>
-          <button v-if="canManageApps" @click="deleteEndUser(u.id)" class="og-badge-danger px-2.5 py-0.5 rounded cursor-pointer">删除</button>
+          <div v-if="canManageApps" class="flex items-center gap-1.5">
+            <button :disabled="v2Busy !== null" @click="startEditEndUser(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">编辑</button>
+            <button :disabled="v2Busy !== null" @click="toggleEndUserEnabled(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">{{ u.enabled ? '停用' : '启用' }}</button>
+            <button v-if="u.used_daily_cny > 0 || u.used_monthly_cny > 0" :disabled="v2Busy !== null" @click="resetEndUserUsage(u)" class="og-badge-warn px-2 py-0.5 rounded cursor-pointer disabled:opacity-50">清零已用</button>
+            <button :disabled="v2Busy !== null" @click="deleteEndUser(u.id)" class="og-badge-danger px-2 py-0.5 rounded cursor-pointer disabled:opacity-50">删除</button>
+          </div>
         </div>
       </div>
     </div>

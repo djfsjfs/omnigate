@@ -7164,6 +7164,90 @@ async def test_ten_bugfixes_aa1_to_aa6_regression():
             assert snaps_after == snaps_before
 
 
+@pytest.mark.asyncio
+async def test_ten_realworld_bugfixes_bb1_to_bb6_regression():
+    """Lock down BB1-BB6 real-world agent & runtime bugfixes:
+    - BB1: Anthropic thinking translates per upstream adapter_type (no 400 leak to custom_openai)
+    - BB2: pii_guard preserves package@version (react@18.2.0) while still redacting real emails
+    - BB3: _dump_chat_message keeps content=None on assistant tool_calls messages
+    - BB4: GET /v1/models honors x-api-key header for restricted app model filtering
+    - BB5: agent_loop_guard differentiates distinct tool_calls even with identical trailing <system-reminder>
+    - BB6: _extract_reasoning supports both reasoning_content and reasoning fields
+    """
+    from types import SimpleNamespace
+    from app.api.protocols import AnthropicMessageItem, AnthropicMessagesRequest, _translate_anthropic_to_openai
+    from app.api.proxy import _dump_chat_message
+    from app.core.plugin_engine import PluginContext
+    from app.core.upstream import _build_upstream_payload, _extract_reasoning
+    from app.plugins import pii_guard_plugin
+    from app.plugins.agent_loop_guard import _extract_loop_signature
+    from app.schemas.api_schemas import ChatMessage
+
+    # BB1: Anthropic thinking -> adapter-specific translation
+    anthro_req = AnthropicMessagesRequest(
+        model="chat-smart",
+        messages=[AnthropicMessageItem(role="user", content="hello")],
+        thinking={"type": "enabled", "budget_tokens": 4096},
+    )
+    _, extra = _translate_anthropic_to_openai(anthro_req)
+    assert "_anthropic_thinking" in extra and extra.get("_thinking_from_anthropic") is True
+    t_ctx = PluginContext(api_key="sk-test", logical_model="chat-smart", messages=[{"role": "user", "content": "hi"}], extra_params=extra)
+    p_openai = _build_upstream_payload(SimpleNamespace(provider=SimpleNamespace(adapter_type="custom_openai"), provider_model=SimpleNamespace(upstream_model="m")), t_ctx, stream=False)
+    assert "thinking" not in p_openai and "enable_thinking" not in p_openai
+    p_dash = _build_upstream_payload(SimpleNamespace(provider=SimpleNamespace(adapter_type="aliyun_dashscope"), provider_model=SimpleNamespace(upstream_model="m")), t_ctx, stream=False)
+    assert p_dash.get("enable_thinking") is True and p_dash.get("thinking_budget") == 4096
+    p_volc = _build_upstream_payload(SimpleNamespace(provider=SimpleNamespace(adapter_type="volcengine"), provider_model=SimpleNamespace(upstream_model="m")), t_ctx, stream=False)
+    assert p_volc.get("thinking") == {"type": "enabled"} and "enable_thinking" not in p_volc
+
+    # BB2: Semver packages preserved, real email redacted
+    pii_ctx = PluginContext(
+        api_key="sk-test",
+        logical_model="chat-fast",
+        messages=[{"role": "user", "content": "Upgrade react@18.2.0 and fastapi@0.115.0, notify alice@example.com"}],
+    )
+    await pii_guard_plugin.before_request(pii_ctx, {"mask_email": True, "mask_phone": False, "mask_idcard": False, "mask_secrets": False})
+    redacted_text = pii_ctx.messages[0]["content"]
+    assert "react@18.2.0" in redacted_text
+    assert "fastapi@0.115.0" in redacted_text
+    assert "alice@example.com" not in redacted_text and "[EMAIL_1]" in redacted_text
+
+    # BB3: _dump_chat_message preserves content: None on tool_calls turns
+    tc_msg = ChatMessage(role="assistant", content=None, tool_calls=[{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}])
+    dumped = _dump_chat_message(tc_msg)
+    assert "content" in dumped and dumped["content"] is None
+
+    # BB5: Distinct tool calls + identical trailing <system-reminder> yield different signatures
+    sig1 = _extract_loop_signature([
+        {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}]},
+        {"role": "tool", "content": "ok"},
+        {"role": "user", "content": "<system-reminder>keep going</system-reminder>"},
+    ])
+    sig2 = _extract_loop_signature([
+        {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "read_file", "arguments": '{"path":"b.py"}'}}]},
+        {"role": "tool", "content": "ok"},
+        {"role": "user", "content": "<system-reminder>keep going</system-reminder>"},
+    ])
+    assert sig1 != sig2
+
+    # BB6: _extract_reasoning reads both reasoning_content and reasoning
+    assert _extract_reasoning({"reasoning": "chain of thought"}) == "chain of thought"
+    assert _extract_reasoning({"reasoning_content": "rc", "reasoning": "r"}) == "rc"
+
+    # BB4: GET /v1/models honors x-api-key header
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_app = await client.post("/api/keys", json={"name": "BB4XApiKeyApp", "model_access_mode": "restricted"})
+        assert r_app.status_code == 200
+        app_id = r_app.json()["id"]
+        plain_key = r_app.json()["plain_key"]
+        r_models = await client.get("/v1/models", headers={"x-api-key": plain_key})
+        assert r_models.status_code == 200
+        # Restricted app with 0 grants sees no regular models
+        assert r_models.json()["data"] == []
+        await client.delete(f"/api/keys/{app_id}")
+
+
+
 
 
 

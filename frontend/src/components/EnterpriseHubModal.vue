@@ -146,6 +146,7 @@ const ruleForm = ref({
   priority: 10,
   match_model: '*',
   match_department: '',
+  match_app_id: null as number | null,
   min_chars: 0,
   require_tools: false,
   require_media: false,
@@ -207,10 +208,12 @@ const manualEvalForm = ref({
 
 // #10 MCP Gateway
 const mcpServers = ref<McpServerItem[]>([])
+const editingMcpId = ref<number | null>(null)
 const mcpForm = ref({
   name: '',
   title: '',
   upstream_url: '',
+  transport: 'streamable_http',
   auth_header: '',
   allowed_tools_text: '*',
 })
@@ -419,6 +422,7 @@ function startEditRoutingRule(r: RoutingRuleItem) {
     priority: r.priority ?? 10,
     match_model: r.match_model || '*',
     match_department: r.match_department || '',
+    match_app_id: r.match_app_id ?? null,
     min_chars: r.min_chars || 0,
     require_tools: Boolean(r.require_tools),
     require_media: Boolean(r.require_media),
@@ -434,6 +438,7 @@ function cancelEditRoutingRule() {
     priority: 10,
     match_model: '*',
     match_department: '',
+    match_app_id: null,
     min_chars: 0,
     require_tools: false,
     require_media: false,
@@ -469,6 +474,7 @@ async function createRoutingRule() {
       priority: Math.max(1, Math.min(999, Math.trunc(Number(ruleForm.value.priority) || 10))),
       match_model: ruleForm.value.match_model.trim() || '*',
       match_department: ruleForm.value.match_department.trim(),
+      match_app_id: ruleForm.value.match_app_id,
       min_chars: Math.max(0, Number(ruleForm.value.min_chars) || 0),
       require_tools: ruleForm.value.require_tools,
       require_media: ruleForm.value.require_media,
@@ -816,22 +822,73 @@ async function createMcpServer() {
     .filter(Boolean)
   actionBusy.value = 'createMcp'
   try {
-    await api.createMcpServer({
-      name: mcpForm.value.name.trim(),
-      title: mcpForm.value.title.trim() || mcpForm.value.name.trim(),
-      upstream_url: mcpForm.value.upstream_url.trim(),
-      auth_header: mcpForm.value.auth_header.trim(),
-      allowed_tools: tools.length ? tools : ['*'],
-    })
-    mcpForm.value.name = ''
-    mcpForm.value.title = ''
-    mcpForm.value.upstream_url = ''
-    mcpForm.value.auth_header = ''
-    mcpForm.value.allowed_tools_text = '*'
-    emit('toast', 'MCP 工具服务已注册到统一网关', 'success')
+    if (editingMcpId.value !== null) {
+      const patch: Record<string, unknown> = {
+        title: mcpForm.value.title.trim() || mcpForm.value.name.trim(),
+        upstream_url: mcpForm.value.upstream_url.trim(),
+        transport: mcpForm.value.transport || 'streamable_http',
+        allowed_tools: tools.length ? tools : ['*'],
+      }
+      if (mcpForm.value.auth_header.trim()) {
+        patch.auth_header = mcpForm.value.auth_header.trim()
+      }
+      await api.updateMcpServer(editingMcpId.value, patch)
+      cancelEditMcp()
+      emit('toast', 'MCP 工具服务配置已更新', 'success')
+    } else {
+      await api.createMcpServer({
+        name: mcpForm.value.name.trim(),
+        title: mcpForm.value.title.trim() || mcpForm.value.name.trim(),
+        upstream_url: mcpForm.value.upstream_url.trim(),
+        transport: mcpForm.value.transport || 'streamable_http',
+        auth_header: mcpForm.value.auth_header.trim(),
+        allowed_tools: tools.length ? tools : ['*'],
+      })
+      cancelEditMcp()
+      emit('toast', 'MCP 工具服务已注册到统一网关', 'success')
+    }
     await loadTabData('mcp')
   } catch (e) {
-    emit('toast', `注册失败：${errMsg(e)}`, 'error')
+    emit('toast', `${editingMcpId.value !== null ? '更新' : '注册'}失败：${errMsg(e)}`, 'error')
+  } finally {
+    actionBusy.value = null
+  }
+}
+
+function startEditMcp(s: McpServerItem) {
+  editingMcpId.value = s.id
+  mcpForm.value = {
+    name: s.name,
+    title: s.title,
+    upstream_url: s.upstream_url,
+    transport: s.transport || 'streamable_http',
+    auth_header: '',
+    allowed_tools_text: (s.allowed_tools || ['*']).join(', '),
+  }
+  if (rightPaneRef.value) rightPaneRef.value.scrollTop = 0
+}
+
+function cancelEditMcp() {
+  editingMcpId.value = null
+  mcpForm.value = {
+    name: '',
+    title: '',
+    upstream_url: '',
+    transport: 'streamable_http',
+    auth_header: '',
+    allowed_tools_text: '*',
+  }
+}
+
+async function toggleMcpEnabled(s: McpServerItem) {
+  if (actionBusy.value) return
+  actionBusy.value = `toggleMcp:${s.id}`
+  try {
+    await api.updateMcpServer(s.id, { enabled: !s.enabled })
+    emit('toast', `MCP 服务「${s.title}」已${!s.enabled ? '启用' : '停用'}`, 'success')
+    await loadTabData('mcp')
+  } catch (e) {
+    emit('toast', `操作失败：${errMsg(e)}`, 'error')
   } finally {
     actionBusy.value = null
   }
@@ -1109,6 +1166,13 @@ onMounted(() => {
                   <input v-model="ruleForm.match_department" autocomplete="off" placeholder="如：AI产品部" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
                 </div>
                 <div>
+                  <label class="block og-muted mb-1">限定应用 (留空不限)</label>
+                  <select v-model="ruleForm.match_app_id" class="og-input w-full border rounded-lg px-2.5 py-1.5 cursor-pointer">
+                    <option :value="null">全部应用</option>
+                    <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }}</option>
+                  </select>
+                </div>
+                <div>
                   <label class="block og-muted mb-1">最小字数 (0 不限)</label>
                   <input v-model.number="ruleForm.min_chars" type="number" min="0" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
@@ -1156,6 +1220,7 @@ onMounted(() => {
                     <span class="font-semibold">{{ r.name }}</span>
                     <span class="og-muted">匹配模型: <span class="font-mono">{{ r.match_model }}</span></span>
                     <span v-if="r.match_department" class="og-surface border px-1.5 py-0.5 rounded">部门={{ r.match_department }}</span>
+                    <span v-if="r.match_app_id" class="og-surface border px-1.5 py-0.5 rounded">应用={{ apps.find((a) => a.id === r.match_app_id)?.name || ('#' + r.match_app_id) }}</span>
                     <span v-if="r.min_chars > 0" class="og-surface border px-1.5 py-0.5 rounded">字数≥{{ r.min_chars }}</span>
                     <span v-if="r.require_tools" class="og-badge-warn px-1.5 py-0.5 rounded">Tools</span>
                     <span v-if="r.require_media" class="og-badge-warn px-1.5 py-0.5 rounded">Media</span>
@@ -1558,13 +1623,14 @@ onMounted(() => {
 
             <form v-if="canManagePlugins" autocomplete="off" @submit.prevent="createMcpServer" class="og-surface border rounded-xl p-4 space-y-3">
               <div class="flex items-center justify-between">
-                <div class="font-semibold">托管新的上游 MCP Server</div>
-                <button type="button" @click="fillMcpExample" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">填入示例</button>
+                <div class="font-semibold">{{ editingMcpId !== null ? '编辑托管 MCP Server' : '托管新的上游 MCP Server' }}</div>
+                <button v-if="editingMcpId !== null" type="button" @click="cancelEditMcp" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">取消编辑</button>
+                <button v-else type="button" @click="fillMcpExample" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">填入示例</button>
               </div>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div>
-                  <label class="block og-muted mb-1">路由标识 *（英文/数字，决定访问路径）</label>
-                  <input v-model="mcpForm.name" name="mcp_server_name" autocomplete="off" placeholder="如：github-mcp" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+                  <label class="block og-muted mb-1">路由标识 *（英文/数字）</label>
+                  <input v-model="mcpForm.name" :disabled="editingMcpId !== null" name="mcp_server_name" autocomplete="off" placeholder="如：github-mcp" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono disabled:opacity-60" />
                 </div>
                 <div>
                   <label class="block og-muted mb-1">显示名称（中文备注）</label>
@@ -1574,10 +1640,17 @@ onMounted(() => {
                   <label class="block og-muted mb-1">上游 MCP HTTP 地址 *</label>
                   <input v-model="mcpForm.upstream_url" name="mcp_upstream_url" autocomplete="off" placeholder="https://your-mcp-server/rpc" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
+                <div>
+                  <label class="block og-muted mb-1">传输协议</label>
+                  <select v-model="mcpForm.transport" class="og-input w-full border rounded-lg px-2.5 py-1.5 cursor-pointer font-mono">
+                    <option value="streamable_http">streamable_http</option>
+                    <option value="sse">sse</option>
+                  </select>
+                </div>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                 <div>
-                  <label class="block og-muted mb-1">上游 Authorization 头（可选，加密保存）</label>
+                  <label class="block og-muted mb-1">上游 Authorization 头（{{ editingMcpId !== null ? '留空保持原密钥不变' : '可选，加密保存' }}）</label>
                   <input v-model="mcpForm.auth_header" name="mcp_auth_header" type="password" autocomplete="new-password" placeholder="如：Bearer ghp_xxx（无认证可留空）" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
                 <div>
@@ -1585,7 +1658,7 @@ onMounted(() => {
                   <input v-model="mcpForm.allowed_tools_text" name="mcp_allowed_tools" autocomplete="off" placeholder="* 或逗号分隔：search_docs, get_issue" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
                 <button type="submit" :disabled="actionBusy === 'createMcp'" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
-                  {{ actionBusy === 'createMcp' ? '注册中...' : '注册 MCP 服务' }}
+                  {{ actionBusy === 'createMcp' ? '保存中...' : editingMcpId !== null ? '保存修改' : '注册 MCP 服务' }}
                 </button>
               </div>
             </form>
@@ -1594,22 +1667,25 @@ onMounted(() => {
               <div v-if="!mcpServers.length" class="og-surface border rounded-xl p-6 text-center og-muted">
                 暂未托管 MCP 服务。可先点上方「填入示例」了解填写格式。
               </div>
-              <div v-for="s in mcpServers" :key="s.id" class="og-card border rounded-xl p-4 space-y-2">
+              <div v-for="s in mcpServers" :key="s.id" :class="editingMcpId === s.id ? 'og-card-selected' : ''" class="og-card border rounded-xl p-4 space-y-2">
                 <div class="flex items-center justify-between gap-2 flex-wrap">
                   <div>
-                    <div class="font-semibold text-sm flex items-center gap-2">
+                    <div class="font-semibold text-sm flex items-center gap-2 flex-wrap">
                       <span>{{ s.title }}</span>
                       <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">{{ s.endpoint_path }}</span>
+                      <span :class="s.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded text-[10px]">{{ s.enabled ? '已启用' : '已停用' }}</span>
                       <span class="og-muted font-mono text-[11px]">累计调用 {{ s.call_count }} 次</span>
                     </div>
-                    <div class="og-muted text-[11px] font-mono mt-0.5 break-all">上游：{{ s.upstream_url }} · 白名单：{{ s.allowed_tools.join(', ') }}</div>
+                    <div class="og-muted text-[11px] font-mono mt-0.5 break-all">上游：{{ s.upstream_url }} · 协议：{{ s.transport || 'streamable_http' }} · 白名单：{{ s.allowed_tools.join(', ') }}</div>
                   </div>
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex items-center gap-1.5 flex-wrap">
                     <button @click="$emit('copy', `${gatewayOrigin}${s.endpoint_path}`, 'MCP 网关入口')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
                       复制入口
                     </button>
-                    <button v-if="canManagePlugins" @click="probeMcp(s)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">探测工具</button>
-                    <button v-if="canManagePlugins" @click="removeMcp(s.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">删除</button>
+                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="startEditMcp(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">编辑</button>
+                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="toggleMcpEnabled(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">{{ s.enabled ? '停用' : '启用' }}</button>
+                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="probeMcp(s)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">探测工具</button>
+                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="removeMcp(s.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
                   </div>
                 </div>
                 <div v-if="s.cached_tools.length" class="flex flex-wrap gap-1.5 pt-1">

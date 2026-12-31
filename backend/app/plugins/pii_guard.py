@@ -6,7 +6,9 @@ from typing import Any
 from app.core.plugin_engine import BasePlugin, PluginContext
 
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?![A-Za-z0-9])")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
 IDCARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?:sk-(?:proj-|ant-|omni-)?[A-Za-z0-9_\-]{12,}|AKIA[0-9A-Z]{16}|LTAI[0-9A-Za-z]{16,24}|AKID[0-9A-Za-z]{20,36}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{18,})(?![A-Za-z0-9_\-])"

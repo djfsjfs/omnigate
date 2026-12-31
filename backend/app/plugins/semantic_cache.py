@@ -151,11 +151,11 @@ class SemanticCachePlugin(BasePlugin):
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         # Z12: Bypass semantic cache when caller explicitly requests thinking/reasoning mode
-        thinking_cfg = ctx.extra_params.get("thinking")
+        thinking_cfg = ctx.extra_params.get("thinking") or ctx.extra_params.get("_anthropic_thinking")
         reasoning_effort = str(ctx.extra_params.get("reasoning_effort") or "").strip().lower()
         wants_reasoning = (
             bool(ctx.extra_params.get("enable_thinking"))
-            or (isinstance(thinking_cfg, dict) and str(thinking_cfg.get("type") or "").lower() == "enabled")
+            or (isinstance(thinking_cfg, dict) and str(thinking_cfg.get("type") or "").lower() in {"enabled", "adaptive"})
             or (bool(reasoning_effort) and reasoning_effort not in {"none", "off", "disabled"})
         )
         if (

@@ -254,7 +254,9 @@ def _translate_anthropic_to_openai(req: AnthropicMessagesRequest) -> tuple[list[
     if req.stop_sequences:
         extra_params["stop"] = req.stop_sequences
     if req.thinking:
-        extra_params["thinking"] = req.thinking
+        # BB1: Mark Anthropic-origin thinking intent so upstream.py translates per adapter_type without leaking to strict OpenAI upstreams
+        extra_params["_anthropic_thinking"] = req.thinking
+        extra_params["_thinking_from_anthropic"] = True
         if str(req.thinking.get("type") or "").strip().lower() in {"enabled", "adaptive"}:
             extra_params["enable_thinking"] = True
     if req.tools:

@@ -91,11 +91,12 @@ def _openai_error(
 async def list_models(
     request: Request,
     authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     from app.plugins.auth_quota import _is_ip_allowed
 
-    api_key = _extract_bearer(authorization)
+    api_key = (x_api_key or "").strip() or _extract_bearer(authorization)
     vk = None
     allowed_regions: set[str] | None = None
     if api_key:
@@ -112,6 +113,7 @@ async def list_models(
                     VirtualKey.key_hash == key_h,
                     VirtualKey.secondary_key_hash == key_h,
                     VirtualKey.key_value == api_key,
+                    VirtualKey.key_value == f"sha256:{key_h}",
                 )
             )
         )
@@ -160,7 +162,12 @@ async def list_models(
             preg = (getattr(p, "region_tag", "") or "").strip().lower()
             if not preg or preg not in allowed_regions:
                 continue
-        if pm.stop_on_free_exhausted and pm.free_quota_tokens > 0 and pm.used_free_tokens >= pm.free_quota_tokens:
+        if (
+            not getattr(pm, "is_always_free", False)
+            and pm.stop_on_free_exhausted
+            and pm.free_quota_tokens > 0
+            and pm.used_free_tokens >= pm.free_quota_tokens
+        ):
             continue
         adapter = provider_registry.get(p.adapter_type)
         ready_keys = [k for k in p.api_keys if k.enabled and adapter.is_key_ready(p, k)]
@@ -205,6 +212,14 @@ async def list_models(
             for m in sorted(model_ids)
         ],
     }
+
+
+def _dump_chat_message(m: Any) -> dict[str, Any]:
+    """Dump ChatMessage while preserving `content` (null for tool_calls assistant turns, empty string otherwise)."""
+    d = m.model_dump(exclude_none=True)
+    if "content" not in d:
+        d["content"] = None if d.get("tool_calls") else ""
+    return d
 
 
 def _extract_extra_params(req: ChatCompletionRequest | PlaygroundChatRequest) -> dict[str, Any]:
@@ -263,7 +278,7 @@ async def chat_completions(
     ctx = PluginContext(
         api_key=api_key,
         logical_model=req.model,
-        messages=[m.model_dump(exclude_none=True) for m in req.messages],
+        messages=[_dump_chat_message(m) for m in req.messages],
         stream=req.stream,
         temperature=req.temperature,
         max_tokens=req.max_tokens,
@@ -538,7 +553,7 @@ async def _build_playground_ctx(
         or bool(principal and principal.is_super_admin)
     )
     messages = (
-        [m.model_dump(exclude_none=True) for m in req.messages]
+        [_dump_chat_message(m) for m in req.messages]
         if req.messages
         else [{"role": "user", "content": req.prompt}]
     )

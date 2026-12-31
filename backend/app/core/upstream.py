@@ -86,6 +86,17 @@ def estimate_tokens(text: Any) -> int:
     return max(1, len(s) // 2)
 
 
+def _extract_reasoning(obj: dict[str, Any] | None) -> str:
+    """Extract chain-of-thought text supporting both `reasoning_content` (DeepSeek/DashScope) and `reasoning` (Ollama/OpenRouter/Groq/vLLM)."""
+    if not isinstance(obj, dict):
+        return ""
+    for k in ("reasoning_content", "reasoning"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
 def _build_upstream_payload(cand: RouteCandidate, ctx: PluginContext, *, stream: bool) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": cand.provider_model.upstream_model,
@@ -100,9 +111,25 @@ def _build_upstream_payload(cand: RouteCandidate, ctx: PluginContext, *, stream:
     # Passthrough all Agent / OpenAI / Bailian / DeepSeek extended parameters
     # Strip internal OmniGate metadata keys prefixed with "_" so strict upstreams never 400.
     excluded_keys = {"model", "messages", "stream"} if stream else {"model", "messages", "stream", "stream_options"}
+    if (ctx.extra_params or {}).get("_thinking_from_anthropic"):
+        excluded_keys = excluded_keys | {"thinking", "enable_thinking"}
     for k, v in (ctx.extra_params or {}).items():
         if v is not None and not k.startswith("_") and k not in excluded_keys:
             payload[k] = v
+
+    # BB1: Translate Anthropic `thinking` intent per upstream adapter so strict OpenAI-compatible servers never 400
+    anthro_thinking = (ctx.extra_params or {}).get("_anthropic_thinking")
+    if isinstance(anthro_thinking, dict):
+        ttype = str(anthro_thinking.get("type") or "").strip().lower()
+        is_on = ttype in {"enabled", "adaptive"}
+        adapter_type = (getattr(cand.provider, "adapter_type", "") or "").strip().lower()
+        if adapter_type == "aliyun_dashscope":
+            payload["enable_thinking"] = is_on
+            budget_tok = anthro_thinking.get("budget_tokens")
+            if is_on and isinstance(budget_tok, int) and budget_tok > 0:
+                payload["thinking_budget"] = budget_tok
+        elif adapter_type in {"volcengine", "zhipu"}:
+            payload["thinking"] = {"type": "enabled" if is_on else "disabled"}
 
     if stream:
         raw_so = payload.get("stream_options")
@@ -283,7 +310,7 @@ async def _call_single_candidate_non_stream(cand: RouteCandidate, ctx: PluginCon
         raise UpstreamError(502, "上游响应缺少有效 choices 数据", cand.display_target)
     msg = (choices[0].get("message") or {}) if isinstance(choices[0], dict) else {}
     content = msg.get("content") or ""
-    ctx.response_reasoning = msg.get("reasoning_content") or ""
+    ctx.response_reasoning = _extract_reasoning(msg)
     if isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
         ctx.response_tool_calls = msg["tool_calls"]
     ctx.finish_reason = (choices[0].get("finish_reason") if isinstance(choices[0], dict) else None) or (
@@ -474,7 +501,7 @@ async def _stream_single_candidate(cand: RouteCandidate, ctx: PluginContext) -> 
                 if fin:
                     ctx.finish_reason = str(fin)
                 text = msg.get("content") or ""
-                reasoning = msg.get("reasoning_content") or ""
+                reasoning = _extract_reasoning(msg)
                 raw_tcs = msg.get("tool_calls")
                 norm_tcs = _merge_stream_tool_calls(merged_tool_calls, raw_tcs) if isinstance(raw_tcs, list) else None
                 collected_len += len(text) + len(reasoning) + (len(json.dumps(norm_tcs, ensure_ascii=False)) if norm_tcs else 0)
@@ -527,7 +554,7 @@ async def _stream_single_candidate(cand: RouteCandidate, ctx: PluginContext) -> 
                     if fin:
                         ctx.finish_reason = str(fin)
                     text = delta.get("content") or ""
-                    reasoning = delta.get("reasoning_content") or ""
+                    reasoning = _extract_reasoning(delta)
                     tool_calls = delta.get("tool_calls")
                     if text or reasoning or tool_calls:
                         tc_chars = 0

@@ -22,10 +22,15 @@ def _extract_loop_signature(messages: list[dict[str, Any]]) -> str:
         return ""
 
     tail_role = messages[-1].get("role")
-    if tail_role == "tool" or (
-        tail_role == "assistant" and isinstance(messages[-1].get("tool_calls"), list) and messages[-1]["tool_calls"]
+    # BB5: Claude Code appends a trailing <system-reminder> user text block right after tool_result;
+    # treat [..., assistant(tool_calls), tool+, user] as a tool-execution step too so repeated reminders don't false-block.
+    trailing_user_after_tool = tail_role == "user" and len(messages) >= 2 and messages[-2].get("role") == "tool"
+    if (
+        tail_role == "tool"
+        or trailing_user_after_tool
+        or (tail_role == "assistant" and isinstance(messages[-1].get("tool_calls"), list) and messages[-1]["tool_calls"])
     ):
-        idx = len(messages) - 1
+        idx = len(messages) - (2 if trailing_user_after_tool else 1)
         while idx >= 0 and messages[idx].get("role") == "tool":
             idx -= 1
         if idx >= 0 and messages[idx].get("role") == "assistant":
@@ -43,6 +48,11 @@ def _extract_loop_signature(messages: list[dict[str, Any]]) -> str:
                         )
                 if normalized:
                     raw = "tool:" + json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+                    if trailing_user_after_tool:
+                        c = messages[-1].get("content")
+                        u_txt = c.strip() if isinstance(c, str) else ""
+                        if u_txt:
+                            raw += "|user:" + u_txt[:200]
                     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     for msg in reversed(messages):
