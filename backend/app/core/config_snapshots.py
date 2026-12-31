@@ -15,7 +15,7 @@ MAX_SNAPSHOTS = 20
 async def export_live_bundle(db: AsyncSession) -> dict[str, Any]:
     plugins = (await db.execute(select(PluginConfig).order_by(PluginConfig.priority, PluginConfig.name))).scalars().all()
     rules = (await db.execute(select(RoutingRule).order_by(RoutingRule.priority, RoutingRule.id))).scalars().all()
-    prompts = (await db.execute(select(PromptTemplate).order_by(PromptTemplate.name))).scalars().all()
+    prompts = (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
     return {
         "plugins": [
             {
