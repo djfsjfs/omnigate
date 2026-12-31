@@ -394,6 +394,8 @@ async def anthropic_messages(
     except PluginBlockError as exc:
         try:
             await plugin_manager.run_after_response(ctx)
+        except PluginBlockError:
+            pass
         finally:
             auth_quota_plugin.release_for_ctx(ctx)
         retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
@@ -583,9 +585,15 @@ async def anthropic_messages(
                         "type": "message_delta",
                         "delta": {"stop_reason": stream_stop_reason, "stop_sequence": None},
                         "usage": {
-                            "input_tokens": ctx.prompt_tokens or est_prompt_toks,
+                            "input_tokens": max(
+                                0,
+                                (ctx.prompt_tokens or est_prompt_toks)
+                                - int(ctx.cached_tokens or 0)
+                                - int(ctx.cache_write_tokens or 0),
+                            ),
                             "output_tokens": ctx.completion_tokens,
                             "cache_read_input_tokens": ctx.cached_tokens,
+                            "cache_creation_input_tokens": ctx.cache_write_tokens,
                         },
                     },
                 )
@@ -662,12 +670,23 @@ async def anthropic_messages(
             content = await execute_non_stream_with_fallback(ctx)
         except PluginBlockError as exc:
             ctx.status_code = exc.status_code
-            await plugin_manager.run_after_response(ctx)
+            try:
+                await plugin_manager.run_after_response(ctx)
+            except PluginBlockError:
+                pass
             return _anthropic_error_response(exc.status_code, exc.error_code, exc.message, ctx.request_id)
         except UpstreamError as exc:
             ctx.status_code = exc.status_code
-            await plugin_manager.run_after_response(ctx)
-            return _anthropic_error_response(exc.status_code, "upstream_error", exc.message, ctx.request_id)
+            try:
+                await plugin_manager.run_after_response(ctx)
+            except PluginBlockError:
+                pass
+            retry_after = (
+                int(exc.retry_after_sec)
+                if getattr(exc, "retry_after_sec", None)
+                else (60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None))
+            )
+            return _anthropic_error_response(exc.status_code, "upstream_error", exc.message, ctx.request_id, retry_after)
 
         try:
             await plugin_manager.run_after_response(ctx)
@@ -691,9 +710,10 @@ async def anthropic_messages(
             "stop_reason": final_stop_reason,
             "stop_sequence": None,
             "usage": {
-                "input_tokens": ctx.prompt_tokens,
+                "input_tokens": max(0, ctx.prompt_tokens - int(ctx.cached_tokens or 0) - int(ctx.cache_write_tokens or 0)),
                 "output_tokens": ctx.completion_tokens,
                 "cache_read_input_tokens": ctx.cached_tokens,
+                "cache_creation_input_tokens": ctx.cache_write_tokens,
             },
         },
         headers={
@@ -792,6 +812,8 @@ async def create_embeddings(
     except PluginBlockError as exc:
         try:
             await plugin_manager.run_after_response(ctx)
+        except PluginBlockError:
+            pass
         finally:
             auth_quota_plugin.release_for_ctx(ctx)
         retry_after = 60 if exc.status_code == 429 else (30 if exc.status_code == 503 else None)
@@ -826,7 +848,10 @@ async def create_embeddings(
                     ctx.add_tag("fallback")
                     continue
                 ctx.status_code = 503
-                await plugin_manager.run_after_response(ctx)
+                try:
+                    await plugin_manager.run_after_response(ctx)
+                except PluginBlockError:
+                    pass
                 return build_openai_error_response(
                     status_code=503,
                     code="circuit_open",
@@ -980,7 +1005,10 @@ async def create_embeddings(
             return JSONResponse(content=result_body, headers={"X-OmniGate-Request-Id": ctx.request_id})
 
         ctx.status_code = 503
-        await plugin_manager.run_after_response(ctx)
+        try:
+            await plugin_manager.run_after_response(ctx)
+        except PluginBlockError:
+            pass
         return build_openai_error_response(
             status_code=503,
             code="no_available_channel",

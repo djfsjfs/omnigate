@@ -7247,6 +7247,94 @@ async def test_ten_realworld_bugfixes_bb1_to_bb6_regression():
         await client.delete(f"/api/keys/{app_id}")
 
 
+@pytest.mark.asyncio
+async def test_five_bugfixes_cc1_to_cc3_regression(monkeypatch):
+    """Lock down CC1-CC3 backend bugfixes:
+    - CC1: Anthropic /v1/messages subtracts cached + cache_write tokens from input_tokens and returns cache_creation_input_tokens
+    - CC2: BatchJobRunner._is_off_peak_now prefers ready real provider over mock when evaluating off_peak_enabled
+    - CC3: /v1/messages non-streaming UpstreamError forwards upstream Retry-After header
+    """
+    from app.api import protocols as proto_mod
+    from app.core.batch_runner import batch_runner
+    from app.core.upstream import UpstreamError
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_app = await client.post("/api/keys", json={"name": "CC1CC3App", "budget_cny": 20.0})
+        assert r_app.status_code == 200
+        app_id = r_app.json()["id"]
+        app_key = r_app.json()["plain_key"]
+
+        # CC1: Mock execute_non_stream_with_fallback returning prompt_tokens=10000, cached=8000, cache_write=1000
+        async def _fake_exec_usage(ctx):
+            ctx.prompt_tokens = 10000
+            ctx.completion_tokens = 200
+            ctx.cached_tokens = 8000
+            ctx.cache_write_tokens = 1000
+            ctx.response_text = "cached reply"
+            return "cached reply"
+
+        monkeypatch.setattr(proto_mod, "execute_non_stream_with_fallback", _fake_exec_usage)
+        r_msg = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": app_key},
+            json={"model": "chat-fast", "max_tokens": 128, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_msg.status_code == 200
+        u = r_msg.json()["usage"]
+        assert u["input_tokens"] == 1000  # 10000 - 8000 - 1000
+        assert u["cache_read_input_tokens"] == 8000
+        assert u["cache_creation_input_tokens"] == 1000
+        assert u["output_tokens"] == 200
+
+        # CC3: UpstreamError(429, retry_after_sec=45) propagates Retry-After: 45
+        async def _fake_exec_429(ctx):
+            raise UpstreamError(429, "rate limited upstream", "mock", retry_after_sec=45.0)
+
+        monkeypatch.setattr(proto_mod, "execute_non_stream_with_fallback", _fake_exec_429)
+        r_429 = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": app_key},
+            json={"model": "chat-fast", "max_tokens": 128, "messages": [{"role": "user", "content": "hi 429"}]},
+        )
+        assert r_429.status_code == 429
+        assert r_429.headers.get("retry-after") == "45"
+
+        # CC2: BatchJobRunner._is_off_peak_now prefers ready real provider over mock
+        r_prov = await client.post(
+            "/api/providers",
+            json={
+                "name": "CC2RealOffPeakProv",
+                "adapter_type": "openai_compatible",
+                "base_url": "https://api.example.com/v1",
+                "api_keys": [{"label": "k1", "api_key": "sk-cc2-real-key", "priority": 1, "weight": 1, "enabled": True}],
+            },
+        )
+        assert r_prov.status_code == 200
+        prov_id = r_prov.json()["id"]
+        # Create a real model with same logical name 'chat-fast', off_peak_enabled=True and a 1-minute window unlikely to match
+        r_mod = await client.post(
+            "/api/models",
+            json={
+                "provider_id": prov_id,
+                "model_name": "chat-fast",
+                "upstream_model": "cc2-fast",
+                "priority": 1,
+                "off_peak_enabled": True,
+                "off_peak_mode": "off_peak",
+                "off_peak_rules": [{"days": [1, 2, 3, 4, 5, 6, 7], "start": "00:00", "end": "00:00"}],
+            },
+        )
+        assert r_mod.status_code == 200
+        async with AsyncSessionLocal() as db:
+            # With empty 00:00-00:00 off_peak window, real provider is NOT in off-peak (whereas mock had off_peak_enabled=False -> True)
+            assert await batch_runner._is_off_peak_now(db, "chat-fast") is False
+
+        await client.delete(f"/api/providers/{prov_id}")
+        await client.delete(f"/api/keys/{app_id}")
+
+
+
 
 
 
