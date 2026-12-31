@@ -1840,7 +1840,7 @@ async def test_rbac_dynamic_menu_and_button_management_and_sidebar_filtering():
 async def test_v2_enterprise_features_pagination_dry_run_periodic_budget_batch_import_config_logout_ready():
     """Verify 10-item enterprise optimization: readiness probe, observability headers, dry-run, batch models, periodic budgets, paginated logs, config export/import, JWT logout revocation & admin audit CSV."""
     from datetime import datetime, timedelta, timezone
-    from sqlalchemy import func, select
+    from sqlalchemy import func, select, select
     from app.config import settings
     from app.db.models import AuditLog, VirtualKey
 
@@ -7085,6 +7085,84 @@ async def test_always_free_model_zero_cost_and_api():
         assert r_upd.json()["price_in_per_1m"] == 1.5
 
         await client.delete(f"/api/models/{m['id']}")
+
+
+@pytest.mark.asyncio
+async def test_ten_bugfixes_aa1_to_aa6_regression():
+    """Lock down AA1-AA6 backend bugfixes:
+    - AA2: _build_upstream_payload strips stream_options when stream=False
+    - AA4: _anthropic_to_openai_messages safely ignores non-dict image.source without AttributeError
+    - AA6: DELETE /api/mcp-servers/{id} does not create a bogus '删除路由规则' ConfigSnapshot
+    """
+    from types import SimpleNamespace
+    from sqlalchemy import func, select
+    from app.api.protocols import AnthropicMessageItem, AnthropicMessagesRequest, _translate_anthropic_to_openai
+    from app.core.plugin_engine import PluginContext
+    from app.core.upstream import _build_upstream_payload
+    from app.db.models import ConfigSnapshot
+
+    # AA2: Non-streaming payload must not leak stream_options
+    dummy_cand = SimpleNamespace(provider_model=SimpleNamespace(upstream_model="gpt-4o-mini"))
+    ctx = PluginContext(
+        api_key="sk-test",
+        logical_model="chat-fast",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        extra_params={"stream_options": {"include_usage": True}, "top_p": 0.9},
+    )
+    ns_payload = _build_upstream_payload(dummy_cand, ctx, stream=False)
+    assert "stream_options" not in ns_payload
+    assert ns_payload["top_p"] == 0.9
+
+    # AA4: Non-dict image.source in Anthropic message & tool_result must not raise AttributeError
+    anthro_req = AnthropicMessagesRequest(
+        model="chat-fast",
+        messages=[
+            AnthropicMessageItem(
+                role="user",
+                content=[
+                    {"type": "image", "source": "https://example.com/bad-shape.png"},
+                    {"type": "text", "text": "hello"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {"type": "image", "source": ["not-a-dict"]},
+                            {"type": "text", "text": "ok"},
+                        ],
+                    },
+                ],
+            )
+        ],
+    )
+    converted, _ = _translate_anthropic_to_openai(anthro_req)
+    assert len(converted) >= 1
+
+    # AA6: Deleting MCP server does not create a '删除路由规则' snapshot
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_mcp = await client.post(
+            "/api/mcp-servers",
+            json={
+                "name": "aa6-mcp-test",
+                "title": "AA6 MCP",
+                "upstream_url": "https://mcp.example.com/rpc",
+                "allowed_tools": ["*"],
+            },
+        )
+        assert r_mcp.status_code == 200
+        mcp_id = r_mcp.json()["item"]["id"]
+
+        async with AsyncSessionLocal() as db:
+            snaps_before = int((await db.scalar(select(func.count(ConfigSnapshot.id)))) or 0)
+
+        r_del = await client.delete(f"/api/mcp-servers/{mcp_id}")
+        assert r_del.status_code == 200
+
+        async with AsyncSessionLocal() as db:
+            snaps_after = int((await db.scalar(select(func.count(ConfigSnapshot.id)))) or 0)
+            assert snaps_after == snaps_before
+
 
 
 

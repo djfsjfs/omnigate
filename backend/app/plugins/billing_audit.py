@@ -310,7 +310,7 @@ class BillingAuditPlugin(BasePlugin):
             shadow_extra_base = {
                 k: copy.deepcopy(v)
                 for k, v in (ctx.extra_params or {}).items()
-                if not str(k).startswith("_")
+                if not str(k).startswith("_") and k != "stream_options"
             }
 
             async def _run_shadow() -> None:

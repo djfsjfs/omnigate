@@ -148,11 +148,9 @@ class ContextGuardPlugin(BasePlugin):
                 if not prov_reg or prov_reg not in allowed_regions:
                     continue
             # Ensure target model supports text chat output (skip pure embedding models)
-            try:
-                out_mods = _json.loads(getattr(pm, "output_modalities_json", '["text"]') or '["text"]')
-            except Exception:
-                out_mods = ["text"]
-            if isinstance(out_mods, list) and out_mods and "text" not in out_mods:
+            raw_out_mods = str(getattr(pm, "output_modalities", "text") or "text")
+            out_mods = [m.strip().lower() for m in raw_out_mods.split(",") if m.strip()]
+            if out_mods and "text" not in out_mods:
                 continue
             if pm.stop_on_free_exhausted and pm.free_quota_tokens > 0 and pm.used_free_tokens >= pm.free_quota_tokens:
                 continue

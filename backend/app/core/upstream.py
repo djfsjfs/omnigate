@@ -99,8 +99,9 @@ def _build_upstream_payload(cand: RouteCandidate, ctx: PluginContext, *, stream:
 
     # Passthrough all Agent / OpenAI / Bailian / DeepSeek extended parameters
     # Strip internal OmniGate metadata keys prefixed with "_" so strict upstreams never 400.
+    excluded_keys = {"model", "messages", "stream"} if stream else {"model", "messages", "stream", "stream_options"}
     for k, v in (ctx.extra_params or {}).items():
-        if v is not None and not k.startswith("_") and k not in {"model", "messages", "stream"}:
+        if v is not None and not k.startswith("_") and k not in excluded_keys:
             payload[k] = v
 
     if stream:

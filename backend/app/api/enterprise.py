@@ -1325,7 +1325,6 @@ async def delete_mcp_server(
     name = rec.name
     await db.delete(rec)
     await db.commit()
-    await create_config_snapshot(db, actor_username=principal.username, change_summary=f"删除路由规则：{name}")
     await _audit(
         db,
         actor=principal,

@@ -140,9 +140,12 @@ async function runImport(dryRun: boolean) {
   }
   busy.value = true
   busyAction.value = dryRun ? 'dryRun' : 'apply'
+  const submittedDraft = jsonDraft.value
   try {
     const res = await api.importConfigBundle(parsed as Record<string, unknown>, dryRun)
-    dryRunSummary.value = res.summary
+    if (jsonDraft.value === submittedDraft) {
+      dryRunSummary.value = res.summary
+    }
     if (!dryRun) {
       emit('toast', '配置快照已成功导入并同步生效', 'success')
       emit('imported')
@@ -243,10 +246,11 @@ defineExpose({
           >
             <textarea
               v-model="jsonDraft"
+              :disabled="busy"
               rows="9"
               placeholder='{ "schema_version": "omnigate.config.v1", ... }（支持直接拖入 .json 文件）'
               :class="jsonValidity.state === 'error' ? 'og-input-error' : ''"
-              class="og-code w-full border rounded-xl p-3 font-mono text-[11px] leading-relaxed"
+              class="og-code w-full border rounded-xl p-3 font-mono text-[11px] leading-relaxed disabled:opacity-60"
             />
           </div>
           <div v-if="jsonValidity.state === 'error'" class="text-[11px]" style="color: var(--og-danger-text)">

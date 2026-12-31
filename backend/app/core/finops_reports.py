@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import html
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -71,7 +71,7 @@ async def build_department_finops_summary(
             ).where(
                 AuditLog.department == dept_budget.department,
                 AuditLog.created_at >= since,
-                AuditLog.status_code < 400,
+                or_(AuditLog.status_code < 400, AuditLog.cost_cny > 0, AuditLog.free_tokens_consumed > 0),
                 ~func.coalesce(AuditLog.tags, "").contains("shadow"),
             )
         )
