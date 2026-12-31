@@ -3373,6 +3373,8 @@ const newKeyForm = ref({
   budget_period: 'total' as 'total' | 'daily' | 'monthly',
   department: '默认部门',
   owner_email: '',
+  rpm_limit: 0,
+  tpm_limit: 0,
   max_concurrency: 0,
   expires_at: '',
   ip_whitelist: '',
@@ -5497,6 +5499,8 @@ function openCreateKeyModal() {
     budget_period: 'total',
     department: '默认部门',
     owner_email: '',
+    rpm_limit: 0,
+    tpm_limit: 0,
     max_concurrency: 0,
     expires_at: '',
     ip_whitelist: '',
@@ -5517,6 +5521,8 @@ function openEditKeyModal(k: VirtualKeyItem) {
     budget_period: k.budget_period || 'total',
     department: k.department || '默认部门',
     owner_email: k.owner_email || '',
+    rpm_limit: k.rpm_limit ?? 0,
+    tpm_limit: k.tpm_limit ?? 0,
     max_concurrency: k.max_concurrency ?? 0,
     expires_at: initExp,
     ip_whitelist: k.ip_whitelist || '',
@@ -5547,6 +5553,8 @@ async function saveApplicationKey() {
     budget_period: newKeyForm.value.budget_period,
     department: newKeyForm.value.department.trim() || '默认部门',
     owner_email: newKeyForm.value.owner_email.trim(),
+    rpm_limit: toSafeNumber(newKeyForm.value.rpm_limit, 0, { min: 0, integer: true }),
+    tpm_limit: toSafeNumber(newKeyForm.value.tpm_limit, 0, { min: 0, integer: true }),
     max_concurrency: toSafeNumber(newKeyForm.value.max_concurrency, 0, { min: 0, max: 5000, integer: true }),
     expires_at: expIso,
     ip_whitelist: newKeyForm.value.ip_whitelist.trim(),
@@ -10672,7 +10680,7 @@ onUnmounted(() => {
                     v-model="grantDraftMap[item.model_name].rpmText"
                     type="number"
                     min="0"
-                    placeholder="留空或 0 表示不限"
+                    placeholder="留空沿用应用默认，填 0 表示不限"
                     class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
@@ -10683,7 +10691,7 @@ onUnmounted(() => {
                     type="number"
                     min="0"
                     step="1000"
-                    placeholder="留空或 0 表示不限"
+                    placeholder="留空沿用应用默认，填 0 表示不限"
                     class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
@@ -12601,6 +12609,29 @@ onUnmounted(() => {
           <!-- Section 3: Security & Compliance -->
           <div class="og-surface border rounded-xl p-3.5 space-y-3">
             <div class="font-semibold text-[11px] uppercase tracking-wider og-muted">安全与合规</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block og-muted mb-1">应用默认 RPM 限流（次/分，0=不限）</label>
+                <input
+                  v-model.number="newKeyForm.rpm_limit"
+                  :disabled="!isGlobalScope"
+                  type="number"
+                  min="0"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">应用默认 TPM 限流（Tokens/分，0=不限）</label>
+                <input
+                  v-model.number="newKeyForm.tpm_limit"
+                  :disabled="!isGlobalScope"
+                  type="number"
+                  min="0"
+                  step="10000"
+                  class="og-input w-full border rounded-lg px-3 py-2 font-mono disabled:opacity-60"
+                />
+              </div>
+            </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label class="block og-muted mb-1">最大并发数（0=不限，防长连接打满）</label>
