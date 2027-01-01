@@ -285,15 +285,86 @@ async def _call_single_candidate_non_stream(cand: RouteCandidate, ctx: PluginCon
         c_tok = estimate_tokens(reply) + estimate_tokens(ctx.response_reasoning)
         return reply, p_tok, max(1, c_tok)
 
-    url = adapter.chat_endpoint(prov)
+    url = adapter.chat_endpoint(prov, cand.provider_model.upstream_model, stream=False)
     try:
         await validate_upstream_base_url_async(url, prov.adapter_type)
     except HTTPException as exc:
         raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
+
+    client = get_http_client()
+
+    # Native Google Gemini REST adapter
+    if prov.adapter_type == "gemini":
+        from app.core.protocol_translators import openai_to_gemini_payload, parse_gemini_response_chunk
+
+        headers = adapter.build_headers(prov, cand.api_key_secret)
+        gem_payload = openai_to_gemini_payload(
+            ctx.messages,
+            temperature=ctx.temperature,
+            max_tokens=ctx.max_tokens,
+            extra_params=ctx.extra_params,
+        )
+        resp = await client.post(url, headers=headers, json=gem_payload, timeout=httpx.Timeout(prov.timeout_sec))
+        if resp.status_code >= 400:
+            retry_after_sec = _parse_retry_after_header(resp.headers.get("retry-after")) if resp.status_code in {429, 503} else None
+            raise UpstreamError(resp.status_code, resp.text[:300], cand.display_target, retry_after_sec=retry_after_sec)
+        g_text, g_reason, g_tcs, g_fin, g_usage = parse_gemini_response_chunk(resp.json())
+        ctx.response_reasoning = g_reason
+        if g_tcs:
+            ctx.response_tool_calls = g_tcs
+        ctx.finish_reason = g_fin or ("tool_calls" if g_tcs else "stop")
+        ctx.cached_tokens = int(g_usage.get("cached_tokens") or 0)
+        p_tok = int(g_usage.get("prompt_tokens") or sum(estimate_tokens(m.get("content")) for m in ctx.messages))
+        c_tok = int(g_usage.get("completion_tokens") or (estimate_tokens(g_text) + estimate_tokens(g_reason)))
+        return g_text, p_tok, max(1, c_tok)
+
+    # Native AWS Bedrock Converse API adapter (pure SigV4)
+    if prov.adapter_type == "aws_bedrock":
+        from app.core.protocol_translators import (
+            openai_to_bedrock_converse_payload,
+            parse_bedrock_converse_response,
+            parse_bedrock_credentials,
+            sign_aws_bedrock_headers,
+        )
+
+        ak, sk, region = parse_bedrock_credentials(cand.api_key_secret, url)
+        if not ak or not sk:
+            raise UpstreamError(
+                401,
+                "AWS Bedrock API Key 格式应为 ACCESS_KEY:SECRET_KEY[:region]",
+                cand.display_target,
+                non_retryable=True,
+            )
+        bd_payload = openai_to_bedrock_converse_payload(
+            ctx.messages,
+            temperature=ctx.temperature,
+            max_tokens=ctx.max_tokens,
+            extra_params=ctx.extra_params,
+        )
+        body_bytes = json.dumps(bd_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = sign_aws_bedrock_headers(
+            method="POST",
+            url=url,
+            payload_bytes=body_bytes,
+            access_key=ak,
+            secret_key=sk,
+            region=region,
+        )
+        resp = await client.post(url, headers=headers, content=body_bytes, timeout=httpx.Timeout(prov.timeout_sec))
+        if resp.status_code >= 400:
+            retry_after_sec = _parse_retry_after_header(resp.headers.get("retry-after")) if resp.status_code in {429, 503} else None
+            raise UpstreamError(resp.status_code, resp.text[:300], cand.display_target, retry_after_sec=retry_after_sec)
+        b_text, b_tcs, b_fin, b_in, b_out = parse_bedrock_converse_response(resp.json())
+        if b_tcs:
+            ctx.response_tool_calls = b_tcs
+        ctx.finish_reason = b_fin
+        p_tok = b_in or sum(estimate_tokens(m.get("content")) for m in ctx.messages)
+        c_tok = b_out or estimate_tokens(b_text)
+        return b_text, p_tok, max(1, c_tok)
+
     headers = adapter.build_headers(prov, cand.api_key_secret)
     payload = _build_upstream_payload(cand, ctx, stream=False)
 
-    client = get_http_client()
     resp = await client.post(url, headers=headers, json=payload, timeout=httpx.Timeout(prov.timeout_sec))
 
     if resp.status_code >= 400:
@@ -436,11 +507,82 @@ async def _stream_single_candidate(cand: RouteCandidate, ctx: PluginContext) -> 
             if ctx.completion_tokens == 0 and mock_collected > 0:
                 ctx.completion_tokens = max(1, mock_collected // 2)
 
-    url = adapter.chat_endpoint(prov)
+    url = adapter.chat_endpoint(prov, cand.provider_model.upstream_model, stream=True)
     try:
         await validate_upstream_base_url_async(url, prov.adapter_type)
     except HTTPException as exc:
         raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
+
+    # Native Gemini SSE streaming adapter
+    if prov.adapter_type == "gemini":
+        from app.core.protocol_translators import openai_to_gemini_payload, parse_gemini_response_chunk
+
+        headers = adapter.build_headers(prov, cand.api_key_secret)
+        gem_payload = openai_to_gemini_payload(
+            ctx.messages,
+            temperature=ctx.temperature,
+            max_tokens=ctx.max_tokens,
+            extra_params=ctx.extra_params,
+        )
+        client = get_http_client()
+        stream_timeout = httpx.Timeout(connect=10.0, read=float(prov.timeout_sec), write=30.0, pool=10.0)
+        est_p = sum(estimate_tokens(m.get("content")) for m in ctx.messages) + 8
+        collected_g = 0
+        all_tcs: list[dict[str, Any]] = []
+        async with client.stream("POST", url, headers=headers, json=gem_payload, timeout=stream_timeout) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                retry_after_sec = _parse_retry_after_header(resp.headers.get("retry-after")) if resp.status_code in {429, 503} else None
+                raise UpstreamError(resp.status_code, body.decode("utf-8", errors="ignore")[:300], cand.display_target, retry_after_sec=retry_after_sec)
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    chunk_obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                g_text, g_reason, g_tcs, g_fin, g_usage = parse_gemini_response_chunk(chunk_obj)
+                if g_usage.get("prompt_tokens"):
+                    ctx.prompt_tokens = g_usage["prompt_tokens"]
+                elif ctx.prompt_tokens == 0:
+                    ctx.prompt_tokens = est_p
+                if g_usage.get("completion_tokens"):
+                    ctx.completion_tokens = g_usage["completion_tokens"]
+                if g_usage.get("cached_tokens"):
+                    ctx.cached_tokens = g_usage["cached_tokens"]
+                if g_fin:
+                    ctx.finish_reason = g_fin
+                if g_tcs:
+                    for idx_tc, tc in enumerate(g_tcs):
+                        tc["index"] = len(all_tcs) + idx_tc
+                    all_tcs.extend(g_tcs)
+                if g_text or g_reason or g_tcs:
+                    collected_g += len(g_text) + len(g_reason)
+                    yield StreamDelta(content=g_text, reasoning_content=g_reason, tool_calls=g_tcs or None, finish_reason=g_fin)
+        if all_tcs:
+            ctx.response_tool_calls = all_tcs
+        if ctx.completion_tokens == 0 and collected_g > 0:
+            ctx.completion_tokens = max(1, collected_g // 2)
+        return
+
+    # AWS Bedrock Converse (emulate stream from non-stream converse response)
+    if prov.adapter_type == "aws_bedrock":
+        b_text, p_tok, c_tok = await _call_single_candidate_non_stream(cand, ctx)
+        ctx.prompt_tokens = p_tok
+        ctx.completion_tokens = c_tok
+        if ctx.response_tool_calls:
+            yield StreamDelta(
+                content=b_text,
+                tool_calls=[{**tc, "index": i} for i, tc in enumerate(ctx.response_tool_calls)],
+                finish_reason=ctx.finish_reason,
+            )
+        else:
+            yield StreamDelta(content=b_text, finish_reason=ctx.finish_reason)
+        return
+
     headers = adapter.build_headers(prov, cand.api_key_secret)
     payload = _build_upstream_payload(cand, ctx, stream=True)
 

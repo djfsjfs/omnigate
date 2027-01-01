@@ -1,0 +1,670 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import struct
+import time
+import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.adaptive_router import adaptive_router
+from app.core.circuit_breaker import circuit_breakers
+from app.core.errors import build_openai_error_response
+from app.core.http_client import get_http_client
+from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
+from app.core.protocol_translators import gemini_to_openai_request, openai_result_to_gemini_response
+from app.core.providers import breaker_key_for_api_key, provider_registry
+from app.core.security import extract_client_ip, validate_upstream_base_url_async
+from app.core.upstream import (
+    UpstreamError,
+    execute_non_stream_with_fallback,
+    execute_stream_with_fallback,
+)
+from app.db.database import AsyncSessionLocal, get_db
+from app.plugins import auth_quota_plugin
+
+ext_protocols_router = APIRouter(tags=["protocols-ext"])
+
+# Minimal 1x1 transparent PNG (67 bytes) for zero-dependency Mock image demo
+_MOCK_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
+def _minimal_silent_wav_bytes() -> bytes:
+    """Generate a valid minimal 0.1s 8kHz 8-bit mono silent WAV buffer for Mock TTS demos."""
+    sample_rate = 8000
+    num_samples = 800
+    data = bytes([128] * num_samples)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(data),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate,
+        1,
+        8,
+        b"data",
+        len(data),
+    )
+    return header + data
+
+
+def _extract_bearer_or_header(authorization: str | None, *alt_keys: str | None) -> str:
+    for k in alt_keys:
+        if k and k.strip():
+            return k.strip()
+    if authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+        return authorization.strip()
+    return ""
+
+
+async def _finalize_stream_bg(ctx: PluginContext) -> None:
+    try:
+        async with AsyncSessionLocal() as sdb:
+            ctx.db = sdb
+            await plugin_manager.run_after_response(ctx)
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+
+# ==================== 1. OPENAI RESPONSES API (/v1/responses) ====================
+
+
+class OpenAIResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    input: str | list[dict[str, Any]]
+    instructions: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0, allow_inf_nan=False)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=2_000_000)
+    stream: bool = False
+    tools: list[dict[str, Any]] | None = None
+
+
+def _translate_responses_input(req: OpenAIResponsesRequest) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    if req.instructions and req.instructions.strip():
+        messages.append({"role": "system", "content": req.instructions.strip()})
+    if isinstance(req.input, str):
+        messages.append({"role": "user", "content": req.input})
+    elif isinstance(req.input, list):
+        for item in req.input:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "user")
+            content = item.get("content")
+            if isinstance(content, str):
+                messages.append({"role": role, "content": content})
+            elif isinstance(content, list):
+                oai_parts: list[dict[str, Any]] = []
+                for p in content:
+                    if not isinstance(p, dict):
+                        continue
+                    ptype = p.get("type")
+                    if ptype in {"input_text", "text", "output_text"} and p.get("text") is not None:
+                        oai_parts.append({"type": "text", "text": str(p["text"])})
+                    elif ptype == "input_image" and p.get("image_url"):
+                        oai_parts.append({"type": "image_url", "image_url": {"url": str(p["image_url"])}})
+                if oai_parts:
+                    messages.append({"role": role, "content": oai_parts})
+    extra: dict[str, Any] = {}
+    if req.tools:
+        oai_tools = []
+        for t in req.tools:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") == "function" and t.get("function"):
+                oai_tools.append(t)
+            elif t.get("type") == "function" and t.get("name"):
+                oai_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": t.get("description") or "",
+                            "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                        },
+                    }
+                )
+        if oai_tools:
+            extra["tools"] = oai_tools
+    return messages or [{"role": "user", "content": ""}], extra
+
+
+@ext_protocols_router.post("/v1/responses")
+async def openai_responses_endpoint(
+    body: OpenAIResponsesRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
+    x_omnigate_tags: str | None = Header(default=None, alias="X-OmniGate-Tags"),
+    db: AsyncSession = Depends(get_db),
+):
+    app_key = _extract_bearer_or_header(authorization)
+    messages, extra = _translate_responses_input(body)
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=body.model,
+        messages=messages,
+        stream=body.stream,
+        temperature=body.temperature,
+        max_tokens=body.max_output_tokens,
+        extra_params=extra,
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        caller_trace_id=(x_omnigate_trace_id or "").strip()[:120],
+        cost_tags=(x_omnigate_tags or "").strip()[:255],
+        db=db,
+    )
+    ctx.add_tag("responses_api")
+
+    try:
+        await plugin_manager.run_before_request(ctx)
+    except PluginBlockError as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        auth_quota_plugin.release_for_ctx(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=exc.error_code,
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="plugin",
+            plugin=exc.plugin_name,
+        )
+
+    resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+    msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+    created_ts = int(time.time())
+
+    if body.stream:
+
+        async def _sse_gen() -> AsyncGenerator[str, None]:
+            try:
+                created_evt = {
+                    "type": "response.created",
+                    "response": {"id": resp_id, "object": "response", "created_at": created_ts, "status": "in_progress", "model": body.model},
+                }
+                yield f"event: response.created\ndata: {json.dumps(created_evt, ensure_ascii=False)}\n\n"
+                async for delta in execute_stream_with_fallback(ctx):
+                    if delta.content:
+                        ev = {"type": "response.output_text.delta", "item_id": msg_id, "delta": delta.content}
+                        yield f"event: response.output_text.delta\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                done_evt = {"type": "response.output_text.done", "item_id": msg_id, "text": ctx.response_text}
+                yield f"event: response.output_text.done\ndata: {json.dumps(done_evt, ensure_ascii=False)}\n\n"
+                completed_evt = {
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "object": "response",
+                        "created_at": created_ts,
+                        "status": "completed",
+                        "model": body.model,
+                        "output_text": ctx.response_text,
+                        "usage": {
+                            "input_tokens": ctx.prompt_tokens,
+                            "output_tokens": ctx.completion_tokens,
+                            "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
+                        },
+                    },
+                }
+                yield f"event: response.completed\ndata: {json.dumps(completed_evt, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                ctx.status_code = getattr(exc, "status_code", 502) or 502
+                err_evt = {"type": "error", "error": {"message": str(exc)}}
+                yield f"event: error\ndata: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
+            finally:
+                await _finalize_stream_bg(ctx)
+
+        return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+
+    try:
+        text = await execute_non_stream_with_fallback(ctx)
+        await plugin_manager.run_after_response(ctx)
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "upstream_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+    output_items: list[dict[str, Any]] = [
+        {
+            "id": msg_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+    ]
+    for tc in ctx.response_tool_calls:
+        fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+        output_items.append(
+            {
+                "id": tc.get("id") or f"fc_{uuid.uuid4().hex[:10]}",
+                "type": "function_call",
+                "call_id": tc.get("id") or f"call_{uuid.uuid4().hex[:10]}",
+                "name": fn.get("name") or "",
+                "arguments": fn.get("arguments") or "{}",
+            }
+        )
+
+    return JSONResponse(
+        content={
+            "id": resp_id,
+            "object": "response",
+            "created_at": created_ts,
+            "status": "completed",
+            "model": body.model,
+            "output": output_items,
+            "output_text": text,
+            "usage": {
+                "input_tokens": ctx.prompt_tokens,
+                "output_tokens": ctx.completion_tokens,
+                "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
+            },
+        },
+        headers={"X-OmniGate-Request-Id": ctx.request_id},
+    )
+
+
+# ==================== 2. GOOGLE GEMINI NATIVE API (/v1beta/models/{model}:{action}) ====================
+
+
+@ext_protocols_router.post("/v1beta/models/{model_action:path}")
+async def gemini_native_generate_content(
+    model_action: str,
+    request: Request,
+    key: str | None = Query(default=None),
+    alt: str | None = Query(default=None),
+    x_goog_api_key: str | None = Header(default=None, alias="x-goog-api-key"),
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    db: AsyncSession = Depends(get_db),
+):
+    if ":" not in model_action:
+        return JSONResponse(status_code=400, content={"error": {"code": 400, "message": "路径格式应为 /v1beta/models/{model}:generateContent", "status": "INVALID_ARGUMENT"}})
+    model_name, action = model_action.rsplit(":", 1)
+    model_name = model_name.strip()
+    action = action.strip()
+    if action not in {"generateContent", "streamGenerateContent"}:
+        return JSONResponse(status_code=404, content={"error": {"code": 404, "message": f"不支持的 Gemini 动作: {action}", "status": "NOT_FOUND"}})
+    is_stream = action == "streamGenerateContent"
+
+    try:
+        raw_body = await request.json()
+        if not isinstance(raw_body, dict):
+            raise ValueError("JSON body must be an object")
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": {"code": 400, "message": "请求体必须为合法 JSON 对象", "status": "INVALID_ARGUMENT"}})
+
+    app_key = _extract_bearer_or_header(authorization, x_goog_api_key, key)
+    messages, temperature, max_tokens, extra = gemini_to_openai_request(raw_body)
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=model_name,
+        messages=messages,
+        stream=is_stream,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        extra_params=extra,
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag("gemini_protocol")
+
+    try:
+        await plugin_manager.run_before_request(ctx)
+    except PluginBlockError as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        auth_quota_plugin.release_for_ctx(ctx)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.status_code, "message": exc.message, "status": exc.error_code.upper()}},
+            headers={"X-OmniGate-Request-Id": ctx.request_id},
+        )
+
+    if is_stream:
+
+        async def _gem_sse() -> AsyncGenerator[str, None]:
+            try:
+                async for delta in execute_stream_with_fallback(ctx):
+                    if delta.content or delta.reasoning_content or delta.tool_calls:
+                        chunk_resp = openai_result_to_gemini_response(
+                            model=model_name,
+                            text=delta.content,
+                            reasoning=delta.reasoning_content,
+                            tool_calls=delta.tool_calls,
+                            finish_reason=delta.finish_reason or "stop",
+                            prompt_tokens=ctx.prompt_tokens,
+                            completion_tokens=ctx.completion_tokens,
+                        )
+                        yield f"data: {json.dumps(chunk_resp, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                ctx.status_code = getattr(exc, "status_code", 502) or 502
+                yield f"data: {json.dumps({'error': {'code': ctx.status_code, 'message': str(exc)}}, ensure_ascii=False)}\n\n"
+            finally:
+                await _finalize_stream_bg(ctx)
+
+        return StreamingResponse(_gem_sse(), media_type="text/event-stream")
+
+    try:
+        text = await execute_non_stream_with_fallback(ctx)
+        await plugin_manager.run_after_response(ctx)
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.status_code, "message": exc.message, "status": "INTERNAL"}},
+            headers={"X-OmniGate-Request-Id": ctx.request_id},
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+    return JSONResponse(
+        content=openai_result_to_gemini_response(
+            model=model_name,
+            text=text,
+            reasoning=ctx.response_reasoning,
+            tool_calls=ctx.response_tool_calls,
+            finish_reason=ctx.finish_reason,
+            prompt_tokens=ctx.prompt_tokens,
+            completion_tokens=ctx.completion_tokens,
+        ),
+        headers={"X-OmniGate-Request-Id": ctx.request_id},
+    )
+
+
+# ==================== 3. MULTIMODAL MEDIA ENDPOINTS (IMAGES / SPEECH / TRANSCRIPTIONS) ====================
+
+
+class ImageGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "chat-fast"
+    prompt: str = Field(..., min_length=1)
+    n: int = Field(default=1, ge=1, le=4)
+    size: str = "1024x1024"
+    response_format: str = "b64_json"
+
+
+class AudioSpeechRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "chat-fast"
+    input: str = Field(..., min_length=1)
+    voice: str = "alloy"
+    response_format: str = "wav"
+
+
+@ext_protocols_router.post("/v1/images/generations")
+async def openai_images_generations(
+    body: ImageGenerationRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    db: AsyncSession = Depends(get_db),
+):
+    app_key = _extract_bearer_or_header(authorization)
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=body.model,
+        messages=[{"role": "user", "content": body.prompt}],
+        extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag("images")
+    try:
+        await plugin_manager.run_before_request(ctx)
+        candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
+        if not candidates:
+            raise UpstreamError(503, f"模型 {body.model} 无可用路由候选", "gateway")
+        last_err: Exception | None = None
+        for cand in candidates:
+            ctx.selected_candidate = cand
+            adapter = provider_registry.get(cand.provider.adapter_type)
+            if adapter.is_mock_mode(cand.provider):
+                ctx.prompt_tokens = max(1, len(body.prompt) // 2)
+                ctx.completion_tokens = 256 * body.n
+                await plugin_manager.run_after_response(ctx)
+                return JSONResponse(
+                    content={
+                        "created": int(time.time()),
+                        "data": [{"b64_json": _MOCK_PNG_B64, "revised_prompt": body.prompt} for _ in range(body.n)],
+                    },
+                    headers={"X-OmniGate-Request-Id": ctx.request_id},
+                )
+            url = adapter.images_endpoint(cand.provider)
+            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            headers = adapter.build_headers(cand.provider, cand.api_key_secret)
+            payload = {**body.model_dump(), "model": cand.provider_model.upstream_model}
+            resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
+            if resp.status_code >= 400:
+                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                continue
+            ctx.prompt_tokens = max(1, len(body.prompt) // 2)
+            ctx.completion_tokens = 256 * body.n
+            await plugin_manager.run_after_response(ctx)
+            return JSONResponse(content=resp.json(), headers={"X-OmniGate-Request-Id": ctx.request_id})
+        raise last_err or UpstreamError(502, "所有上游图像生成渠道均失败", "gateway")
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "image_generation_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+
+@ext_protocols_router.post("/v1/audio/speech")
+async def openai_audio_speech(
+    body: AudioSpeechRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    db: AsyncSession = Depends(get_db),
+):
+    app_key = _extract_bearer_or_header(authorization)
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=body.model,
+        messages=[{"role": "user", "content": body.input}],
+        extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag("audio_speech")
+    try:
+        await plugin_manager.run_before_request(ctx)
+        candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
+        if not candidates:
+            raise UpstreamError(503, f"模型 {body.model} 无可用路由候选", "gateway")
+        last_err: Exception | None = None
+        for cand in candidates:
+            ctx.selected_candidate = cand
+            adapter = provider_registry.get(cand.provider.adapter_type)
+            if adapter.is_mock_mode(cand.provider):
+                ctx.prompt_tokens = max(1, len(body.input) // 2)
+                ctx.completion_tokens = max(1, len(body.input) // 2)
+                await plugin_manager.run_after_response(ctx)
+                return Response(
+                    content=_minimal_silent_wav_bytes(),
+                    media_type="audio/wav",
+                    headers={"X-OmniGate-Request-Id": ctx.request_id},
+                )
+            url = adapter.audio_speech_endpoint(cand.provider)
+            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            headers = adapter.build_headers(cand.provider, cand.api_key_secret)
+            payload = {**body.model_dump(), "model": cand.provider_model.upstream_model}
+            resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
+            if resp.status_code >= 400:
+                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                continue
+            ctx.prompt_tokens = max(1, len(body.input) // 2)
+            ctx.completion_tokens = max(1, len(resp.content) // 512)
+            await plugin_manager.run_after_response(ctx)
+            return Response(
+                content=resp.content,
+                media_type=resp.headers.get("content-type", "audio/mpeg"),
+                headers={"X-OmniGate-Request-Id": ctx.request_id},
+            )
+        raise last_err or UpstreamError(502, "所有上游语音合成渠道均失败", "gateway")
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "audio_speech_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+
+@ext_protocols_router.post("/v1/audio/transcriptions")
+async def openai_audio_transcriptions(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    db: AsyncSession = Depends(get_db),
+):
+    app_key = _extract_bearer_or_header(authorization)
+    ctype = (request.headers.get("content-type") or "").lower()
+    model_name = "chat-fast"
+    file_name = "audio.wav"
+    file_bytes = b""
+    file_mime = "audio/wav"
+    extra_fields: dict[str, str] = {}
+
+    if "application/json" in ctype:
+        body_json = await request.json()
+        model_name = str(body_json.get("model") or "chat-fast")
+        file_name = str(body_json.get("filename") or "audio.wav")
+        raw_b64 = str(body_json.get("file_base64") or "")
+        file_bytes = base64.b64decode(raw_b64) if raw_b64 else b"mock-audio"
+    elif "multipart/form-data" in ctype:
+        # Zero-extra-dependency stdlib multipart/form-data parser (no python-multipart required)
+        from email.parser import BytesParser
+        from email.policy import default as email_default
+
+        raw_body = await request.body()
+        raw_ct = request.headers.get("content-type") or "multipart/form-data"
+        mime_blob = f"Content-Type: {raw_ct}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
+        parsed_msg = BytesParser(policy=email_default).parsebytes(mime_blob)
+        if parsed_msg.is_multipart():
+            for part in parsed_msg.iter_parts():
+                disp_name = part.get_param("name", header="content-disposition")
+                disp_fname = part.get_param("filename", header="content-disposition")
+                payload_b = part.get_payload(decode=True) or b""
+                if disp_name == "file" or disp_fname:
+                    file_name = str(disp_fname or "audio.wav")
+                    file_mime = part.get_content_type() or "audio/wav"
+                    file_bytes = payload_b
+                elif disp_name == "model":
+                    model_name = payload_b.decode("utf-8", errors="ignore").strip() or "chat-fast"
+                elif disp_name:
+                    extra_fields[str(disp_name)] = payload_b.decode("utf-8", errors="ignore").strip()
+    else:
+        file_bytes = await request.body()
+
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=model_name,
+        messages=[{"role": "user", "content": f"[audio:{file_name} ({len(file_bytes)} bytes)]"}],
+        extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag("audio_transcription")
+    try:
+        await plugin_manager.run_before_request(ctx)
+        candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
+        if not candidates:
+            raise UpstreamError(503, f"模型 {model_name} 无可用路由候选", "gateway")
+        last_err: Exception | None = None
+        for cand in candidates:
+            ctx.selected_candidate = cand
+            adapter = provider_registry.get(cand.provider.adapter_type)
+            if adapter.is_mock_mode(cand.provider):
+                mock_text = f"【OmniGate Mock 转写】已接收音频 {file_name}（{len(file_bytes)} 字节）。"
+                ctx.prompt_tokens = max(1, len(file_bytes) // 512)
+                ctx.completion_tokens = max(1, len(mock_text) // 2)
+                await plugin_manager.run_after_response(ctx)
+                return JSONResponse(content={"text": mock_text}, headers={"X-OmniGate-Request-Id": ctx.request_id})
+            url = adapter.audio_transcriptions_endpoint(cand.provider)
+            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            headers = {
+                k: v for k, v in adapter.build_headers(cand.provider, cand.api_key_secret).items() if k.lower() != "content-type"
+            }
+            data_fields = {**extra_fields, "model": cand.provider_model.upstream_model}
+            files = {"file": (file_name, file_bytes, file_mime)}
+            resp = await get_http_client().post(
+                url, headers=headers, data=data_fields, files=files, timeout=httpx.Timeout(cand.provider.timeout_sec)
+            )
+            if resp.status_code >= 400:
+                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                continue
+            ctx.prompt_tokens = max(1, len(file_bytes) // 512)
+            out_json = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() else {"text": resp.text}
+            ctx.completion_tokens = max(1, len(str(out_json.get("text") or "")) // 2)
+            await plugin_manager.run_after_response(ctx)
+            return JSONResponse(content=out_json, headers={"X-OmniGate-Request-Id": ctx.request_id})
+        raise last_err or UpstreamError(502, "所有上游语音转写渠道均失败", "gateway")
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "audio_transcription_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)

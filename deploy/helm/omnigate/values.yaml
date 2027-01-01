@@ -1,0 +1,67 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/djfsjfs/omnigate
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+  hosts:
+    - host: omnigate.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+terminationGracePeriodSeconds: 60
+
+config:
+  appName: OmniGate
+  clusterMode: distributed
+  clusterBackend: redis
+  docStoreBackend: inline
+  objectStoreBackend: s3
+  s3Endpoint: ""
+  s3Bucket: omnigate-logs
+  s3Region: us-east-1
+  s3AddressingStyle: auto
+  logArchiveOnCleanup: "true"
+  captureFullResponse: "false"
+  runtimeLogFormat: json
+  trustedProxies: "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+secrets:
+  existingSecret: ""
+  databaseUrl: "postgresql+asyncpg://omnigate:change-me@postgres:5432/omnigate"
+  redisUrl: "redis://redis:6379/0"
+  adminUser: "admin"
+  adminPassword: "change-me-strong-password"
+  secretKey: "change-me-unified-random-secret-key"
+  s3AccessKey: ""
+  s3SecretKey: ""
+  esApiKey: ""
+  mongoUrl: ""

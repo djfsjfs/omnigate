@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.core.cluster import cluster_manager
+from app.core.log_storage import log_storage
+from app.core.security import AuthPrincipal, record_admin_audit, require_perm, require_super_admin
+from app.db.database import engine, get_db
+from app.db.models import AdminAuditLog, AuditLog, QualityEvalRecord, ShadowCompareRecord
+from app.schemas.api_schemas import LogCleanupRequest
+
+maintenance_router = APIRouter(tags=["admin-maintenance"])
+
+
+def _resolve_sqlite_db_path() -> Path | None:
+    url = settings.omnigate_database_url
+    if not url.startswith("sqlite"):
+        return None
+    raw = url.split("///", 1)[-1]
+    if not raw or raw == ":memory:":
+        return None
+    p = Path(raw)
+    return p if p.exists() else None
+
+
+@maintenance_router.get("/maintenance/storage-info")
+async def get_storage_info(
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not principal.is_super_admin and principal.data_scope != "all":
+        raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可查看平台存储概览")
+    audit_count = int((await db.scalar(select(func.count(AuditLog.id)))) or 0)
+    admin_audit_count = (
+        int((await db.scalar(select(func.count(AdminAuditLog.id)))) or 0)
+        if principal.has_perm("admin_audit:read")
+        else 0
+    )
+    oldest_audit = await db.scalar(select(func.min(AuditLog.created_at)))
+    db_path = _resolve_sqlite_db_path()
+    db_size_bytes = db_path.stat().st_size if db_path else 0
+    ls_health = await log_storage.health_check()
+    return {
+        "audit_logs_count": audit_count,
+        "admin_audit_logs_count": admin_audit_count,
+        "oldest_audit_at": oldest_audit.isoformat() if oldest_audit else None,
+        "db_size_bytes": db_size_bytes,
+        "db_size_kb": round(db_size_bytes / 1024, 1),
+        "log_storage": ls_health,
+        "cluster": cluster_manager.get_status(),
+        "archive_on_cleanup_default": log_storage.archive_on_cleanup,
+        "capture_full_response": log_storage.capture_full_response,
+    }
+
+
+@maintenance_router.post("/maintenance/cleanup-logs")
+async def cleanup_expired_logs(
+    body: LogCleanupRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按保留天数安全清理历史代理审计日志与可选管理操作审计日志（支持清理前先归档至对象存储）。"""
+    db_path = _resolve_sqlite_db_path()
+    size_before = db_path.stat().st_size if db_path else 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=body.retention_days)
+    cutoff_or_none = None if body.retention_days == 0 else cutoff
+
+    should_archive = (
+        log_storage.archive_on_cleanup
+        if body.archive_before_delete is None
+        else bool(body.archive_before_delete)
+    )
+    archive_result: dict[str, Any] = {"archived": False, "archive_uris": [], "counts": {}, "reason": "skipped"}
+    if should_archive and log_storage.blob_store.is_external:
+        try:
+            archive_result = await log_storage.archive_expired(
+                db,
+                cutoff=cutoff_or_none,
+                include_admin_audit=body.include_admin_audit,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"归档至对象存储失败，已中止清理以防数据丢失：{exc}",
+            ) from exc
+
+    if body.retention_days == 0:
+        res_audit = await db.execute(delete(AuditLog))
+        await db.execute(delete(QualityEvalRecord))
+        await db.execute(delete(ShadowCompareRecord))
+    else:
+        res_audit = await db.execute(delete(AuditLog).where(AuditLog.created_at < cutoff))
+        await db.execute(delete(QualityEvalRecord).where(QualityEvalRecord.created_at < cutoff))
+        await db.execute(delete(ShadowCompareRecord).where(ShadowCompareRecord.created_at < cutoff))
+    deleted_audit = int(res_audit.rowcount or 0)
+
+    deleted_admin = 0
+    if body.include_admin_audit:
+        if body.retention_days == 0:
+            res_admin = await db.execute(delete(AdminAuditLog))
+        else:
+            res_admin = await db.execute(delete(AdminAuditLog).where(AdminAuditLog.created_at < cutoff))
+        deleted_admin = int(res_admin.rowcount or 0)
+
+    await db.commit()
+    deleted_doc_records = await log_storage.cleanup_document_store(cutoff_or_none)
+
+    if body.optimize_db and settings.omnigate_database_url.startswith("sqlite"):
+        try:
+            await db.execute(text("PRAGMA optimize"))
+            await db.commit()
+            if ":memory:" not in settings.omnigate_database_url:
+                async with engine.connect() as vconn:
+                    vconn = await vconn.execution_options(isolation_level="AUTOCOMMIT")
+                    await vconn.execute(text("VACUUM"))
+        except Exception:
+            pass
+
+    archive_uris = archive_result.get("archive_uris") or []
+    await record_admin_audit(
+        db,
+        principal,
+        action="maintenance.cleanup_logs",
+        resource_type="config",
+        resource_name=f"保留 {body.retention_days} 天",
+        detail=(
+            f"deleted_audit={deleted_audit}, deleted_admin={deleted_admin}, "
+            f"archived={len(archive_uris)} files"
+        ),
+        request=request,
+    )
+
+    size_after = db_path.stat().st_size if db_path else 0
+    return {
+        "ok": True,
+        "retention_days": body.retention_days,
+        "deleted_audit_logs": deleted_audit,
+        "deleted_admin_audit_logs": deleted_admin,
+        "deleted_doc_records": deleted_doc_records,
+        "archived": bool(archive_result.get("archived")),
+        "archive_uris": archive_uris,
+        "db_size_before_kb": round(size_before / 1024, 1),
+        "db_size_after_kb": round(size_after / 1024, 1),
+    }
+
+
+class LogStorageSettingsRequest(BaseModel):
+    doc_store_backend: str = "inline"
+    mongo_url: str = ""
+    clear_mongo_url: bool = False
+    mongo_db: str = "omnigate_logs"
+    es_url: str = ""
+    es_api_key: str = ""
+    clear_es_api_key: bool = False
+    es_index_prefix: str = "omnigate"
+    doc_ttl_days: int = 30
+
+    object_store_backend: str = "inline"
+    object_local_dir: str = "./data/objects"
+    s3_endpoint: str = ""
+    s3_bucket: str = "omnigate-logs"
+    s3_region: str = "us-east-1"
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    clear_s3_secret_key: bool = False
+    s3_prefix: str = "omnigate"
+    s3_addressing_style: str = "auto"
+
+    archive_on_cleanup: bool = True
+    capture_full_response: bool = False
+
+
+@maintenance_router.get("/settings/log-storage")
+async def get_log_storage_settings(
+    principal: AuthPrincipal = Depends(require_super_admin),
+) -> dict[str, Any]:
+    return {
+        "config": log_storage.get_public_config(),
+        "health": await log_storage.health_check(),
+    }
+
+
+@maintenance_router.post("/settings/log-storage/test")
+async def test_log_storage_settings(
+    body: LogStorageSettingsRequest,
+    principal: AuthPrincipal = Depends(require_super_admin),
+) -> dict[str, Any]:
+    try:
+        return await log_storage.test_config(body.model_dump())
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@maintenance_router.put("/settings/log-storage")
+async def update_log_storage_settings(
+    body: LogStorageSettingsRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        saved = await log_storage.save_config(db, body.model_dump())
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    health = await log_storage.health_check()
+    await cluster_manager.broadcast_reload("log_storage")
+    await record_admin_audit(
+        db,
+        principal,
+        action="settings.log_storage.update",
+        resource_type="config",
+        resource_name="log_storage_config",
+        detail=(
+            f"doc={saved['doc_store_backend']}, object={saved['object_store_backend']}, "
+            f"archive={saved['archive_on_cleanup']}, full_resp={saved['capture_full_response']}"
+        ),
+        request=request,
+    )
+    return {"ok": True, "config": saved, "health": health}

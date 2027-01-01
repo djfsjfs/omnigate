@@ -22,6 +22,7 @@ from app.api.admin import auth_router, router as admin_router
 from app.api.enterprise import enterprise_public_router, enterprise_router, mcp_proxy_router
 from app.api.governance_v2 import batches_public_router, governance_v2_router
 from app.api.protocols import router as protocols_router
+from app.api.protocols_ext import ext_protocols_router
 from app.api.proxy import router as proxy_router
 from app.config import settings
 from app.core.alerts import alert_dispatcher
@@ -457,6 +458,7 @@ async def prometheus_metrics(
 app.include_router(proxy_router)
 app.include_router(batches_public_router)
 app.include_router(protocols_router)
+app.include_router(ext_protocols_router)
 app.include_router(auth_router)
 app.include_router(enterprise_public_router)
 app.include_router(admin_router)

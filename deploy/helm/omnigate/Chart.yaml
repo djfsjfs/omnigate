@@ -1,0 +1,16 @@
+apiVersion: v2
+name: omnigate
+description: Enterprise pluggable AI Model Proxy Gateway (OpenAI / Anthropic / Gemini / Responses + FinOps + RBAC)
+type: application
+version: 3.1.0
+appVersion: "3.1.0"
+keywords:
+  - llm
+  - ai-gateway
+  - openai
+  - anthropic
+  - gemini
+  - finops
+home: https://github.com/djfsjfs/omnigate
+sources:
+  - https://github.com/djfsjfs/omnigate

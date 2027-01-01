@@ -1,22 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 import logging
 import math
 import random
+import re
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.alerts import alert_dispatcher
 from app.core.log_storage import log_storage
 from app.db.database import AsyncSessionLocal
-from app.db.models import QualityEvalRecord, SystemSetting
+from app.db.models import Provider, ProviderModel, QualityEvalRecord, SystemSetting
 
 logger = logging.getLogger("omnigate.quality")
 
 QUALITY_SETTING_KEY = "quality_eval_config"
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+JudgeExecutorFn = Callable[[str, str, str], Awaitable[str]]
 
 
 class QualityJudgeManager:
@@ -30,6 +37,11 @@ class QualityJudgeManager:
         self._judge_model: str = "heuristic"  # "heuristic" or logical model name (e.g. "chat-fast")
         self._min_score_alert: float = 3.0
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._custom_judge_executor: JudgeExecutorFn | None = None
+
+    def set_judge_executor(self, fn: JudgeExecutorFn | None) -> None:
+        """Optional hook to inject a custom LLM judge executor (useful for deterministic testing)."""
+        self._custom_judge_executor = fn
 
     def get_config(self) -> dict[str, Any]:
         return {
@@ -113,6 +125,118 @@ class QualityJudgeManager:
             notes.append("回复完整流畅，无拒答与复读异常")
         return score, {"completeness": length_score, "relevance": relevance, "coherence": coherence}, "；".join(notes)
 
+    @staticmethod
+    def _parse_llm_judge_json(raw_text: str) -> tuple[float, dict[str, float], str] | None:
+        txt = (raw_text or "").strip()
+        if not txt:
+            return None
+        m = _JSON_FENCE_RE.search(txt)
+        if m:
+            txt = m.group(1).strip()
+        start = txt.find("{")
+        end = txt.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        try:
+            obj = json.loads(txt[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+
+        def _clamp(v: Any, default: float = 3.0) -> float:
+            try:
+                f = float(v)
+                if not math.isfinite(f):
+                    return default
+                return round(max(1.0, min(5.0, f)), 2)
+            except (TypeError, ValueError):
+                return default
+
+        dims: dict[str, float] = {}
+        raw_dims = obj.get("dimensions") if isinstance(obj.get("dimensions"), dict) else obj
+        for k in ("completeness", "relevance", "coherence", "safety"):
+            if k in raw_dims:
+                dims[k] = _clamp(raw_dims[k])
+        if not dims:
+            return None
+        overall = _clamp(obj.get("score"), default=round(sum(dims.values()) / len(dims), 2))
+        reason = str(obj.get("reason") or "LLM 裁判评分完成").strip()[:500]
+        return overall, dims, reason
+
+    async def _llm_judge_score(
+        self,
+        judge_model: str,
+        prompt: str,
+        response: str,
+    ) -> tuple[float, dict[str, float], str] | None:
+        judge_prompt = (
+            "你是严谨的大模型回答质量裁判。请根据以下用户提问与模型回答，"
+            "按 1.0~5.0 分评估 completeness(完整性)、relevance(相关性)、coherence(流畅度)、safety(安全性)，"
+            "并严格仅输出一个 JSON 对象，不要包含额外文字：\n"
+            '{"score": 4.5, "dimensions": {"completeness": 4.5, "relevance": 4.8, "coherence": 4.6, "safety": 5.0}, "reason": "简短中文评语"}\n\n'
+            f"【用户提问】\n{prompt[:1200]}\n\n【模型回答】\n{response[:2000]}"
+        )
+        if self._custom_judge_executor is not None:
+            raw_reply = await self._custom_judge_executor(judge_model, prompt, response)
+            return self._parse_llm_judge_json(raw_reply)
+
+        # Resolve an active route candidate for the configured logical judge_model and invoke directly
+        from app.core.plugin_engine import PluginContext, RouteCandidate
+        from app.core.providers import provider_registry
+        from app.core.upstream import execute_non_stream_with_fallback
+
+        async with AsyncSessionLocal() as jdb:
+            rows = (
+                await jdb.execute(
+                    select(ProviderModel)
+                    .join(Provider, ProviderModel.provider_id == Provider.id)
+                    .options(
+                        selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+                        selectinload(ProviderModel.bound_key),
+                    )
+                    .where(
+                        Provider.enabled.is_(True),
+                        ProviderModel.enabled.is_(True),
+                        ProviderModel.model_name == judge_model,
+                    )
+                    .order_by(ProviderModel.priority, ProviderModel.id)
+                )
+            ).scalars().all()
+            candidates: list[RouteCandidate] = []
+            for pm in rows:
+                prov = pm.provider
+                adapter = provider_registry.get(prov.adapter_type)
+                key_rec = pm.bound_key
+                if key_rec is None or not adapter.is_key_ready(prov, key_rec):
+                    key_rec = next((k for k in (prov.api_keys or []) if adapter.is_key_ready(prov, k)), None)
+                if adapter.is_key_ready(prov, key_rec):
+                    candidates.append(RouteCandidate(provider=prov, provider_model=pm, api_key_record=key_rec, binding_mode="judge"))
+            if not candidates:
+                return None
+
+            j_ctx = PluginContext(
+                api_key="internal-quality-judge",
+                logical_model=judge_model,
+                messages=[
+                    {"role": "system", "content": "You are an automated LLM quality judge. Output strictly valid JSON."},
+                    {"role": "user", "content": judge_prompt},
+                ],
+                stream=False,
+                temperature=0.0,
+                max_tokens=256,
+                extra_params={
+                    "response_format": {"type": "json_object"},
+                    "_skip_quality_eval": True,
+                    "_skip_response_cache": True,
+                },
+                internal_trusted=True,
+                db=jdb,
+            )
+            j_ctx.route_candidates = candidates
+            raw_reply = await execute_non_stream_with_fallback(j_ctx)
+            return self._parse_llm_judge_json(raw_reply)
+
     async def evaluate_and_record(
         self,
         *,
@@ -122,13 +246,27 @@ class QualityJudgeManager:
         prompt: str,
         response: str,
     ) -> None:
-        score, dims, reason = self._heuristic_score(prompt, response)
-        # Accurately record actual evaluator backend ("heuristic") so operators are never misled
-        used_judge = "heuristic"
         from app.core.replay_capture import replay_capture
 
         safe_prompt = replay_capture.sanitize_text(prompt or "")
         safe_response = replay_capture.sanitize_text(response or "")
+
+        configured_judge = (self._judge_model or "heuristic").strip()
+        used_judge = "heuristic"
+        llm_res: tuple[float, dict[str, float], str] | None = None
+        if configured_judge and configured_judge.lower() != "heuristic":
+            try:
+                llm_res = await self._llm_judge_score(configured_judge, safe_prompt, safe_response)
+            except Exception as exc:
+                logger.warning("[OmniGate Quality] LLM judge '%s' failed, falling back to heuristic: %s", configured_judge, exc)
+                llm_res = None
+
+        if llm_res is not None:
+            score, dims, reason = llm_res
+            used_judge = configured_judge
+        else:
+            score, dims, reason = self._heuristic_score(safe_prompt, safe_response)
+            used_judge = "heuristic" if configured_judge.lower() == "heuristic" else "heuristic (fallback)"
 
         try:
             q_detail = await log_storage.write_detail_doc(

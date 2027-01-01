@@ -6,6 +6,8 @@
 [![Vue 3](https://img.shields.io/badge/Vue-3.5-42b883.svg)](frontend/package.json)
 [![Docker Ready](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
 
+**简体中文** | [English](README_EN.md)
+
 **OmniGate** 是一款面向 AI Agent 与企业级大模型应用的 **插件化 AI 模型代理网关**（Python 3.13 + FastAPI + SQLAlchemy 2.0 Async + Vue 3 + TypeScript + Tailwind CSS v4）。
 
 它提供原生兼容 **OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`)** 与 **Anthropic (`/v1/messages`)** 双协议的统一代理入口，将多供应商接入、主备 API Key 熔断容灾、智能路由、语义缓存、Prompt Hub、多维精细化计费、隐私脱敏、周期预算、细粒度 RBAC 与动态菜单管理整合在统一控制台中。
@@ -40,8 +42,8 @@ flowchart LR
 
 | 领域 | 核心功能 |
 | --- | --- |
-| **双协议 Agent 代理** | 原生兼容 OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`) 与 Anthropic (`/v1/messages`, `x-api-key`) 双向协议转换；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content` / `enable_thinking`。 |
-| **供应商与容灾熔断** | 内置阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及自定义 OpenAI 兼容供应商；支持多 API Key 主备优先级队列、三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、**一键主动健康巡检矩阵**、上游模型探测与一键批量导入模型；上游密钥 Fernet (AES-128-CBC + HMAC-SHA256) 密文落库。 |
+| **多协议与多模态代理** | 原生兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`、`/v1/batches`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`）、Anthropic（`/v1/messages`）与 **Google Gemini 原生协议（`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`）**；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content`。 |
+| **供应商与容灾熔断** | 内置 **Azure OpenAI**、**Google Gemini（原生）**、**AWS Bedrock（Converse 纯异步 SigV4）**、阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及自定义 OpenAI 兼容供应商；支持多 API Key 主备优先级队列、三态熔断器、一键主动健康巡检矩阵、上游模型探测与批量导入、自适应 EWMA 路由与可视化条件降级链。 |
 | **模型计费与灰度分流** | 独立全页式模型编辑器，支持**同名模型多通道灰度加权分流（Canary Routing）**、输入/输出/缓存命中/显式缓存创建多维单价、常规折扣、免费额度池、按星期+多时段高低峰分时计费，内置实时费用试算器。 |
 | **策略中心与双向护栏** | 内置 **15 个可编排策略插件**（鉴权与并发/IP 校验、终端用户配额、费用异常熔断、Agent 死循环保护、RPM/TPM 限流、**上下文窗口裁剪 `context_guard`**、防提示词注入、Prompt Hub、PII 脱敏、智能路由、精确/语义缓存、主备与灰度路由、**输出安全护栏 `output_guard`**、多维计费），支持在线插件源码编辑器热重载、**动态错误码手册**与 **¥0 成本仿真演练 (`Dry-Run`)**。 |
 | **应用管理与 FinOps** | App Key 创建/重置仅展示一次；支持「全部/白名单」模型授权及单模型 RPM/TPM 覆盖；支持**总限额/日/月周期预算**、**应用级最大并发数保护**、**密钥有效期与 CIDR IP 白名单**、**所属部门（FinOps 成本中心）**与 `X-OmniGate-User` / `X-OmniGate-Trace-Id` 归因透传。 |
@@ -95,6 +97,16 @@ docker compose up -d --build
 
 ```bash
 docker compose -f docker-compose.cluster.yml up -d --build
+```
+
+### 方式四：Kubernetes Helm Chart 与 Grafana / Alembic 运维配套
+
+```bash
+# K8s 集群一键部署（含 HPA 自动扩缩容、SSE Ingress 配置与 /health/ready 探针）
+helm install omnigate ./deploy/helm/omnigate
+
+# Grafana 监控面板：直接导入 deploy/grafana/omnigate-dashboard.json 对接 /metrics
+# Alembic 正式数据库迁移：cd backend && pip install -e ".[migrations]" && alembic upgrade head
 ```
 
 ---

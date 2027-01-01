@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "omnigate.fullname" . }}-config
+  labels:
+    {{- include "omnigate.labels" . | nindent 4 }}
+data:
+  OMNIGATE_APP_NAME: {{ .Values.config.appName | quote }}
+  OMNIGATE_CLUSTER_MODE: {{ .Values.config.clusterMode | quote }}
+  OMNIGATE_CLUSTER_BACKEND: {{ .Values.config.clusterBackend | quote }}
+  OMNIGATE_DOC_STORE_BACKEND: {{ .Values.config.docStoreBackend | quote }}
+  OMNIGATE_OBJECT_STORE_BACKEND: {{ .Values.config.objectStoreBackend | quote }}
+  OMNIGATE_S3_ENDPOINT: {{ .Values.config.s3Endpoint | quote }}
+  OMNIGATE_S3_BUCKET: {{ .Values.config.s3Bucket | quote }}
+  OMNIGATE_S3_REGION: {{ .Values.config.s3Region | quote }}
+  OMNIGATE_S3_ADDRESSING_STYLE: {{ .Values.config.s3AddressingStyle | quote }}
+  OMNIGATE_LOG_ARCHIVE_ON_CLEANUP: {{ .Values.config.logArchiveOnCleanup | quote }}
+  OMNIGATE_CAPTURE_FULL_RESPONSE: {{ .Values.config.captureFullResponse | quote }}
+  OMNIGATE_RUNTIME_LOG_FORMAT: {{ .Values.config.runtimeLogFormat | quote }}
+  OMNIGATE_TRUSTED_PROXIES: {{ .Values.config.trustedProxies | quote }}

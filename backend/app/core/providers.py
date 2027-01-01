@@ -108,14 +108,23 @@ class BaseProviderAdapter:
         new_path = (parts.path or "").rstrip("/") + endpoint
         return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
 
-    def chat_endpoint(self, provider: Provider) -> str:
+    def chat_endpoint(self, provider: Provider, upstream_model: str = "", *, stream: bool = False) -> str:
         return self._append_endpoint(provider.base_url, "/chat/completions")
 
     def models_endpoint(self, provider: Provider) -> str:
         return self._append_endpoint(provider.base_url, "/models")
 
-    def embeddings_endpoint(self, provider: Provider) -> str:
+    def embeddings_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._append_endpoint(provider.base_url, "/embeddings")
+
+    def images_endpoint(self, provider: Provider) -> str:
+        return self._append_endpoint(provider.base_url, "/images/generations")
+
+    def audio_speech_endpoint(self, provider: Provider) -> str:
+        return self._append_endpoint(provider.base_url, "/audio/speech")
+
+    def audio_transcriptions_endpoint(self, provider: Provider) -> str:
+        return self._append_endpoint(provider.base_url, "/audio/transcriptions")
 
     def is_mock_mode(self, provider: Provider) -> bool:
         return provider.adapter_type == "mock"
@@ -288,6 +297,110 @@ class CustomOpenAIAdapter(BaseProviderAdapter):
     )
 
 
+class AzureOpenAIAdapter(BaseProviderAdapter):
+    """Microsoft Azure OpenAI Service 适配器（api-key Header + /openai/deployments/{deployment} 路径）"""
+
+    preset = ProviderPreset(
+        adapter_type="azure_openai",
+        label="Azure OpenAI",
+        default_base_url="https://your-resource.openai.azure.com",
+        requires_api_key=True,
+        suggested_models=["gpt-4o", "gpt-4o-mini", "text-embedding-3-small"],
+        default_price_in=18.0,
+        default_price_out=72.0,
+        description="微软 Azure OpenAI 托管服务（upstream_model 填 Deployment 名称，Base URL 可附带 ?api-version=2024-10-21）",
+    )
+
+    def build_headers(self, provider: Provider, api_key_str: str) -> dict[str, str]:
+        headers = super().build_headers(provider, "")
+        if api_key_str and api_key_str.strip():
+            headers["api-key"] = api_key_str.strip()
+        return headers
+
+    def _azure_deployment_url(self, provider: Provider, upstream_model: str, suffix: str) -> str:
+        from urllib.parse import parse_qsl, quote, urlencode
+
+        base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        q_pairs = dict(parse_qsl(parts.query))
+        q_pairs.setdefault("api-version", "2024-10-21")
+        dep = quote((upstream_model or "default").strip(), safe="")
+        base_path = (parts.path or "").rstrip("/")
+        if "/openai/deployments/" in base_path:
+            new_path = base_path + suffix
+        else:
+            new_path = f"{base_path}/openai/deployments/{dep}{suffix}"
+        return urlunsplit((parts.scheme, parts.netloc, new_path, urlencode(q_pairs), ""))
+
+    def chat_endpoint(self, provider: Provider, upstream_model: str = "", *, stream: bool = False) -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/chat/completions")
+
+    def embeddings_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/embeddings")
+
+
+class GeminiAdapter(BaseProviderAdapter):
+    """Google Gemini 原生 REST API 适配器（x-goog-api-key + :generateContent / :streamGenerateContent）"""
+
+    preset = ProviderPreset(
+        adapter_type="gemini",
+        label="Google Gemini (原生)",
+        default_base_url="https://generativelanguage.googleapis.com/v1beta",
+        requires_api_key=True,
+        suggested_models=["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+        default_price_in=1.0,
+        default_price_out=4.0,
+        description="Google AI Studio / Gemini 原生协议（自动完成 OpenAI ↔ Gemini 双向消息与工具调用转换）",
+    )
+
+    def build_headers(self, provider: Provider, api_key_str: str) -> dict[str, str]:
+        headers = super().build_headers(provider, "")
+        if api_key_str and api_key_str.strip():
+            headers["x-goog-api-key"] = api_key_str.strip()
+        return headers
+
+    def chat_endpoint(self, provider: Provider, upstream_model: str = "", *, stream: bool = False) -> str:
+        from urllib.parse import quote
+
+        model_id = (upstream_model or "gemini-2.5-flash").strip()
+        if model_id.startswith("models/"):
+            model_id = model_id[len("models/") :]
+        base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        action = "streamGenerateContent" if stream else "generateContent"
+        new_path = f"{(parts.path or '').rstrip('/')}/models/{quote(model_id, safe='-_.')}:{action}"
+        query = "alt=sse" if stream else parts.query
+        return urlunsplit((parts.scheme, parts.netloc, new_path, query, ""))
+
+
+class AwsBedrockAdapter(BaseProviderAdapter):
+    """AWS Bedrock Converse API 零 SDK 原生适配器（纯异步 SigV4 签名，Key 格式 AK:SK 或 AK:SK:region）"""
+
+    preset = ProviderPreset(
+        adapter_type="aws_bedrock",
+        label="AWS Bedrock (Converse)",
+        default_base_url="https://bedrock-runtime.us-east-1.amazonaws.com",
+        requires_api_key=True,
+        suggested_models=[
+            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "amazon.nova-pro-v1:0",
+            "meta.llama3-3-70b-instruct-v1:0",
+        ],
+        default_price_in=20.0,
+        default_price_out=100.0,
+        description="AWS Bedrock Converse 原生接口（API Key 按 ACCESS_KEY:SECRET_KEY[:region] 填写，自动 SigV4 签名）",
+    )
+
+    def chat_endpoint(self, provider: Provider, upstream_model: str = "", *, stream: bool = False) -> str:
+        from urllib.parse import quote
+
+        base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        mid = quote((upstream_model or "amazon.nova-pro-v1:0").strip(), safe="-_.")
+        new_path = f"{(parts.path or '').rstrip('/')}/model/{mid}/converse"
+        return urlunsplit((parts.scheme, parts.netloc, new_path, "", ""))
+
+
 class MockProviderAdapter(BaseProviderAdapter):
     preset = ProviderPreset(
         adapter_type="mock",
@@ -322,6 +435,9 @@ for _adapter in [
     ZhipuAdapter(),
     MoonshotAdapter(),
     VolcengineAdapter(),
+    AzureOpenAIAdapter(),
+    GeminiAdapter(),
+    AwsBedrockAdapter(),
     OllamaAdapter(),
     CustomOpenAIAdapter(),
     MockProviderAdapter(),
