@@ -10,7 +10,19 @@
 
 **OmniGate** is an open-source, MIT-licensed, pluggable **Enterprise AI Model Proxy Gateway** built with Python 3.13, FastAPI, SQLAlchemy 2.0 Async, Vue 3, TypeScript, and Tailwind CSS v4.
 
-It unifies **OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/batches`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`)**, **Anthropic (`/v1/messages`)**, and **Google Gemini (`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`)** protocols behind a single zero-trust, FinOps-aware, horizontally scalable gateway — complete with a built-in full-featured admin console and **zero enterprise paywalls**.
+It unifies **OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/batches`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/realtime` WebSocket)**, **Anthropic (`/v1/messages`)**, and **Google Gemini (`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`)** protocols behind a single zero-trust, FinOps-aware, horizontally scalable gateway — complete with a built-in full-featured admin console and **zero enterprise paywalls**.
+
+---
+
+## System Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-en-light.svg" />
+    <img alt="OmniGate System Architecture" src="docs/architecture-en-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 

@@ -16,25 +16,13 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    Client["AI Agent / 业务应用\n(OpenAI SDK / Claude Code / cURL)"] -->|"Bearer App Key / x-api-key\n/v1/chat/completions | /v1/messages | /v1/embeddings"| Entry["FastAPI 统一代理网关\n(X-Request-Id / 耗时观测)"]
-    Entry --> P10["P10 应用鉴权与周期预算\n日/月自动重置 + 并发预占 + 模型白名单"]
-    P10 --> P20["P20 滑动窗口限流\n模型级 RPM / TPM (Memory / Redis Lua)"]
-    P20 --> P25["P25/P28 安全护栏\n防提示词注入 + 热加载扩展合规插件"]
-    P25 --> P29["P29/P30 Prompt Hub & PII 脱敏\n变量模板注入 + 流式跨分片脱敏还原"]
-    P29 --> P35["P35 智能路由\nauto-route 复杂度分级调度"]
-    P35 --> P40["P40 精确 / 语义缓存\nJaccard 语义命中短路 ¥0"]
-    P40 --> P50["P50 主备 Key 路由与熔断\n429/5xx 无缝切备 Key"]
-    P50 --> Upstream["上游模型供应商\n阿里云百炼 / DeepSeek / 智谱 / Kimi / 火山 / Ollama / 自定义"]
-    Upstream --> P90["P90 多维计费与审计\n高低峰折扣 / 缓存价 / 免费额度 / Webhook 告警"]
-    P90 --> Client
-
-    AdminUI["Vue 3 控制台\n(亮/暗双主题 · 动态菜单 · 权限中心)"] --> AdminAPI["/api/* 管理接口\n(JWT + jti 登出吊销 · 脱敏配置迁移)"]
-    AdminAPI --> DB[("SQLite WAL / SQLAlchemy\nFernet 密文密钥存储")]
-    AdminAPI --> ExtDir["plugins_ext/*.py\n在线 IDE + AST 校验热重载"]
-    Entry --> Obs["/metrics (Prometheus)\n/health & /health/ready (K8s 探针)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/architecture-zh-light.svg" />
+    <img alt="OmniGate 系统架构全景" src="docs/architecture-zh-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 
@@ -42,9 +30,9 @@ flowchart LR
 
 | 领域 | 核心功能 |
 | --- | --- |
-| **多协议与多模态代理** | 原生兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`、`/v1/batches`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`）、Anthropic（`/v1/messages`）与 **Google Gemini 原生协议（`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`）**；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content`。 |
+| **多协议与多模态代理** | 原生兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`、`/v1/batches`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`、**`/v1/realtime` WebSocket 实时语音**）、Anthropic（`/v1/messages`）与 **Google Gemini 原生协议（`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`）**；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content`。 |
 | **供应商与容灾熔断** | 内置 **Azure OpenAI**、**Google Gemini（原生）**、**AWS Bedrock（Converse 纯异步 SigV4）**、阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及自定义 OpenAI 兼容供应商；支持多 API Key 主备优先级队列、三态熔断器、一键主动健康巡检矩阵、上游模型探测与批量导入、自适应 EWMA 路由与可视化条件降级链。 |
-| **模型计费与灰度分流** | 独立全页式模型编辑器，支持**同名模型多通道灰度加权分流（Canary Routing）**、输入/输出/缓存命中/显式缓存创建多维单价、常规折扣、免费额度池、按星期+多时段高低峰分时计费，内置实时费用试算器。 |
+| **多模态精准计费与灰度分流** | 独立全页式模型编辑器，支持**同名模型多通道灰度加权分流（Canary Routing）**、输入/输出/缓存命中/显式缓存创建多维单价、常规折扣、免费额度池、按星期+多时段高低峰分时计费；内置**可插拔多模态精准计费引擎**（按张 / 按万字 / 按分钟 / 按次 / 分档单价矩阵 / 声明式提取 + AST 安全公式 / Realtime WS 周期增量计费 / 外部 Python 计费插件），可视化表单配置并支持实时在线试算验证。 |
 | **策略中心与双向护栏** | 内置 **15 个可编排策略插件**（鉴权与并发/IP 校验、终端用户配额、费用异常熔断、Agent 死循环保护、RPM/TPM 限流、**上下文窗口裁剪 `context_guard`**、防提示词注入、Prompt Hub、PII 脱敏、智能路由、精确/语义缓存、主备与灰度路由、**输出安全护栏 `output_guard`**、多维计费），支持在线插件源码编辑器热重载、**动态错误码手册**与 **¥0 成本仿真演练 (`Dry-Run`)**。 |
 | **应用管理与 FinOps** | App Key 创建/重置仅展示一次；支持「全部/白名单」模型授权及单模型 RPM/TPM 覆盖；支持**总限额/日/月周期预算**、**应用级最大并发数保护**、**密钥有效期与 CIDR IP 白名单**、**所属部门（FinOps 成本中心）**与 `X-OmniGate-User` / `X-OmniGate-Trace-Id` 归因透传。 |
 | **Apifox 调试台 / Arena / Eval** | 支持流式/非流式切换、停止中断、深度思考折叠区、`tool_calls` 卡片、实时插件链路透视；支持 **Model Arena 多模型流式对比** 与 **批量评测集（Prompt Eval Runner）**（支持关键词断言、通过率汇总与报告 CSV 导出）。 |
@@ -174,7 +162,7 @@ cd backend
 pytest -v
 ```
 
-当前覆盖 **70+ 组端到端集成与单元测试**，全面验证：
+当前覆盖 **98 组端到端集成与单元测试**，全面验证：
 - 多供应商、主备 Key 容灾熔断、**灰度加权分流（Canary Routing）**、主动健康巡检与批量导入模型
 - 多维高低峰计费、免费额度池、日/月周期预算自动清零与 **FinOps 部门成本中心归因**
 - 隐私脱敏、防提示词注入、**输出安全护栏（跨分片密钥/敏感词打码）**、**上下文窗口裁剪/拦截**与精确/语义缓存
