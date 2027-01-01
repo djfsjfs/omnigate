@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
-from sqlalchemy import event, text
+from sqlalchemy import event, inspect as sa_inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -10,7 +10,11 @@ from app.db.models import Base
 
 _is_sqlite = settings.omnigate_database_url.startswith("sqlite")
 _connect_args = {"timeout": 15} if _is_sqlite else {}
-_engine_kwargs = {"connect_args": _connect_args} if _is_sqlite else {"pool_pre_ping": True}
+_engine_kwargs: dict[str, object] = (
+    {"connect_args": _connect_args}
+    if _is_sqlite
+    else {"pool_pre_ping": True, "pool_size": 10, "max_overflow": 20}
+)
 engine = create_async_engine(settings.omnigate_database_url, echo=False, future=True, **_engine_kwargs)
 
 if _is_sqlite:
@@ -245,6 +249,14 @@ async def init_db() -> None:
                     await conn.execute(
                         text("ALTER TABLE batch_jobs ADD COLUMN results_uri VARCHAR(512) DEFAULT ''")
                     )
+                if "worker_id" not in bj_cols:
+                    await conn.execute(
+                        text("ALTER TABLE batch_jobs ADD COLUMN worker_id VARCHAR(80) DEFAULT ''")
+                    )
+                if "heartbeat_at" not in bj_cols:
+                    await conn.execute(
+                        text("ALTER TABLE batch_jobs ADD COLUMN heartbeat_at DATETIME")
+                    )
 
             au_cols_res = await conn.execute(text("PRAGMA table_info(admin_users)"))
             au_cols = {row[1] for row in au_cols_res.fetchall()}
@@ -299,6 +311,40 @@ async def init_db() -> None:
                     "WHERE code = 'dir_observability' AND sort_order = 40 AND is_system = 1"
                 )
             )
+        else:
+            # Dialect-agnostic incremental column sync for PostgreSQL / MySQL upgrades
+            def _migrate_non_sqlite(sync_conn) -> None:
+                insp = sa_inspect(sync_conn)
+                dialect = sync_conn.dialect.name.lower()
+                dt_type = "TIMESTAMP WITH TIME ZONE" if "postgres" in dialect else "DATETIME"
+                table_additions: dict[str, list[tuple[str, str]]] = {
+                    "audit_logs": [
+                        ("payload_uri", "VARCHAR(512) DEFAULT ''"),
+                        ("trace_ref", "VARCHAR(255) DEFAULT ''"),
+                    ],
+                    "quality_eval_records": [
+                        ("detail_ref", "VARCHAR(255) DEFAULT ''"),
+                    ],
+                    "shadow_compare_records": [
+                        ("detail_ref", "VARCHAR(255) DEFAULT ''"),
+                    ],
+                    "batch_jobs": [
+                        ("input_uri", "VARCHAR(512) DEFAULT ''"),
+                        ("results_uri", "VARCHAR(512) DEFAULT ''"),
+                        ("worker_id", "VARCHAR(80) DEFAULT ''"),
+                        ("heartbeat_at", dt_type),
+                    ],
+                }
+                existing_tables = set(insp.get_table_names())
+                for tbl, cols in table_additions.items():
+                    if tbl not in existing_tables:
+                        continue
+                    existing_cols = {c["name"] for c in insp.get_columns(tbl)}
+                    for col_name, col_ddl in cols:
+                        if col_name not in existing_cols:
+                            sync_conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}"))
+
+            await conn.run_sync(_migrate_non_sqlite)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

@@ -90,8 +90,53 @@ class CircuitBreakerRegistry:
         st.half_open_probe_started_at = 0.0
         st.half_open_probe_token = ""
 
+    def _broadcast_state(self, channel_name: str, action: str, *, cooldown_sec: float = 0.0) -> None:
+        import asyncio
+        from app.core.cluster import cluster_manager
+
+        if not cluster_manager.is_distributed:
+            return
+        try:
+            asyncio.get_running_loop().create_task(
+                cluster_manager.broadcast_reload(
+                    "circuit_breaker",
+                    {"channel": channel_name, "action": action, "cooldown_sec": cooldown_sec},
+                )
+            )
+        except RuntimeError:
+            pass
+
+    def apply_cluster_event(self, payload: dict[str, object]) -> None:
+        channel = str(payload.get("channel") or "").strip()
+        action = str(payload.get("action") or "").strip()
+        if not channel or not action:
+            return
+        if action == "force_open":
+            st = self._get(channel)
+            st.manual_open = True
+            st.state = "OPEN"
+            st.opened_at = time.monotonic()
+            st.cooldown_override_sec = 0.0
+            st.half_open_probe_started_at = 0.0
+        elif action in {"force_close", "success"}:
+            st = self._get(channel)
+            st.manual_open = False
+            st.state = "CLOSED"
+            st.failure_count = 0
+            st.opened_at = 0.0
+            st.cooldown_override_sec = 0.0
+            st.half_open_probe_started_at = 0.0
+        elif action == "open":
+            st = self._get(channel)
+            cd = float(payload.get("cooldown_sec") or self.cooldown_seconds)
+            st.state = "OPEN"
+            st.opened_at = time.monotonic()
+            st.cooldown_override_sec = cd if cd > 0 else 0.0
+            st.half_open_probe_started_at = 0.0
+
     def record_success(self, channel_name: str) -> None:
         st = self._get(channel_name)
+        was_non_closed = st.state != "CLOSED" or st.failure_count > 0
         if not st.manual_open:
             st.state = "CLOSED"
             st.failure_count = 0
@@ -99,6 +144,8 @@ class CircuitBreakerRegistry:
             st.cooldown_override_sec = 0.0
             st.half_open_probe_started_at = 0.0
             st.half_open_probe_token = ""
+            if was_non_closed:
+                self._broadcast_state(channel_name, "success")
 
     def record_failure(
         self,
@@ -125,6 +172,7 @@ class CircuitBreakerRegistry:
             st.state = "OPEN"
             st.opened_at = now
             st.cooldown_override_sec = max(1.0, new_deadline - now)
+            self._broadcast_state(channel_name, "open", cooldown_sec=st.cooldown_override_sec)
             return st.state
 
         if st.failure_count >= threshold or st.state == "HALF_OPEN":
@@ -133,6 +181,7 @@ class CircuitBreakerRegistry:
             st.opened_at = now
             rem = new_deadline - now
             st.cooldown_override_sec = rem if rem > float(self.cooldown_seconds) + 0.01 else 0.0
+            self._broadcast_state(channel_name, "open", cooldown_sec=st.cooldown_override_sec or float(self.cooldown_seconds))
         return st.state
 
     def force_open(self, channel_name: str) -> None:
@@ -142,6 +191,7 @@ class CircuitBreakerRegistry:
         st.opened_at = time.monotonic()
         st.cooldown_override_sec = 0.0
         st.half_open_probe_started_at = 0.0
+        self._broadcast_state(channel_name, "force_open")
 
     def force_close(self, channel_name: str) -> None:
         st = self._get(channel_name)
@@ -151,6 +201,7 @@ class CircuitBreakerRegistry:
         st.opened_at = 0.0
         st.cooldown_override_sec = 0.0
         st.half_open_probe_started_at = 0.0
+        self._broadcast_state(channel_name, "force_close")
 
     def remove(self, channel_name: str) -> None:
         self._states.pop(channel_name, None)

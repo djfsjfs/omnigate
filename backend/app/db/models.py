@@ -600,6 +600,8 @@ class BatchJob(Base):
     results_json: Mapped[str] = mapped_column(Text, default="[]")
     input_uri: Mapped[str] = mapped_column(String(512), default="")
     results_uri: Mapped[str] = mapped_column(String(512), default="")
+    worker_id: Mapped[str] = mapped_column(String(80), default="")
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     error_message: Mapped[str] = mapped_column(String(512), default="")
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
@@ -617,3 +619,14 @@ class ConfigSnapshot(Base):
     change_summary: Mapped[str] = mapped_column(String(255), default="")
     bundle_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class ExternalPluginSource(Base):
+    """外部热插拔插件源码持久化表（用于多节点集群同步 plugins_ext/*.py）"""
+
+    __tablename__ = "external_plugin_sources"
+
+    filename: Mapped[str] = mapped_column(String(120), primary_key=True)
+    code: Mapped[str] = mapped_column(Text, default="")
+    updated_by: Mapped[str] = mapped_column(String(64), default="admin")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)

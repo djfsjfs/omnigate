@@ -15,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OMNIGATE_DATABASE_URL="sqlite+aiosqlite:////app/data/omnigate.db"
 
 COPY backend/pyproject.toml ./
-RUN pip install --no-cache-dir ".[redis]"
+RUN pip install --no-cache-dir ".[cluster]"
 
 COPY backend/ ./
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist

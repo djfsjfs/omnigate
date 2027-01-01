@@ -188,6 +188,26 @@ def revoke_admin_token(token: str) -> bool:
     return False
 
 
+async def revoke_admin_token_async(token: str) -> bool:
+    """Revoke an admin JWT locally and across all cluster nodes when distributed."""
+    try:
+        payload = verify_admin_token(token)
+    except HTTPException:
+        return False
+    jti = str(payload.get("jti") or "").strip()
+    now = int(time.time())
+    exp = int(payload.get("exp") or (now + 3600))
+    if not jti:
+        return False
+    _prune_revoked_jtis(now)
+    _REVOKED_JTIS[jti] = exp
+    from app.core.cluster import cluster_manager
+
+    if cluster_manager.is_distributed:
+        await cluster_manager.set_flag(f"jwt_revoked:{jti}", ttl_seconds=max(10, exp - now))
+    return True
+
+
 def create_admin_token(username: str, role: str = "super_admin", token_version: int = 1) -> tuple[str, int]:
     now = int(time.time())
     expires_in = max(300, int(settings.omnigate_jwt_expire_hours) * 3600)
@@ -416,6 +436,12 @@ async def get_current_principal(
         raise HTTPException(status_code=401, detail="需要管理员登录后才能访问控制台接口")
     token = authorization[7:].strip()
     payload = verify_admin_token(token)
+    jti = str(payload.get("jti") or "").strip()
+    if jti:
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed and await cluster_manager.has_flag(f"jwt_revoked:{jti}"):
+            raise HTTPException(status_code=401, detail="管理员登录已失效，请重新登录")
     username = str(payload.get("sub") or "")
     token_role = str(payload.get("role") or "")
     is_env_root = bool(username) and username == settings.omnigate_admin_user
@@ -738,6 +764,56 @@ class LoginRateLimiter:
     def reset_all(self) -> None:
         self._failures.clear()
         self._lockouts.clear()
+
+    async def check_allowed_async(self, key: str, *, max_attempts: int | None = None) -> tuple[bool, int]:
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                if await cluster_manager.has_flag(f"login_lock:{key}"):
+                    return False, self.window_seconds
+                limit = max_attempts if max_attempts is not None else self.max_attempts
+                cnt = await cluster_manager.sliding_window_count(
+                    f"login_fail:{key}",
+                    window_seconds=self.window_seconds,
+                )
+                if cnt >= limit:
+                    return False, self.window_seconds
+                return True, 0
+            except Exception:
+                pass
+        return self.check_allowed(key, max_attempts=max_attempts)
+
+    async def record_failure_async(self, key: str, *, max_attempts: int | None = None) -> int:
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                limit = max_attempts if max_attempts is not None else self.max_attempts
+                cnt = await cluster_manager.sliding_window_hit(
+                    f"login_fail:{key}",
+                    window_seconds=self.window_seconds,
+                    member_id=secrets.token_hex(8),
+                )
+                if cnt >= limit:
+                    over = cnt - limit
+                    lock_sec = min(1800, self.window_seconds * (2 ** min(over, 3)))
+                    await cluster_manager.set_flag(f"login_lock:{key}", ttl_seconds=lock_sec)
+                return cnt
+            except Exception:
+                pass
+        return self.record_failure(key, max_attempts=max_attempts)
+
+    async def clear_async(self, key: str) -> None:
+        self.clear(key)
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                await cluster_manager.sliding_window_clear(f"login_fail:{key}")
+                await cluster_manager.delete_flag(f"login_lock:{key}")
+            except Exception:
+                pass
 
 
 login_rate_limiter = LoginRateLimiter()

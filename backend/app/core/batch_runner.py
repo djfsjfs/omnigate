@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.core.cluster import cluster_manager
 from app.core.log_storage import log_storage
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.pricing import is_model_in_off_peak
@@ -101,6 +103,35 @@ class BatchJobRunner:
                     resumed += 1
         return resumed
 
+    async def reap_stale_leased_jobs(self, *, own_node_only: bool = False) -> int:
+        """Recover crashed/orphaned running BatchJobs without killing active jobs on peer cluster nodes."""
+        lease_timeout = max(30, int(settings.omnigate_batch_lease_timeout_sec or 120))
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=lease_timeout)
+        stale_clauses = [
+            BatchJob.heartbeat_at.is_(None),
+            BatchJob.heartbeat_at < cutoff,
+        ]
+        if own_node_only:
+            stale_clauses.extend(
+                [
+                    BatchJob.worker_id == "",
+                    BatchJob.worker_id == cluster_manager.node_id,
+                ]
+            )
+        async with AsyncSessionLocal() as db:
+            res = await db.execute(
+                update(BatchJob)
+                .where(BatchJob.status == "running", or_(*stale_clauses))
+                .values(
+                    status="failed",
+                    error_message="执行节点重启或租约心跳超时导致任务中断，请重新提交批量任务",
+                    finished_at=now,
+                )
+            )
+            await db.commit()
+            return int(res.rowcount or 0)
+
     async def run_job(self, batch_id: str) -> dict[str, Any]:
         if batch_id in self._active_jobs:
             return {"ok": False, "error": "already_running"}
@@ -156,11 +187,18 @@ class BatchJobRunner:
                 await db.commit()
                 return {"ok": False, "status": "failed"}
 
-            # Atomically claim the job so concurrent /run-now or scheduler calls never double-execute/double-bill
+            # Atomically claim the job with worker lease so multi-node deployments never double-run or kill peers
+            now_utc = datetime.now(timezone.utc)
             claim = await db.execute(
                 update(BatchJob)
                 .where(BatchJob.batch_id == batch_id, BatchJob.status.in_(["queued", "paused_peak", "failed"]))
-                .values(status="running", error_message="", total_items=len(items))
+                .values(
+                    status="running",
+                    error_message="",
+                    total_items=len(items),
+                    worker_id=cluster_manager.node_id,
+                    heartbeat_at=now_utc,
+                )
             )
             await db.commit()
             if (claim.rowcount or 0) != 1:
@@ -270,6 +308,26 @@ class BatchJobRunner:
                     finally:
                         auth_quota_plugin.release_for_ctx(ctx)
 
+        hb_stop = asyncio.Event()
+
+        async def _heartbeat_loop() -> None:
+            while not hb_stop.is_set():
+                try:
+                    await asyncio.wait_for(hb_stop.wait(), timeout=20.0)
+                    break
+                except asyncio.TimeoutError:
+                    try:
+                        async with AsyncSessionLocal() as hb_db:
+                            await hb_db.execute(
+                                update(BatchJob)
+                                .where(BatchJob.batch_id == batch_id, BatchJob.status == "running")
+                                .values(heartbeat_at=datetime.now(timezone.utc))
+                            )
+                            await hb_db.commit()
+                    except Exception:
+                        pass
+
+        hb_task = asyncio.create_task(_heartbeat_loop())
         try:
             await asyncio.gather(*[_run_one(i, it) for i, it in enumerate(items)])
 
@@ -293,6 +351,12 @@ class BatchJobRunner:
                     job.finished_at = datetime.now(timezone.utc)
                     await db.commit()
         finally:
+            hb_stop.set()
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
             self._cancelled.discard(batch_id)
         return {"ok": True, "completed": completed, "failed": failed}
 

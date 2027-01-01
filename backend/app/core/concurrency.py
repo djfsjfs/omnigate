@@ -58,5 +58,43 @@ class ConcurrencyLimiter:
     def reset(self) -> None:
         self._active.clear()
 
+    async def acquire_async(self, app_id: int, request_id: str, max_concurrency: int) -> tuple[bool, int]:
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                return await cluster_manager.acquire_concurrency_slot(
+                    f"app:{int(app_id)}",
+                    request_id,
+                    max_concurrency=int(max_concurrency),
+                    stale_ttl_seconds=int(self.stale_ttl_seconds),
+                )
+            except Exception:
+                pass
+        return self.acquire(app_id, request_id, max_concurrency)
+
+    async def release_async(self, app_id: int, request_id: str) -> None:
+        self.release(app_id, request_id)
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                await cluster_manager.release_concurrency_slot(f"app:{int(app_id)}", request_id)
+            except Exception:
+                pass
+
+    async def get_active_async(self, app_id: int) -> int:
+        from app.core.cluster import cluster_manager
+
+        if cluster_manager.is_distributed:
+            try:
+                return await cluster_manager.get_concurrency_count(
+                    f"app:{int(app_id)}",
+                    stale_ttl_seconds=int(self.stale_ttl_seconds),
+                )
+            except Exception:
+                pass
+        return self.get_active(app_id)
+
 
 concurrency_limiter = ConcurrencyLimiter()

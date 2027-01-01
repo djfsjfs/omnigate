@@ -1027,6 +1027,9 @@ async def update_otel_settings(
     if body.endpoint.strip():
         await validate_upstream_base_url_async(body.endpoint.strip())
     saved = await otel_exporter.save_config(db, body.model_dump())
+    from app.core.cluster import cluster_manager
+
+    await cluster_manager.broadcast_reload("otel")
     await _audit(
         db,
         actor=principal,
@@ -1076,6 +1079,9 @@ async def update_quality_eval_settings(
 ) -> dict[str, Any]:
     _require_global_scope(principal, "修改线上质量抽检配置")
     saved = await quality_judge.save_config(db, body.model_dump())
+    from app.core.cluster import cluster_manager
+
+    await cluster_manager.broadcast_reload("quality")
     await _audit(
         db,
         actor=principal,

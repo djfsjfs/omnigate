@@ -620,6 +620,9 @@ async def update_replay_capture_settings(
 ) -> dict[str, Any]:
     _require_global_scope(principal, "修改全局日志重放脱敏配置")
     saved = await replay_capture.save_config(db, body.model_dump())
+    from app.core.cluster import cluster_manager
+
+    await cluster_manager.broadcast_reload("replay")
     await _audit(db, principal, action="replay_capture.update", resource_type="system_setting", resource_name="replay_capture_config", detail=saved, request=request)
     return {"config": saved}
 
@@ -833,6 +836,9 @@ async def cancel_batch_job(
         raise HTTPException(status_code=409, detail=f"批量任务已处于终态 ({job.status})，无需取消")
     if batch_runner.is_running(batch_id):
         batch_runner.mark_cancelled(batch_id)
+    from app.core.cluster import cluster_manager
+
+    await cluster_manager.broadcast_reload("batch_cancel", {"batch_id": batch_id})
     if job.status in {"queued", "paused_peak", "running"}:
         job.status = "cancelled"
         job.finished_at = datetime.now(timezone.utc)
@@ -873,6 +879,9 @@ async def delete_batch_job(
     await _require_batch_access(db, principal, job)
     if batch_runner.is_running(batch_id):
         batch_runner.mark_cancelled(batch_id)
+    from app.core.cluster import cluster_manager
+
+    await cluster_manager.broadcast_reload("batch_cancel", {"batch_id": batch_id})
     await log_storage.delete_batch_blobs(job)
     await db.delete(job)
     await db.commit()

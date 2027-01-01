@@ -544,15 +544,24 @@ async def check_and_dispatch_model_sunsets(
 
 async def run_sunset_scheduler_loop(stop_event: asyncio.Event) -> None:
     from app.core.batch_runner import batch_runner
+    from app.core.cluster import cluster_manager
     from app.core.finops_reports import check_and_dispatch_finops_reports
 
     interval = max(10, int(settings.omnigate_sunset_poll_seconds or 60))
     while not stop_event.is_set():
         try:
-            async with AsyncSessionLocal() as db:
-                await check_and_dispatch_model_sunsets(db)
-                await check_and_dispatch_finops_reports(db)
-            await batch_runner.resume_paused_peak_jobs()
+            should_run = True
+            if cluster_manager.is_distributed:
+                # Distributed leader lock: only one node runs scheduled scans per interval
+                lock_ttl = max(8000, (interval - 2) * 1000)
+                tok = await cluster_manager.acquire_lock("scheduler:sunset_finops", ttl_ms=lock_ttl)
+                should_run = tok is not None
+            if should_run:
+                async with AsyncSessionLocal() as db:
+                    await check_and_dispatch_model_sunsets(db)
+                    await check_and_dispatch_finops_reports(db)
+                await batch_runner.resume_paused_peak_jobs()
+                await batch_runner.reap_stale_leased_jobs()
         except Exception as exc:
             logger.warning("[OmniGate SunsetScheduler] poll error: %s", exc)
         try:

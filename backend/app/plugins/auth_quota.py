@@ -237,7 +237,57 @@ class AuthQuotaPlugin(BasePlugin):
         ctx.reserved_budget_cny = 0.0
 
     def release_for_ctx(self, ctx: PluginContext) -> None:
+        key_id = ctx.extra_params.get("_reserved_key_id")
+        dept_name = str(ctx.extra_params.get("_reserved_dept") or "").strip()
+        had_dist_conc = bool(ctx.extra_params.pop("_dist_concurrency_acquired", False))
+        had_dist_app_bud = bool(ctx.extra_params.pop("_dist_app_budget_reserved", False))
+        had_dist_dept_bud = bool(ctx.extra_params.pop("_dist_dept_budget_reserved", False))
         self._release_reservation(ctx)
+        if had_dist_conc or had_dist_app_bud or had_dist_dept_bud:
+            import asyncio
+            from app.core.cluster import cluster_manager
+
+            async def _cleanup_dist() -> None:
+                if had_dist_conc and key_id is not None:
+                    await concurrency_limiter.release_async(int(key_id), ctx.request_id)
+                if had_dist_app_bud and key_id is not None:
+                    try:
+                        await cluster_manager.release_budget_amount(f"app:{int(key_id)}", ctx.request_id)
+                    except Exception:
+                        pass
+                if had_dist_dept_bud and dept_name:
+                    try:
+                        await cluster_manager.release_budget_amount(f"dept:{dept_name}", ctx.request_id)
+                    except Exception:
+                        pass
+
+            try:
+                asyncio.get_running_loop().create_task(_cleanup_dist())
+            except RuntimeError:
+                pass
+
+    async def _release_reservation_async(self, ctx: PluginContext) -> None:
+        key_id = ctx.extra_params.get("_reserved_key_id")
+        dept_name = str(ctx.extra_params.get("_reserved_dept") or "").strip()
+        had_dist_conc = bool(ctx.extra_params.pop("_dist_concurrency_acquired", False))
+        had_dist_app_bud = bool(ctx.extra_params.pop("_dist_app_budget_reserved", False))
+        had_dist_dept_bud = bool(ctx.extra_params.pop("_dist_dept_budget_reserved", False))
+        self._release_reservation(ctx)
+        if had_dist_conc or had_dist_app_bud or had_dist_dept_bud:
+            from app.core.cluster import cluster_manager
+
+            if had_dist_conc and key_id is not None:
+                await concurrency_limiter.release_async(int(key_id), ctx.request_id)
+            if had_dist_app_bud and key_id is not None:
+                try:
+                    await cluster_manager.release_budget_amount(f"app:{int(key_id)}", ctx.request_id)
+                except Exception:
+                    pass
+            if had_dist_dept_bud and dept_name:
+                try:
+                    await cluster_manager.release_budget_amount(f"dept:{dept_name}", ctx.request_id)
+                except Exception:
+                    pass
 
     async def before_request(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
         if not ctx.api_key:
@@ -385,8 +435,15 @@ class AuthQuotaPlugin(BasePlugin):
         downgrade_note = ""
         dept_pool: DepartmentBudget | None = None
         if not is_shadow:
-            # In-flight concurrency protection (#2)
-            ok_conc, cur_conc = concurrency_limiter.acquire(key_rec.id, ctx.request_id, max_conc)
+            from app.core.cluster import cluster_manager
+
+            # In-flight concurrency protection (#2) — automatically uses distributed backend when enabled
+            if cluster_manager.is_distributed:
+                ok_conc, cur_conc = await concurrency_limiter.acquire_async(key_rec.id, ctx.request_id, max_conc)
+                if ok_conc:
+                    ctx.extra_params["_dist_concurrency_acquired"] = True
+            else:
+                ok_conc, cur_conc = concurrency_limiter.acquire(key_rec.id, ctx.request_id, max_conc)
             if not ok_conc:
                 raise PluginBlockError(
                     429,
@@ -395,12 +452,19 @@ class AuthQuotaPlugin(BasePlugin):
                     self.name,
                 )
             ctx.concurrency_acquired = True
+            ctx.extra_params["_reserved_key_id"] = key_rec.id
 
-            inflight = self.get_inflight_reserved(key_rec.id)
+            if cluster_manager.is_distributed:
+                try:
+                    inflight = await cluster_manager.get_reserved_budget(f"app:{key_rec.id}")
+                except Exception:
+                    inflight = self.get_inflight_reserved(key_rec.id)
+            else:
+                inflight = self.get_inflight_reserved(key_rec.id)
             remaining = key_rec.budget_cny - key_rec.used_cny - inflight
             if config.get("check_budget", True):
                 if remaining <= 0:
-                    self._release_reservation(ctx)
+                    await self._release_reservation_async(ctx)
                     raise PluginBlockError(
                         402,
                         "budget_exceeded",
@@ -410,12 +474,30 @@ class AuthQuotaPlugin(BasePlugin):
                 min_reserve = max(0.0, float(config.get("min_reserve_cny", 0.0005) or 0.0))
                 if min_reserve > 0:
                     reserve_amt = min(remaining, min_reserve)
-                    self._inflight.setdefault(key_rec.id, {})[ctx.request_id] = reserve_amt
+                    if cluster_manager.is_distributed:
+                        ok_res, cur_res = await cluster_manager.reserve_budget_amount(
+                            f"app:{key_rec.id}",
+                            ctx.request_id,
+                            amount=reserve_amt,
+                            available_limit=max(0.0, key_rec.budget_cny - key_rec.used_cny),
+                        )
+                        if not ok_res:
+                            await self._release_reservation_async(ctx)
+                            raise PluginBlockError(
+                                402,
+                                "budget_exceeded",
+                                f"应用「{key_rec.name}」预算已被集群并发在途请求占满（已用 ¥{key_rec.used_cny:.4f} + 在途 ¥{cur_res:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
+                                self.name,
+                            )
+                        ctx.extra_params["_dist_app_budget_reserved"] = True
+                    else:
+                        self._inflight.setdefault(key_rec.id, {})[ctx.request_id] = reserve_amt
                     ctx.reserved_budget_cny = reserve_amt
 
                 # Department-level shared hard budget pool check (#5)
                 dept_name = (getattr(key_rec, "department", "") or "").strip()
                 if dept_name:
+                    ctx.extra_params["_reserved_dept"] = dept_name
                     dept_pool = (
                         await ctx.db.execute(
                             select(DepartmentBudget).where(
@@ -426,10 +508,16 @@ class AuthQuotaPlugin(BasePlugin):
                     ).scalar_one_or_none()
                     if dept_pool is not None:
                         await _atomic_reset_periodic_budget(ctx.db, DepartmentBudget, dept_pool)
-                        dept_inflight = self.get_dept_inflight_reserved(dept_name)
+                        if cluster_manager.is_distributed:
+                            try:
+                                dept_inflight = await cluster_manager.get_reserved_budget(f"dept:{dept_name}")
+                            except Exception:
+                                dept_inflight = self.get_dept_inflight_reserved(dept_name)
+                        else:
+                            dept_inflight = self.get_dept_inflight_reserved(dept_name)
                         dept_remaining = dept_pool.budget_cny - dept_pool.used_cny - dept_inflight
                         if dept_pool.budget_cny > 0 and dept_remaining <= 0:
-                            self._release_reservation(ctx)
+                            await self._release_reservation_async(ctx)
                             raise PluginBlockError(
                                 402,
                                 "department_budget_exceeded",
@@ -438,7 +526,24 @@ class AuthQuotaPlugin(BasePlugin):
                             )
                         if dept_pool.budget_cny > 0 and min_reserve > 0:
                             dept_reserve = min(dept_remaining, min_reserve)
-                            self._dept_inflight.setdefault(dept_name, {})[ctx.request_id] = dept_reserve
+                            if cluster_manager.is_distributed:
+                                ok_d, cur_d = await cluster_manager.reserve_budget_amount(
+                                    f"dept:{dept_name}",
+                                    ctx.request_id,
+                                    amount=dept_reserve,
+                                    available_limit=max(0.0, dept_pool.budget_cny - dept_pool.used_cny),
+                                )
+                                if not ok_d:
+                                    await self._release_reservation_async(ctx)
+                                    raise PluginBlockError(
+                                        402,
+                                        "department_budget_exceeded",
+                                        f"部门「{dept_name}」共享预算池已被集群在途请求占满（已用 ¥{dept_pool.used_cny:.4f} + 在途 ¥{cur_d:.4f} / 上限 ¥{dept_pool.budget_cny:.2f}）",
+                                        self.name,
+                                    )
+                                ctx.extra_params["_dist_dept_budget_reserved"] = True
+                            else:
+                                self._dept_inflight.setdefault(dept_name, {})[ctx.request_id] = dept_reserve
 
                 # R9 / B9: Budget soft-cap auto-downgrade (skip non-chat embeddings endpoints)
                 if "embeddings" not in ctx.tags and not ctx.extra_params.get("_skip_downgrade"):
@@ -477,9 +582,9 @@ class AuthQuotaPlugin(BasePlugin):
         return f"鉴权通过：{key_rec.name}（可用预算 ¥{max(0.0, remaining):.2f}{grant_note}{conc_note}{grace_note}{downgrade_note}）"
 
     async def after_response(self, ctx: PluginContext, config: dict[str, Any]) -> str | None:
-        self._release_reservation(ctx)
+        await self._release_reservation_async(ctx)
         return None
 
     async def on_error(self, ctx: PluginContext, error: Exception, config: dict[str, Any]) -> str | None:
-        self._release_reservation(ctx)
+        await self._release_reservation_async(ctx)
         return None

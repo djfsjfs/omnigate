@@ -157,18 +157,29 @@ class AlertDispatcher:
                     for sk, _ in sorted(self._last_sent.items(), key=lambda kv: kv[1])[:overflow]:
                         self._last_sent.pop(sk, None)
 
-            candidates: list[tuple[AlertWebhook, tuple[int, str], float | None]] = []
+            from app.core.cluster import cluster_manager
+
+            candidates: list[tuple[AlertWebhook, tuple[int, str], float | None, tuple[str, str] | None]] = []
             for hook in hooks:
                 if not self._matches_event(hook, event):
                     continue
                 cd = max(10, int(hook.cooldown_seconds or 300))
                 ckey = (hook.id, f"{event}:{dedupe_key}")
-                last = self._last_sent.get(ckey)
-                if last is not None and (now - last) < cd:
-                    continue
+                dist_lock: tuple[str, str] | None = None
+                if cluster_manager.is_distributed:
+                    lock_name = f"alert_cd:{hook.id}:{event}:{dedupe_key}"
+                    tok = await cluster_manager.acquire_lock(lock_name, ttl_ms=cd * 1000)
+                    if tok is None:
+                        continue
+                    dist_lock = (lock_name, tok)
+                else:
+                    last = self._last_sent.get(ckey)
+                    if last is not None and (now - last) < cd:
+                        continue
                 # Reserve cooldown slot BEFORE awaiting network I/O to prevent concurrent alert storms
+                prev_local = self._last_sent.get(ckey)
                 self._last_sent[ckey] = now
-                candidates.append((hook, ckey, last))
+                candidates.append((hook, ckey, prev_local, dist_lock))
 
             if not candidates:
                 return 0
@@ -177,20 +188,22 @@ class AlertDispatcher:
             results = await asyncio.gather(
                 *(
                     self.send_single(hook, event=event, severity=severity, title=title, detail=detail)
-                    for hook, _, _ in candidates
+                    for hook, _, _, _ in candidates
                 ),
                 return_exceptions=True,
             )
             sent_count = 0
             dirty = False
             ts_utc = datetime.now(timezone.utc)
-            for (hook, ckey, prev_ts), res in zip(candidates, results):
+            for (hook, ckey, prev_ts, dist_lock), res in zip(candidates, results):
                 if isinstance(res, Exception):
                     if self._last_sent.get(ckey) == now:
                         if prev_ts is not None:
                             self._last_sent[ckey] = prev_ts
                         else:
                             self._last_sent.pop(ckey, None)
+                    if dist_lock is not None:
+                        await cluster_manager.release_lock(dist_lock[0], dist_lock[1])
                     logger.warning("[OmniGate Alert] Webhook %s exception: %s", hook.name, res)
                     continue
                 ok, msg = res
@@ -204,6 +217,8 @@ class AlertDispatcher:
                             self._last_sent[ckey] = prev_ts
                         else:
                             self._last_sent.pop(ckey, None)
+                    if dist_lock is not None:
+                        await cluster_manager.release_lock(dist_lock[0], dist_lock[1])
                     logger.warning("[OmniGate Alert] Webhook %s failed: %s", hook.name, msg)
             if dirty:
                 await session.commit()

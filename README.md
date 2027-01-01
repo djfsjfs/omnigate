@@ -81,12 +81,20 @@ npm run build   # 构建后由 FastAPI 直接在 http://127.0.0.1:8080 提供服
 - 健康与就绪探针：http://127.0.0.1:8080/health 与 http://127.0.0.1:8080/health/ready
 - Prometheus 指标：http://127.0.0.1:8080/metrics
 
-### 方式二：Docker Compose 一键部署（含 Redis）
+### 方式二：Docker Compose 单节点部署（含 Redis）
 
 ```bash
 cp .env.example .env
 # 按需修改 .env 中的 OMNIGATE_ADMIN_PASSWORD 与 OMNIGATE_SECRET_KEY
 docker compose up -d --build
+```
+
+### 方式三：一键可插拔分布式集群部署（Nginx LB + 双副本 + PostgreSQL + Redis + MinIO）
+
+开发阶段默认零外部依赖（SQLite + 内存协调）；生产需要高可用多副本时**无需修改代码**，通过配置切换分布式组件即可自动激活全集群并发限流、预算预占、JWT 跨节点吊销、告警去重、定时任务选主与 Redis Pub/Sub 配置热同步：
+
+```bash
+docker compose -f docker-compose.cluster.yml up -d --build
 ```
 
 ---

@@ -106,3 +106,42 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
         "loaded": loaded,
         "errors": errors,
     }
+
+
+async def sync_external_plugins_from_db(
+    db: Any,
+    *,
+    deleted_filename: str = "",
+    custom_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Synchronize DB-persisted ExternalPluginSource rows to local plugins_ext/ and hot-reload (cluster-safe)."""
+    import re
+    from sqlalchemy import select
+    from app.db.models import ExternalPluginSource
+
+    safe_re = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}\.py$")
+    target_dir = resolve_plugins_dir(custom_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = target_dir.resolve()
+
+    if deleted_filename and safe_re.match(deleted_filename):
+        del_path = target_dir / deleted_filename
+        if del_path.exists() and not del_path.is_symlink() and del_path.resolve().parent == resolved_root:
+            try:
+                del_path.unlink()
+            except OSError:
+                pass
+
+    rows = (await db.execute(select(ExternalPluginSource))).scalars().all()
+    for row in rows:
+        fname = (row.filename or "").strip()
+        if not safe_re.match(fname) or not (row.code or "").strip():
+            continue
+        dest = target_dir / fname
+        if dest.is_symlink() or dest.resolve().parent != resolved_root:
+            continue
+        current = dest.read_text(encoding="utf-8") if dest.exists() else None
+        if current != row.code:
+            dest.write_text(row.code, encoding="utf-8")
+
+    return load_external_plugins(custom_dir)

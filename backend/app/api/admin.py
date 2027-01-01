@@ -23,6 +23,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
+from app.core.cluster import cluster_manager
 from app.core.concurrency import concurrency_limiter
 from app.core.config_snapshots import create_config_snapshot
 from app.core.log_storage import log_storage
@@ -63,6 +64,7 @@ from app.core.security import (
     require_super_admin,
     resolve_principal_from_username,
     revoke_admin_token,
+    revoke_admin_token_async,
     validate_upstream_base_url,
     validate_upstream_base_url_async,
     verify_admin_credentials,
@@ -193,14 +195,14 @@ async def admin_login(
     uname = body.username.strip()
     rate_key = f"{client_ip}:{uname.lower()}"
     ip_rate_key = f"ip:{client_ip}"
-    allowed, retry_after = login_rate_limiter.check_allowed(rate_key)
+    allowed, retry_after = await login_rate_limiter.check_allowed_async(rate_key)
     if not allowed:
         raise HTTPException(
             status_code=429,
             detail=f"该账号登录失败次数过多，已触发安全锁定，请在 {retry_after} 秒后重试",
             headers={"Retry-After": str(retry_after)},
         )
-    ip_allowed, ip_retry_after = login_rate_limiter.check_allowed(ip_rate_key, max_attempts=20)
+    ip_allowed, ip_retry_after = await login_rate_limiter.check_allowed_async(ip_rate_key, max_attempts=20)
     if not ip_allowed:
         raise HTTPException(
             status_code=429,
@@ -221,8 +223,8 @@ async def admin_login(
         is_env_root = True
 
     if role is None:
-        login_rate_limiter.record_failure(rate_key)
-        login_rate_limiter.record_failure(ip_rate_key, max_attempts=20)
+        await login_rate_limiter.record_failure_async(rate_key)
+        await login_rate_limiter.record_failure_async(ip_rate_key, max_attempts=20)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     # R3 / B3: Verify TOTP MFA (fail-closed on decrypt error + replay-protected step consumption)
@@ -237,15 +239,15 @@ async def admin_login(
                 headers={"X-OmniGate-MFA-Required": "true"},
             )
         if not verify_and_consume_totp_code(db_user.username, secret_plain, body.totp_code):
-            login_rate_limiter.record_failure(rate_key)
-            login_rate_limiter.record_failure(ip_rate_key, max_attempts=20)
+            await login_rate_limiter.record_failure_async(rate_key)
+            await login_rate_limiter.record_failure_async(ip_rate_key, max_attempts=20)
             raise HTTPException(status_code=401, detail="双因素认证 (TOTP) 验证码无效、已过期或已使用")
 
     if db_user is not None:
         db_user.last_login_at = datetime.now(timezone.utc)
         await db.commit()
 
-    login_rate_limiter.clear(rate_key)
+    await login_rate_limiter.clear_async(rate_key)
     principal = await resolve_principal_from_username(uname, role, db, is_env_root=is_env_root)
     cur_tv = int(getattr(db_user, "token_version", 1) or 1) if db_user is not None else 1
     token, expires_in = create_admin_token(uname, role=principal.role_code, token_version=cur_tv)
@@ -416,7 +418,7 @@ async def admin_logout(
             role = str(payload.get("role") or "")
         except HTTPException:
             pass
-        revoked = revoke_admin_token(token)
+        revoked = await revoke_admin_token_async(token)
     if revoked:
         await record_admin_audit(
             db,
@@ -634,6 +636,7 @@ async def update_plugin(
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins", {"plugin": plugin_name})
     from app.core.config_snapshots import create_config_snapshot
 
     await create_config_snapshot(
@@ -722,6 +725,7 @@ async def set_plugin_override(
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins", {"plugin": plugin_name})
     await record_admin_audit(
         db,
         principal,
@@ -742,6 +746,7 @@ async def clear_response_cache(
         raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可清空全平台缓存")
     await response_cache_plugin.clear_async()
     semantic_cache_plugin.clear()
+    await cluster_manager.broadcast_reload("cache_clear")
     return {"ok": True}
 
 
@@ -754,6 +759,7 @@ async def reload_external_plugins(
         raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野管理员可热重载外部插件")
     result = load_external_plugins()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("external_plugins")
     return {"ok": True, **result}
 
 
@@ -4910,7 +4916,17 @@ async def save_external_plugin_file(
             detail=f"插件加载失败，已自动回滚：{file_errs[0].get('error', '未知错误')}",
         )
 
+    from app.db.models import ExternalPluginSource
+
+    src_row = await db.get(ExternalPluginSource, filename)
+    if src_row is None:
+        db.add(ExternalPluginSource(filename=filename, code=body.code, updated_by=principal.username))
+    else:
+        src_row.code = body.code
+        src_row.updated_by = principal.username
+    await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("external_plugins", {"filename": filename})
     await record_admin_audit(
         db, principal, action="plugin_ide.save", resource_type="plugin", resource_name=filename, request=request
     )
@@ -4938,11 +4954,15 @@ async def delete_external_plugin_file(
     reload_res = load_external_plugins()
     after_ext = {p.name for p in plugin_manager.all_plugins() if plugin_manager.is_external(p.name)}
     removed_names = before_ext - after_ext
+    from app.db.models import ExternalPluginSource
+
+    await db.execute(delete(ExternalPluginSource).where(ExternalPluginSource.filename == filename))
     if removed_names:
         await db.execute(delete(KeyPluginOverride).where(KeyPluginOverride.plugin_name.in_(removed_names)))
         await db.execute(delete(PluginConfig).where(PluginConfig.name.in_(removed_names)))
-        await db.commit()
+    await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("external_plugins", {"deleted": filename})
     await record_admin_audit(
         db, principal, action="plugin_ide.delete", resource_type="plugin", resource_name=filename, request=request
     )
@@ -5328,6 +5348,7 @@ async def update_log_storage_settings(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     health = await log_storage.health_check()
+    await cluster_manager.broadcast_reload("log_storage")
     await record_admin_audit(
         db,
         principal,

@@ -271,7 +271,24 @@ class EndUserQuotaPlugin(BasePlugin):
                 )
 
         if rpm_limit > 0:
-            allowed, cur_rpm = self._consume_rpm(uid, rpm_limit)
+            from app.core.cluster import cluster_manager
+
+            if cluster_manager.is_distributed:
+                try:
+                    cur_cnt = await cluster_manager.sliding_window_count(f"eu_rpm:{uid}", window_seconds=60)
+                    if cur_cnt >= rpm_limit:
+                        allowed, cur_rpm = False, cur_cnt
+                    else:
+                        cur_rpm = await cluster_manager.sliding_window_hit(
+                            f"eu_rpm:{uid}",
+                            window_seconds=60,
+                            member_id=ctx.request_id,
+                        )
+                        allowed = True
+                except Exception:
+                    allowed, cur_rpm = self._consume_rpm(uid, rpm_limit)
+            else:
+                allowed, cur_rpm = self._consume_rpm(uid, rpm_limit)
             if not allowed:
                 raise PluginBlockError(
                     429,

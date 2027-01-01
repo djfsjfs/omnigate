@@ -25,13 +25,15 @@ from app.api.protocols import router as protocols_router
 from app.api.proxy import router as proxy_router
 from app.config import settings
 from app.core.alerts import alert_dispatcher
+from app.core.circuit_breaker import circuit_breakers
+from app.core.cluster import cluster_manager
 from app.core.errors import build_openai_error_response
 from app.core.http_client import close_http_client
 from app.core.log_storage import log_storage
 from app.core.metrics import metrics_collector
 from app.core.otel_exporter import otel_exporter
 from app.core.plugin_engine import plugin_manager
-from app.core.plugin_loader import load_external_plugins
+from app.core.plugin_loader import load_external_plugins, sync_external_plugins_from_db
 from app.core.quality_judge import quality_judge
 from app.core.replay_capture import replay_capture
 from app.core.security import get_current_principal
@@ -86,31 +88,88 @@ async def lifespan(_app: FastAPI):
         )
     register_builtin_plugins()
     load_external_plugins()
-    await init_db()
+    await cluster_manager.start()
+    schema_lock_tok = (
+        await cluster_manager.acquire_lock("db:init_schema", ttl_ms=30000)
+        if cluster_manager.is_distributed
+        else None
+    )
+    try:
+        await init_db()
+    finally:
+        await cluster_manager.release_lock("db:init_schema", schema_lock_tok)
     await log_storage.initialize()
+    from app.core.batch_runner import batch_runner
+
     async with AsyncSessionLocal() as db:
         await seed_initial_data(db)
-        # Recover orphaned BatchJobs left in "running" after an unexpected server restart
-        from datetime import datetime, timezone
-        from sqlalchemy import update
-        from app.db.models import BatchJob
-
-        await db.execute(
-            update(BatchJob)
-            .where(BatchJob.status == "running")
-            .values(
-                status="failed",
-                error_message="服务重启导致任务中断，请重新提交批量任务",
-                finished_at=datetime.now(timezone.utc),
-            )
-        )
-        await db.commit()
+        await sync_external_plugins_from_db(db)
         await plugin_manager.sync_from_db(db)
         await alert_dispatcher.sync_enabled_count(db)
         await otel_exporter.sync_from_db(db)
         await quality_judge.sync_from_db(db)
         await replay_capture.sync_from_db(db)
         await log_storage.sync_from_db(db)
+    # Only reap orphaned jobs belonging to this node or with expired lease heartbeats (safe for multi-node rolling deploys)
+    await batch_runner.reap_stale_leased_jobs(own_node_only=True)
+
+    # Register cross-node config & control hot-sync handlers (active automatically when distributed)
+    async def _reload_plugins(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await plugin_manager.sync_from_db(sdb)
+
+    async def _reload_external_plugins(payload: dict[str, Any]) -> None:
+        deleted_fname = str(payload.get("deleted") or "")
+        async with AsyncSessionLocal() as sdb:
+            await sync_external_plugins_from_db(sdb, deleted_filename=deleted_fname)
+            await plugin_manager.sync_from_db(sdb)
+
+    async def _reload_log_storage(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await log_storage.sync_from_db(sdb)
+
+    async def _reload_otel(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await otel_exporter.sync_from_db(sdb)
+
+    async def _reload_quality(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await quality_judge.sync_from_db(sdb)
+
+    async def _reload_replay(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await replay_capture.sync_from_db(sdb)
+
+    async def _reload_alerts(_payload: dict[str, Any]) -> None:
+        async with AsyncSessionLocal() as sdb:
+            await alert_dispatcher.sync_enabled_count(sdb)
+
+    async def _reload_cache_clear(_payload: dict[str, Any]) -> None:
+        from app.plugins import response_cache_plugin, semantic_cache_plugin
+
+        await response_cache_plugin.clear_async()
+        semantic_cache_plugin.clear()
+
+    async def _reload_batch_cancel(payload: dict[str, Any]) -> None:
+        bid = str(payload.get("batch_id") or "").strip()
+        if bid:
+            batch_runner.mark_cancelled(bid)
+
+    async def _reload_circuit_breaker(payload: dict[str, Any]) -> None:
+        circuit_breakers.apply_cluster_event(payload)
+
+    cluster_manager.clear_reload_handlers()
+    cluster_manager.register_reload_handler("plugins", _reload_plugins)
+    cluster_manager.register_reload_handler("external_plugins", _reload_external_plugins)
+    cluster_manager.register_reload_handler("log_storage", _reload_log_storage)
+    cluster_manager.register_reload_handler("otel", _reload_otel)
+    cluster_manager.register_reload_handler("quality", _reload_quality)
+    cluster_manager.register_reload_handler("replay", _reload_replay)
+    cluster_manager.register_reload_handler("alerts", _reload_alerts)
+    cluster_manager.register_reload_handler("cache_clear", _reload_cache_clear)
+    cluster_manager.register_reload_handler("batch_cancel", _reload_batch_cancel)
+    cluster_manager.register_reload_handler("circuit_breaker", _reload_circuit_breaker)
+
     sunset_stop = asyncio.Event()
     sunset_task = asyncio.create_task(run_sunset_scheduler_loop(sunset_stop))
     try:
@@ -159,6 +218,7 @@ async def lifespan(_app: FastAPI):
                     await aclose_fn()
                 except Exception:
                     pass
+        await cluster_manager.stop()
         await log_storage.aclose()
         await close_http_client()
         await engine.dispose()
@@ -308,6 +368,7 @@ async def health() -> dict[str, Any]:
         "service": settings.omnigate_app_name,
         "storage_backend": get_storage_mode(),
         "log_storage": log_storage.get_modes(),
+        "cluster": cluster_manager.get_status(),
     }
 
 
@@ -353,9 +414,19 @@ async def health_ready() -> JSONResponse:
     ):
         ok = False
 
+    cl_health = await cluster_manager.health_check()
+    checks["cluster"] = f"{cl_health.mode}:{cl_health.backend}:{'ok' if cl_health.ok else 'unavailable'}"
+    if cluster_manager.is_distributed and not cl_health.ok:
+        ok = False
+
     return JSONResponse(
         status_code=200 if ok else 503,
-        content={"status": "ready" if ok else "degraded", "service": settings.omnigate_app_name, "checks": checks},
+        content={
+            "status": "ready" if ok else "degraded",
+            "service": settings.omnigate_app_name,
+            "checks": checks,
+            "cluster_warnings": cl_health.warnings,
+        },
     )
 
 

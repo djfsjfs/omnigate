@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     # Pluggable Redis Backend (leave empty for local zero-dependency in-memory mode)
     omnigate_redis_url: str = ""
 
+    # Pluggable Distributed Cluster Coordination (standalone dev by default, distributed by config)
+    omnigate_cluster_mode: str = "auto"  # auto | standalone | distributed
+    omnigate_cluster_backend: str = "auto"  # auto | memory | redis | custom
+    omnigate_node_id: str = ""
+    omnigate_cluster_sync_interval_sec: int = 60
+    omnigate_batch_lease_timeout_sec: int = 120
+
     # Pluggable Multi-Tier Log Storage (Document/Search Store + Object Storage)
     omnigate_doc_store_backend: str = "inline"  # inline | mongodb | elasticsearch | custom
     omnigate_mongo_url: str = ""
