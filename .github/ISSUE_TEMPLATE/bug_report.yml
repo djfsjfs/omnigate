@@ -1,0 +1,42 @@
+name: Bug Report
+description: 报告程序缺陷、异常行为或兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈问题！请尽量提供清晰的环境信息与复现步骤。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明描述遇到的问题与预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 启动后端并打开控制台...
+        2. 调用 `/v1/chat/completions` 或操作界面...
+        3. 观察到报错...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误日志 / 响应内容
+      description: 请粘贴脱敏后的后端日志、HTTP 状态码或浏览器控制台报错（注意隐藏 API Key 与密钥）。
+      render: shell
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: "例如：Windows 11 / Ubuntu 22.04, Python 3.13, Node 22, SQLite / PostgreSQL, Docker"
+    validations:
+      required: true

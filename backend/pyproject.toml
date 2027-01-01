@@ -2,6 +2,7 @@
 name = "omnigate-backend"
 version = "3.0.0"
 description = "Plugin-based AI Model Proxy Gateway built with FastAPI"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

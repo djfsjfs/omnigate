@@ -8,12 +8,14 @@ venv/
 dist/
 build/
 
-# Database & Env
+# Database, Local Object Store & Env
 *.db
 *.db-shm
 *.db-wal
 *.sqlite
 *.sqlite3
+data/
+backend/data/
 .env
 .env.local
 

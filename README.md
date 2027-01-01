@@ -1,5 +1,11 @@
 # OmniGate — 企业级插件化 AI 模型代理网关
 
+[![CI](https://github.com/djfsjfs/omnigate/actions/workflows/ci.yml/badge.svg)](https://github.com/djfsjfs/omnigate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](backend/pyproject.toml)
+[![Vue 3](https://img.shields.io/badge/Vue-3.5-42b883.svg)](frontend/package.json)
+[![Docker Ready](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
+
 **OmniGate** 是一款面向 AI Agent 与企业级大模型应用的 **插件化 AI 模型代理网关**（Python 3.13 + FastAPI + SQLAlchemy 2.0 Async + Vue 3 + TypeScript + Tailwind CSS v4）。
 
 它提供原生兼容 **OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`)** 与 **Anthropic (`/v1/messages`)** 双协议的统一代理入口，将多供应商接入、主备 API Key 熔断容灾、智能路由、语义缓存、Prompt Hub、多维精细化计费、隐私脱敏、周期预算、细粒度 RBAC 与动态菜单管理整合在统一控制台中。
@@ -37,10 +43,10 @@ flowchart LR
 | **双协议 Agent 代理** | 原生兼容 OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`) 与 Anthropic (`/v1/messages`, `x-api-key`) 双向协议转换；完整透传 `tools`/`tool_calls`、多模态 `image_url`、`response_format` 及深度思考 `reasoning_content` / `enable_thinking`。 |
 | **供应商与容灾熔断** | 内置阿里云百炼、DeepSeek、智谱、月之暗面、火山方舟、Ollama、内置 Mock 及自定义 OpenAI 兼容供应商；支持多 API Key 主备优先级队列、三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、**一键主动健康巡检矩阵**、上游模型探测与一键批量导入模型；上游密钥 Fernet (AES-128-CBC + HMAC-SHA256) 密文落库。 |
 | **模型计费与灰度分流** | 独立全页式模型编辑器，支持**同名模型多通道灰度加权分流（Canary Routing）**、输入/输出/缓存命中/显式缓存创建多维单价、常规折扣、免费额度池、按星期+多时段高低峰分时计费，内置实时费用试算器。 |
-| **策略中心与双向护栏** | 内置 **12 个可编排策略插件**（鉴权与并发/IP 校验、RPM/TPM 限流、**上下文窗口裁剪 `context_guard`**、防提示词注入、Prompt Hub、PII 脱敏、智能路由、精确/语义缓存、主备与灰度路由、**输出安全护栏 `output_guard`**、多维计费），支持在线插件源码编辑器热重载、**动态错误码手册**与 **¥0 成本仿真演练 (`Dry-Run`)**。 |
+| **策略中心与双向护栏** | 内置 **15 个可编排策略插件**（鉴权与并发/IP 校验、终端用户配额、费用异常熔断、Agent 死循环保护、RPM/TPM 限流、**上下文窗口裁剪 `context_guard`**、防提示词注入、Prompt Hub、PII 脱敏、智能路由、精确/语义缓存、主备与灰度路由、**输出安全护栏 `output_guard`**、多维计费），支持在线插件源码编辑器热重载、**动态错误码手册**与 **¥0 成本仿真演练 (`Dry-Run`)**。 |
 | **应用管理与 FinOps** | App Key 创建/重置仅展示一次；支持「全部/白名单」模型授权及单模型 RPM/TPM 覆盖；支持**总限额/日/月周期预算**、**应用级最大并发数保护**、**密钥有效期与 CIDR IP 白名单**、**所属部门（FinOps 成本中心）**与 `X-OmniGate-User` / `X-OmniGate-Trace-Id` 归因透传。 |
 | **Apifox 调试台 / Arena / Eval** | 支持流式/非流式切换、停止中断、深度思考折叠区、`tool_calls` 卡片、实时插件链路透视；支持 **Model Arena 多模型流式对比** 与 **批量评测集（Prompt Eval Runner）**（支持关键词断言、通过率汇总与报告 CSV 导出）。 |
-| **可观测性与存储维护** | 监控大盘支持时间范围筛选、10 秒自动刷新、**FinOps 部门成本归因**、**上游健康巡检矩阵**、对账单 CSV 导出、飞书/钉钉/企微 Webhook 告警与 `/metrics`；审计日志支持服务端分页、一键回放与**按保留天数安全清理及数据库维护**。 |
+| **可观测性与三层可插拔日志存储** | 监控大盘支持时间范围筛选、10 秒自动刷新、**FinOps 部门成本归因**、**上游健康巡检矩阵**、对账单 CSV 导出、飞书/钉钉/企微 Webhook 告警、OpenTelemetry OTLP 导出与 `/metrics`；日志存储采用**注册表式三层可插拔架构**（关系型主库 SQLite/PG/MySQL + 文档检索库 `inline`/`mongodb`/`elasticsearch` + 对象存储 `inline`/`local`/`s3` 通吃 MinIO/阿里云 OSS/腾讯云 COS/AWS S3/R2），支持**控制台加密在线配置、测试连接与免重启热切换**，以及清理前 `.jsonl.gz` 冷归档与可选完整响应留存。 |
 | **企业级 RBAC 与动态菜单** | 支持多成员账号、系统预置/自定义角色、19+ 细粒度菜单与按钮权限点、`all / own` 应用级数据范围隔离、**免发版动态菜单与 iframe 内嵌页管理**、管理操作审计与 CSV 导出、**JWT `jti` 服务端登出吊销**及**脱敏配置 JSON 一键导入/导出（支持 Dry-Run 预览）**。 |
 | **可插拔分布式存储** | 默认零依赖本地内存模式；配置 `OMNIGATE_REDIS_URL` 后自动切换为 **Redis 原子 Lua 脚本** 分布式限流与集中式缓存，支持多实例水平扩展。 |
 
@@ -148,11 +154,21 @@ cd backend
 pytest -v
 ```
 
-当前覆盖 **33 组端到端集成测试**，全面验证：
+当前覆盖 **70+ 组端到端集成与单元测试**，全面验证：
 - 多供应商、主备 Key 容灾熔断、**灰度加权分流（Canary Routing）**、主动健康巡检与批量导入模型
 - 多维高低峰计费、免费额度池、日/月周期预算自动清零与 **FinOps 部门成本中心归因**
 - 隐私脱敏、防提示词注入、**输出安全护栏（跨分片密钥/敏感词打码）**、**上下文窗口裁剪/拦截**与精确/语义缓存
-- OpenAI `/v1/chat/completions`、`/v1/embeddings` 与 Anthropic `/v1/messages` 双协议透传（Tool Calling / 多模态 / 深度思考）
+- OpenAI `/v1/chat/completions`、`/v1/embeddings`、`/v1/batches` 与 Anthropic `/v1/messages` 双协议透传（Tool Calling / 多模态 / 深度思考）
 - 智能路由、Prompt Hub 模板注入、Webhook 告警、Prometheus 指标、动态错误码手册与策略中心 0 成本仿真 (`Dry-Run`)
+- **三层可插拔日志存储**（`inline` / `mongodb` / `elasticsearch` 文档库与 `inline` / `local` / `s3` 对象存储）、Fail-Open 降级、冷归档与控制台加密热切换
 - 完整 RBAC 角色权限树、数据范围隔离、免发版动态菜单与按钮、管理操作审计 CSV 导出与日志保留清理维护
 - 零信任安全加固（应用并发数限流、App Key 过期与 CIDR IP 白名单、SSRF 防护、登录防爆破、Fernet 密文存储、JWT `jti` 登出吊销、脱敏配置迁移与 K8s `/health/ready` 探针）
+
+---
+
+## 贡献、安全与开源协议
+
+- 参与贡献请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)
+- 安全漏洞反馈请参阅 [SECURITY.md](SECURITY.md)
+- 版本变更记录请参阅 [CHANGELOG.md](CHANGELOG.md)
+- 本项目基于 [MIT License](LICENSE) 开源
