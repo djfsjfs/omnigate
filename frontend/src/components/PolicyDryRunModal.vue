@@ -210,12 +210,21 @@ async function runSimulation() {
             <div
               v-for="(tr, idx) in result.plugin_trace"
               :key="idx"
-              :class="tr.status === 'error' ? 'og-badge-danger' : tr.status === 'warn' ? 'og-badge-warn' : 'og-badge-success'"
+              :class="
+                tr.status === 'error'
+                  ? 'og-badge-danger'
+                  : tr.status === 'warn'
+                    ? 'og-badge-warn'
+                    : tr.status === 'skipped'
+                      ? 'og-surface og-muted border'
+                      : 'og-badge-success'
+              "
               class="p-2.5 rounded-lg flex items-center justify-between gap-2"
             >
               <div>
                 <span class="font-mono font-semibold mr-1.5">[P{{ tr.priority }}]</span>
                 <span class="font-semibold mr-1.5">{{ pluginTitle(tr.plugin) }}</span>
+                <span v-if="tr.status === 'skipped'" class="mr-1.5 text-[10px] og-muted">(已跳过)</span>
                 <span>{{ tr.detail }}</span>
               </div>
               <span class="font-mono shrink-0">{{ tr.duration_ms }}ms</span>

@@ -124,6 +124,9 @@ class PluginContext:
     cache_write_tokens: int = 0
     completion_tokens: int = 0
     cost_cny: float = 0.0
+    billing_metrics: dict[str, Any] = field(default_factory=dict)
+    raw_request_body: dict[str, Any] = field(default_factory=dict)
+    raw_response_body: dict[str, Any] = field(default_factory=dict)
     _cached_active_plugins: list[Any] | None = field(default=None, repr=False)
     _on_error_dispatched: bool = field(default=False, repr=False)
     _after_response_dispatched: bool = field(default=False, repr=False)
@@ -246,6 +249,9 @@ class PluginManager:
 
     def all_plugins(self) -> list[BasePlugin]:
         return list(self._plugins.values())
+
+    def get_global_config(self, plugin_name: str) -> dict[str, Any]:
+        return copy.deepcopy(self._global_configs.get(plugin_name, {}))
 
     async def sync_from_db(self, db: AsyncSession) -> None:
         result = await db.execute(select(PluginConfig))

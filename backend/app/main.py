@@ -24,6 +24,7 @@ from app.api.governance_v2 import batches_public_router, governance_v2_router
 from app.api.protocols import router as protocols_router
 from app.api.protocols_ext import ext_protocols_router
 from app.api.proxy import router as proxy_router
+from app.api.realtime_ws import realtime_router
 from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
@@ -184,7 +185,9 @@ async def lifespan(_app: FastAPI):
             pass
         # Drain detached billing/audit/telemetry/shadow tasks and stop running batch jobs before closing DB/HTTP pools
         from app.api.protocols import _DETACHED_FINALIZE_TASKS as _PROTO_FINALIZE_TASKS
+        from app.api.protocols_ext import _DETACHED_EXT_FINALIZE_TASKS
         from app.api.proxy import _DETACHED_FINALIZE_TASKS as _PROXY_FINALIZE_TASKS
+        from app.api.realtime_ws import _DETACHED_WS_FINALIZE_TASKS
         from app.core.batch_runner import batch_runner
         from app.plugins import rate_limit_plugin, response_cache_plugin
         from app.plugins.billing_audit import _SHADOW_TASKS as _BILLING_SHADOW_TASKS
@@ -198,6 +201,8 @@ async def lifespan(_app: FastAPI):
             for t in (
                 list(_PROXY_FINALIZE_TASKS)
                 + list(_PROTO_FINALIZE_TASKS)
+                + list(_DETACHED_EXT_FINALIZE_TASKS)
+                + list(_DETACHED_WS_FINALIZE_TASKS)
                 + list(_BILLING_SHADOW_TASKS)
                 + list(getattr(alert_dispatcher, "_bg_tasks", ()))
                 + list(getattr(otel_exporter, "_bg_tasks", ()))
@@ -459,6 +464,7 @@ app.include_router(proxy_router)
 app.include_router(batches_public_router)
 app.include_router(protocols_router)
 app.include_router(ext_protocols_router)
+app.include_router(realtime_router)
 app.include_router(auth_router)
 app.include_router(enterprise_public_router)
 app.include_router(admin_router)

@@ -884,7 +884,7 @@ async def create_embeddings(
                     }
                     break
 
-                url = adapter.embeddings_endpoint(prov)
+                url = adapter.embeddings_endpoint(prov, cand.provider_model.upstream_model)
                 try:
                     await validate_upstream_base_url_async(url, prov.adapter_type)
                 except HTTPException as exc:

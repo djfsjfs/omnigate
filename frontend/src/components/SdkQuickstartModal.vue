@@ -14,7 +14,7 @@ const emit = defineEmits<{
   (e: 'copy', text: string, label: string): void
 }>()
 
-const tab = ref<'python' | 'anthropic' | 'curl'>('python')
+const tab = ref<'python' | 'anthropic' | 'curl' | 'realtime' | 'multimodal'>('python')
 const selectedModel = ref(props.models[0]?.model || 'chat-fast')
 
 watch(
@@ -27,7 +27,8 @@ watch(
   { immediate: true }
 )
 
-const cleanOrigin = computed(() => (props.gatewayOrigin || 'http://127.0.0.1:8080').replace(/\/+$/, ''))
+const cleanOrigin = computed(() => (props.gatewayOrigin || 'http://127.0.0.1:8081').replace(/\/+$/, ''))
+const wsOrigin = computed(() => cleanOrigin.value.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://'))
 const isMaskedKey = computed(() => !props.keyHint || /[•*]/.test(props.keyHint))
 
 const code = computed(() => {
@@ -70,6 +71,47 @@ msg = client.messages.create(
     messages=[{"role": "user", "content": "你好，帮我审查这段代码"}],
 )
 print(msg.content[0].text)`
+  }
+  if (tab.value === 'realtime') {
+    return `# Python asyncio + websockets 接入 OmniGate /v1/realtime 全双工实时语音
+import asyncio, json, websockets
+
+async def main():
+    url = "${wsOrigin.value}/v1/realtime?model=${model}"
+    headers = {"Authorization": "Bearer ${key}"}${keyNote}
+    async with websockets.connect(url, additional_headers=headers) as ws:
+        print("Connected:", await ws.recv())  # session.created
+        await ws.send(json.dumps({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "你好，开始语音对话"}]},
+        }))
+        await ws.send(json.dumps({"type": "response.create"}))
+        async for raw in ws:
+            evt = json.loads(raw)
+            print(evt["type"])
+            if evt["type"] in {"response.done", "error"}:
+                break
+
+asyncio.run(main())`
+  }
+  if (tab.value === 'multimodal') {
+    return `# 1. 文生图 (/v1/images/generations)
+curl -X POST "${origin}/v1/images/generations" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}" \\
+  -d '{"model":"${model}","prompt":"赛博朋克未来城市","n":1,"size":"1024x1024","quality":"hd"}'
+
+# 2. 语音合成 TTS (/v1/audio/speech)
+curl -X POST "${origin}/v1/audio/speech" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}" \\
+  -d '{"model":"${model}","input":"欢迎使用 OmniGate 多模态网关","voice":"alloy","response_format":"wav"}' \\
+  --output speech.wav
+
+# 3. 语音转写 STT (/v1/audio/transcriptions)
+curl -X POST "${origin}/v1/audio/transcriptions" \\
+  -H "Authorization: Bearer ${key}" \\
+  -F "model=${model}" -F "file=@speech.wav"`
   }
   return `${isMaskedKey.value ? '# 注意：请将下方 Authorization 中的脱敏 Key 替换为真实明文 App Key\n' : ''}curl -X POST "${origin}/v1/chat/completions" \\
   -H "Content-Type: application/json" \\
@@ -120,17 +162,20 @@ onUnmounted(() => {
 
       <div class="p-5 overflow-y-auto flex-1 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex p-0.5 rounded-lg og-surface border">
+          <div class="flex flex-wrap p-0.5 rounded-lg og-surface border gap-0.5">
             <button
               v-for="t in [
-                { id: 'python' as const, label: 'Python (OpenAI SDK)' },
-                { id: 'anthropic' as const, label: 'Anthropic / Claude Code' },
-                { id: 'curl' as const, label: 'cURL 命令' },
+                { id: 'python' as const, label: 'Python SDK' },
+                { id: 'anthropic' as const, label: 'Anthropic' },
+                { id: 'realtime' as const, label: 'Realtime WS' },
+                { id: 'multimodal' as const, label: '多模态 (图/音)' },
+                { id: 'curl' as const, label: 'cURL' },
               ]"
               :key="t.id"
+              type="button"
               @click="tab = t.id"
               :class="tab === t.id ? 'og-seg-active' : 'og-muted'"
-              class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              class="px-2.5 py-1 rounded-md cursor-pointer font-medium transition"
             >
               {{ t.label }}
             </button>
@@ -152,9 +197,11 @@ onUnmounted(() => {
       </div>
 
       <div class="px-5 py-3.5 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <span class="og-muted font-mono truncate max-w-full">Base URL: {{ tab === 'anthropic' ? cleanOrigin : `${cleanOrigin}/v1` }}</span>
+        <span class="og-muted font-mono truncate max-w-full">
+          Base URL: {{ tab === 'anthropic' ? cleanOrigin : tab === 'realtime' ? `${wsOrigin}/v1/realtime` : `${cleanOrigin}/v1` }}
+        </span>
         <div class="flex items-center gap-2">
-          <button @click="$emit('close')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">关闭</button>
+          <button type="button" @click="$emit('close')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">关闭</button>
           <button
             type="button"
             @click="copyCode"

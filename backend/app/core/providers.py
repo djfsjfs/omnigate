@@ -126,6 +126,18 @@ class BaseProviderAdapter:
     def audio_transcriptions_endpoint(self, provider: Provider) -> str:
         return self._append_endpoint(provider.base_url, "/audio/transcriptions")
 
+    def realtime_ws_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        from urllib.parse import quote
+
+        http_url = self._append_endpoint(provider.base_url, "/realtime")
+        parts = urlsplit(http_url)
+        ws_scheme = "wss" if parts.scheme == "https" else "ws"
+        q = parts.query
+        if upstream_model:
+            model_q = f"model={quote(upstream_model, safe='')}"
+            q = f"{q}&{model_q}" if q else model_q
+        return urlunsplit((ws_scheme, parts.netloc, parts.path, q, ""))
+
     def is_mock_mode(self, provider: Provider) -> bool:
         return provider.adapter_type == "mock"
 

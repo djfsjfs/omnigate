@@ -103,6 +103,8 @@ export interface ManagedModelItem {
   price_cache_hit_per_1m: number
   price_cache_write_per_1m: number
   discount_rate: number
+  billing_mode?: string
+  billing_config?: Record<string, unknown>
   off_peak_enabled: boolean
   off_peak_mode: 'peak' | 'off_peak'
   off_peak_rules: ScheduleRule[]
@@ -130,6 +132,40 @@ export interface ManagedModelItem {
   enabled: boolean
   routable: boolean
   run_status: string
+}
+
+export interface BillingRulePluginItem {
+  name: string
+  title: string
+  description: string
+  supported_modes: string[]
+  default_config: Record<string, unknown>
+  config_schema: Array<Record<string, unknown>>
+  external: boolean
+}
+
+export interface BillingRulePresetItem {
+  id: string
+  name: string
+  category: string
+  billing_mode: string
+  description: string
+  billing_config: Record<string, unknown>
+  sample_input: Record<string, unknown>
+}
+
+export interface BillingSimulateResult {
+  ok: boolean
+  billing_mode: string
+  plugin_name: string
+  matched_tier: string
+  formula_used: string
+  extracted_metrics: Record<string, unknown>
+  base_cost_cny: number
+  applied_discount: number
+  in_off_peak: boolean
+  cost_cny: number
+  summary: string
 }
 
 export interface ModelSummaryItem {
@@ -909,6 +945,10 @@ export const api = {
   updateModel: (modelId: number, body: Record<string, unknown>) =>
     req<ManagedModelItem>(`/api/models/${modelId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteModel: (modelId: number) => req(`/api/models/${modelId}`, { method: 'DELETE' }),
+  getBillingRulePlugins: () =>
+    req<{ plugins: BillingRulePluginItem[]; presets: BillingRulePresetItem[] }>('/api/billing-rules/plugins'),
+  simulateBillingRule: (body: Record<string, unknown>) =>
+    req<BillingSimulateResult>('/api/billing-rules/simulate', { method: 'POST', body: JSON.stringify(body) }),
   triggerModelSunsetNotify: (modelId: number) =>
     req<{
       ok: boolean

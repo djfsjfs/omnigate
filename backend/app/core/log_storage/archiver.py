@@ -87,6 +87,8 @@ async def archive_expired_records(
             "caller_trace_id": r.caller_trace_id,
             "cost_tags": r.cost_tags,
             "prompt_preview": r.prompt_preview,
+            "request_payload_json": getattr(r, "request_payload_json", "") or "",
+            "plugin_trace_json": getattr(r, "plugin_trace_json", "") or "",
             "payload_uri": getattr(r, "payload_uri", "") or "",
             "trace_ref": getattr(r, "trace_ref", "") or "",
             "created_at": r.created_at.isoformat() if r.created_at else None,

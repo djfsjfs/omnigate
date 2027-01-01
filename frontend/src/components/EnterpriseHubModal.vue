@@ -96,7 +96,8 @@ async function askHubConfirm(opts: {
   tone?: 'danger' | 'warn' | 'primary'
 }): Promise<boolean> {
   if (props.confirmAction) return await props.confirmAction(opts)
-  return typeof window !== 'undefined' ? window.confirm(opts.message) : true
+  emit('toast', `操作已取消：${opts.title}（未挂载应用内确认框）`, 'warn')
+  return false
 }
 const BUDGET_PERIOD_LABELS: Record<string, string> = {
   daily: '按日重置',
@@ -397,6 +398,7 @@ function fillRoutingExample() {
     priority: 10,
     match_model: 'auto-route',
     match_department: '',
+    match_app_id: null,
     min_chars: 100,
     require_tools: false,
     require_media: false,
@@ -409,6 +411,7 @@ function fillMcpExample() {
     name: 'github-mcp',
     title: 'GitHub 仓库工具集',
     upstream_url: 'https://mcp.example.com/github/rpc',
+    transport: 'streamable_http',
     auth_header: '',
     allowed_tools_text: 'search_code, get_issue',
   }
@@ -921,6 +924,7 @@ async function removeMcp(id: number) {
   actionBusy.value = `removeMcp:${id}`
   try {
     await api.deleteMcpServer(id)
+    if (editingMcpId.value === id) cancelEditMcp()
     emit('toast', 'MCP 服务已移除', 'success')
     await loadTabData('mcp')
   } catch (e) {
@@ -1022,7 +1026,7 @@ onMounted(() => {
     aria-labelledby="og-enterprise-hub-title"
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[3px] p-3 sm:p-5 text-xs"
   >
-    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-6xl h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-6xl h-[92vh] sm:h-[88vh] flex flex-col overflow-hidden shadow-2xl">
       <!-- Top Header -->
       <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-3 shrink-0">
         <div>
@@ -1049,16 +1053,17 @@ onMounted(() => {
       <!-- Body: Left Grouped Navigation + Right Content -->
       <div class="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
         <!-- Left Vertical Sidebar -->
-        <aside class="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r og-border p-3 overflow-y-auto og-surface">
-          <div class="flex md:flex-col gap-3 overflow-x-auto md:overflow-x-visible og-scroll-fade-x md:no-fade">
+        <aside class="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r og-border p-2 md:p-3 max-h-24 md:max-h-none overflow-y-auto og-surface">
+          <div class="flex md:flex-col gap-2 md:gap-3 overflow-x-auto md:overflow-x-visible og-scroll-fade-x md:no-fade">
             <div v-for="grp in NAV_GROUPS" :key="grp.group" class="space-y-1 shrink-0 md:shrink">
-              <div class="px-2.5 text-[10px] font-semibold uppercase tracking-wider og-muted">
+              <div class="hidden md:block px-2.5 text-[10px] font-semibold uppercase tracking-wider og-muted">
                 {{ grp.group }}
               </div>
               <div class="flex md:flex-col gap-1">
                 <button
                   v-for="item in grp.items"
                   :key="item.id"
+                  type="button"
                   @click="switchTab(item.id)"
                   :class="activeTab === item.id ? 'og-nav-active font-semibold' : 'og-muted og-row-hover border-transparent'"
                   class="px-2.5 py-2 rounded-lg border text-left cursor-pointer transition flex items-center justify-between gap-1.5 whitespace-nowrap md:whitespace-normal"
@@ -1122,7 +1127,15 @@ onMounted(() => {
                     <div class="font-semibold">{{ f.app_name }} <span class="og-muted font-mono">(#{{ f.app_id }})</span></div>
                     <div class="og-muted text-[11px]">原因：{{ f.reason }} · 剩余自动解封时间：{{ f.remaining_seconds }} 秒</div>
                   </div>
-                  <button v-if="canManagePlugins" @click="unfreezeApp(f.app_id)" class="og-badge-accent px-3 py-1 rounded-lg cursor-pointer">一键解封</button>
+                  <button
+                    v-if="canManagePlugins"
+                    type="button"
+                    :disabled="actionBusy !== null"
+                    @click="unfreezeApp(f.app_id)"
+                    class="og-badge-accent px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    {{ actionBusy === `unfreeze:${f.app_id}` ? '解封中...' : '一键解封' }}
+                  </button>
                 </div>
               </div>
             </div>
@@ -1143,7 +1156,7 @@ onMounted(() => {
                   <button v-else type="button" @click="fillRoutingExample" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">填入示例</button>
                 </div>
               </div>
-              <div class="grid grid-cols-1 sm:grid-cols-5 gap-3">
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <div>
                   <label class="block og-muted mb-1">规则名称 <span class="og-required">*</span></label>
                   <input v-model="ruleForm.name" autocomplete="off" placeholder="如：长文本降级链" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
@@ -1234,11 +1247,11 @@ onMounted(() => {
                   </div>
                 </div>
                 <div v-if="canManagePlugins" class="flex items-center gap-1.5 shrink-0">
-                  <button type="button" @click="startEditRoutingRule(r)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer">编辑</button>
-                  <button type="button" @click="toggleRoutingRule(r)" :class="r.enabled ? 'og-badge-success' : 'og-surface border'" class="px-2.5 py-1 rounded-lg cursor-pointer">
+                  <button type="button" :disabled="actionBusy !== null" @click="startEditRoutingRule(r)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
+                  <button type="button" :disabled="actionBusy !== null" @click="toggleRoutingRule(r)" :class="r.enabled ? 'og-badge-success' : 'og-surface border'" class="px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">
                     {{ r.enabled ? '启用中' : '已停用' }}
                   </button>
-                  <button type="button" @click="removeRoutingRule(r.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">删除</button>
+                  <button type="button" :disabled="actionBusy !== null" @click="removeRoutingRule(r.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
                 </div>
               </div>
             </div>
@@ -1360,9 +1373,11 @@ onMounted(() => {
                 <div v-if="canManageApps" class="flex items-center justify-between pt-1">
                   <span class="og-muted text-[10px]">近7天 {{ d.window_requests }} 次 · {{ d.window_tokens.toLocaleString() }} tokens</span>
                   <div class="flex items-center gap-1.5">
-                    <button @click="startEditDeptBudget(d)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer">编辑</button>
-                    <button @click="sendDeptReport(d)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer">立即发报表</button>
-                    <button @click="removeDeptBudget(d.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">删除</button>
+                    <button type="button" :disabled="actionBusy !== null" @click="startEditDeptBudget(d)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
+                    <button type="button" :disabled="actionBusy !== null" @click="sendDeptReport(d)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">
+                      {{ actionBusy === `sendReport:${d.id}` ? '发送中...' : '立即发报表' }}
+                    </button>
+                    <button type="button" :disabled="actionBusy !== null" @click="removeDeptBudget(d.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
                   </div>
                 </div>
               </div>

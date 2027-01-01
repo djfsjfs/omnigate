@@ -76,6 +76,13 @@ class Settings(BaseSettings):
     omnigate_otlp_headers: str = ""
     omnigate_otlp_service_name: str = "omnigate-gateway"
 
+    # Realtime WebSocket (/v1/realtime) 4-Tier Flow Control & Incremental Metering
+    omnigate_ws_max_mps: int = 60
+    omnigate_ws_max_frame_bytes: int = 262144  # 256 KB per WS frame
+    omnigate_ws_idle_timeout_sec: int = 120
+    omnigate_ws_max_session_sec: int = 1800
+    omnigate_ws_meter_interval_sec: float = 10.0
+
     deepseek_api_key: str = ""
     dashscope_api_key: str = ""
     zhipu_api_key: str = ""

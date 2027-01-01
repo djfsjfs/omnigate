@@ -283,6 +283,7 @@ async def chat_completions(
         temperature=req.temperature,
         max_tokens=req.max_tokens,
         extra_params=extra_params,
+        raw_request_body=req.model_dump(exclude_none=True),
         simulate_429=allow_sim and ((x_simulate_429 or "").lower() in {"1", "true", "yes"}),
         client_ip=_extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip(),

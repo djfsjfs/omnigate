@@ -6,6 +6,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any
 
 from app.config import settings
+from app.core.billing_rules import evaluate_billing_rule, parse_billing_config
 from app.db.models import ProviderModel
 
 
@@ -28,6 +29,12 @@ class CostBreakdown:
     applied_discount: float
     in_off_peak: bool
     summary: str
+    billing_mode: str = "token"
+    plugin_name: str = ""
+    matched_tier: str = ""
+    extracted_metrics: dict[str, Any] | None = None
+    formula_used: str = ""
+    base_cost_cny: float = 0.0
 
 
 def _parse_hhmm(raw: str, fallback: dt_time) -> dt_time:
@@ -114,8 +121,16 @@ def calculate_model_cost(
     cached_tokens: int = 0,
     cache_write_tokens: int = 0,
     now: datetime | None = None,
+    *,
+    billing_metrics: dict[str, Any] | None = None,
+    request_data: dict[str, Any] | None = None,
+    response_data: dict[str, Any] | None = None,
+    ws_data: dict[str, Any] | None = None,
 ) -> CostBreakdown:
-    """多维计费：始终免费 -> 免费额度优先抵扣 -> 缓存命中/未命中分价 -> 常规折扣 & 高低峰分时折扣"""
+    """多维计费：始终免费 -> 多模态/插件自定义规则（或标准 Token + 免费额度抵扣）-> 常规折扣 & 高低峰分时折扣"""
+    b_mode = (getattr(pm, "billing_mode", None) or "token").strip().lower() or "token"
+    b_config = parse_billing_config(getattr(pm, "billing_config_json", None))
+
     if getattr(pm, "is_always_free", False):
         return CostBreakdown(
             cost_cny=0.0,
@@ -126,6 +141,70 @@ def calculate_model_cost(
             applied_discount=0.0,
             in_off_peak=False,
             summary="始终免费（¥0）",
+            billing_mode=b_mode,
+        )
+
+    # Dispatch to pluggable multimodal / matrix / custom formula / realtime WS billing engine
+    use_rule_engine = b_mode != "token" or bool(b_config.get("plugin") or b_config.get("formula"))
+    if use_rule_engine:
+        effective_mode = b_mode
+        if effective_mode == "token":
+            effective_mode = "plugin" if b_config.get("plugin") else "custom_formula"
+        ctx_metrics: dict[str, Any] = {
+            "prompt_tokens": max(0, int(prompt_tokens or 0)),
+            "completion_tokens": max(0, int(completion_tokens or 0)),
+            "cached_tokens": max(0, int(cached_tokens or 0)),
+            "cache_write_tokens": max(0, int(cache_write_tokens or 0)),
+            "total_tokens": max(0, int(prompt_tokens or 0)) + max(0, int(completion_tokens or 0)),
+        }
+        if isinstance(billing_metrics, dict):
+            ctx_metrics.update(billing_metrics)
+        sources = {
+            "request": request_data if isinstance(request_data, dict) else {},
+            "response": response_data if isinstance(response_data, dict) else {},
+            "ws": ws_data if isinstance(ws_data, dict) else {},
+            "ctx": ctx_metrics,
+        }
+        model_prices = {
+            "price_in_per_1m": float(pm.price_in_per_1m or 0.0),
+            "price_out_per_1m": float(pm.price_out_per_1m or 0.0),
+            "price_cache_hit_per_1m": float(pm.price_cache_hit_per_1m or 0.0),
+            "price_cache_write_per_1m": float(pm.price_cache_write_per_1m or 0.0),
+        }
+        rule_res = evaluate_billing_rule(
+            billing_mode=effective_mode,
+            billing_config=b_config,
+            sources=sources,
+            model_prices=model_prices,
+        )
+        cur_dt = _to_business_tz(now)
+        in_off_peak = is_model_in_off_peak(pm, cur_dt)
+        discount = pm.discount_rate if pm.discount_rate and pm.discount_rate > 0 else 1.0
+        if in_off_peak and pm.off_peak_discount and pm.off_peak_discount > 0:
+            discount = round(discount * pm.off_peak_discount, 4)
+
+        final_cost = round(rule_res.base_cost_cny * discount, 6)
+        notes: list[str] = [rule_res.detail] if rule_res.detail else [f"模式:{effective_mode}"]
+        if in_off_peak:
+            notes.append(f"低谷时段 {pm.off_peak_discount * 10:g}折")
+        elif pm.discount_rate and pm.discount_rate < 1.0:
+            notes.append(f"折扣 {pm.discount_rate * 10:g}折")
+        suffix = f"（{' · '.join(notes)}）" if notes else ""
+        return CostBreakdown(
+            cost_cny=final_cost,
+            free_tokens_consumed=0,
+            billable_prompt_tokens=max(0, int(prompt_tokens or 0)),
+            billable_cached_tokens=max(0, int(cached_tokens or 0)),
+            billable_completion_tokens=max(0, int(completion_tokens or 0)),
+            applied_discount=discount,
+            in_off_peak=in_off_peak,
+            summary=f"¥{final_cost:.6f}{suffix}",
+            billing_mode=effective_mode,
+            plugin_name=rule_res.plugin_name,
+            matched_tier=rule_res.matched_tier,
+            extracted_metrics=rule_res.extracted_metrics,
+            formula_used=rule_res.formula_used,
+            base_cost_cny=rule_res.base_cost_cny,
         )
 
     total_tokens = max(0, prompt_tokens) + max(0, completion_tokens)

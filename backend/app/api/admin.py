@@ -40,6 +40,7 @@ from app.core.rbac import (
     expand_permissions,
     serialize_menu_row,
 )
+from app.core.billing_rules import parse_billing_config, validate_billing_config
 from app.core.security import (
     AuthPrincipal,
     build_totp_uri,
@@ -170,6 +171,9 @@ async def auth_status(
     if authorization and authorization.lower().startswith("bearer "):
         try:
             payload = verify_admin_token(authorization[7:].strip())
+            jti = str(payload.get("jti") or "")
+            if jti and cluster_manager.is_distributed and await cluster_manager.has_flag(f"jwt_revoked:{jti}"):
+                raise HTTPException(status_code=401, detail="登录会话已注销，请重新登录")
             uname = str(payload.get("sub") or "")
             p = await resolve_principal_from_username(
                 uname,
@@ -1473,6 +1477,8 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "price_cache_hit_per_1m": m.price_cache_hit_per_1m,
         "price_cache_write_per_1m": m.price_cache_write_per_1m,
         "discount_rate": m.discount_rate,
+        "billing_mode": (getattr(m, "billing_mode", None) or "token"),
+        "billing_config": parse_billing_config(getattr(m, "billing_config_json", None)),
         "off_peak_enabled": m.off_peak_enabled,
         "off_peak_mode": effective_off_peak_mode,
         "off_peak_rules": off_peak_rules,
@@ -1535,6 +1541,10 @@ async def create_managed_model(
     p = await _load_provider_full(db, body.provider_id)
     if body.bound_key_id is not None and not any(k.id == body.bound_key_id for k in p.api_keys):
         raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于该供应商")
+    try:
+        b_mode, b_cfg = validate_billing_config(body.billing_mode, body.billing_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"计费规则配置校验失败：{exc}") from exc
 
     m = ProviderModel(
         provider_id=body.provider_id,
@@ -1550,6 +1560,8 @@ async def create_managed_model(
         price_cache_hit_per_1m=0.0 if body.is_always_free else body.price_cache_hit_per_1m,
         price_cache_write_per_1m=0.0 if body.is_always_free else body.price_cache_write_per_1m,
         discount_rate=body.discount_rate,
+        billing_mode=b_mode,
+        billing_config_json=json.dumps(b_cfg, ensure_ascii=False),
         off_peak_enabled=False if body.is_always_free else body.off_peak_enabled,
         off_peak_mode=body.off_peak_mode,
         off_peak_rules_json=json.dumps([r.model_dump() for r in body.off_peak_rules], ensure_ascii=False),
@@ -1634,6 +1646,15 @@ async def update_managed_model(
         m.output_modalities = ",".join(data.pop("output_modalities"))
     if "capabilities" in data:
         m.capabilities_json = json.dumps(data.pop("capabilities"), ensure_ascii=False)
+    if "billing_mode" in data or "billing_config" in data:
+        next_mode = data.pop("billing_mode", getattr(m, "billing_mode", "token") or "token")
+        next_cfg = data.pop("billing_config", parse_billing_config(getattr(m, "billing_config_json", None)))
+        try:
+            v_mode, v_cfg = validate_billing_config(next_mode, next_cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"计费规则配置校验失败：{exc}") from exc
+        m.billing_mode = v_mode
+        m.billing_config_json = json.dumps(v_cfg, ensure_ascii=False)
 
     clear_sunset = data.pop("clear_sunset", False)
     if clear_sunset:
@@ -1813,12 +1834,7 @@ async def list_models_summary(
 
 
 def _mask_app_key(raw: str) -> str:
-    s = (raw or "").strip()
-    if not s:
-        return ""
-    if len(s) <= 12:
-        return s[:4] + "••••" + s[-2:]
-    return s[:8] + "••••" + s[-4:]
+    return mask_app_key(raw)
 
 
 def _key_to_dict(
@@ -2218,6 +2234,7 @@ async def rotate_key(
         )
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins")
     detail_msg = f"平滑轮换应用 Key（旧 Key 宽限期 {grace_hours} 小时）" if grace_hours > 0 else "立即重置应用 App Key"
     await record_admin_audit(
         db, principal, action="app.rotate_key", resource_type="app", resource_name=k.name, detail=detail_msg, request=request
@@ -2287,6 +2304,7 @@ async def delete_key(
 
     cost_anomaly_guard_plugin.unfreeze(key_id)
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins")
     await record_admin_audit(
         db,
         principal,
@@ -2578,11 +2596,19 @@ async def get_stats(
     # and never loads heavy plugin_trace_json blobs into Python memory).
     tz_offset_h = int(settings.omnigate_timezone_offset_hours)
     is_daily = bool(days is not None and days > 2)
-    is_sqlite = settings.omnigate_database_url.startswith("sqlite")
+    db_url_low = settings.omnigate_database_url.lower()
+    is_sqlite = db_url_low.startswith("sqlite")
+    is_mysql = db_url_low.startswith(("mysql", "mariadb"))
     if is_sqlite:
         tz_mod = f"{tz_offset_h:+d} hours"
         sql_fmt = "%Y-%m-%d" if is_daily else "%Y-%m-%d %H:00"
         bucket_expr = func.strftime(sql_fmt, func.datetime(AuditLog.created_at, tz_mod))
+    elif is_mysql:
+        mysql_fmt = "%Y-%m-%d" if is_daily else "%Y-%m-%d %H:00"
+        bucket_expr = func.date_format(
+            func.date_add(AuditLog.created_at, text(f"INTERVAL {tz_offset_h} HOUR")),
+            mysql_fmt,
+        )
     else:
         pg_fmt = "YYYY-MM-DD" if is_daily else "YYYY-MM-DD HH24:00"
         bucket_expr = func.to_char(
@@ -2929,6 +2955,7 @@ async def create_alert(
     await db.commit()
     await db.refresh(a)
     await alert_dispatcher.sync_enabled_count(db)
+    await cluster_manager.broadcast_reload("alerts")
     await record_admin_audit(
         db, principal, action="alert.create", resource_type="alert", resource_name=a.name, detail=f"channel={a.channel_type}", request=request
     )
@@ -2963,6 +2990,7 @@ async def update_alert(
     await db.commit()
     await db.refresh(a)
     await alert_dispatcher.sync_enabled_count(db)
+    await cluster_manager.broadcast_reload("alerts")
     await record_admin_audit(
         db, principal, action="alert.update", resource_type="alert", resource_name=a.name, detail=f"enabled={a.enabled}", request=request
     )
@@ -2985,6 +3013,7 @@ async def delete_alert(
     await db.delete(a)
     await db.commit()
     await alert_dispatcher.sync_enabled_count(db)
+    await cluster_manager.broadcast_reload("alerts")
     await record_admin_audit(
         db, principal, action="alert.delete", resource_type="alert", resource_name=aname, request=request
     )
@@ -4732,6 +4761,7 @@ async def import_config_bundle(
             await db.rollback()
             raise HTTPException(status_code=409, detail="导入配置失败：存在冲突的唯一标识") from exc
         await plugin_manager.sync_from_db(db)
+        await cluster_manager.broadcast_reload("plugins")
         await record_admin_audit(
             db,
             principal,
@@ -4813,6 +4843,13 @@ _FORBIDDEN_PLUGIN_ATTRS = {
 }
 
 
+_ALLOWED_EXTERNAL_APP_MODULES = {
+    "app.core.plugin_engine",
+    "app.core.errors",
+    "app.core.billing_rules",
+}
+
+
 def _validate_external_plugin_ast(code: str, filename: str) -> None:
     """Static AST security guard for Plugin IDE preventing arbitrary OS/filesystem/network/sandbox escape."""
     try:
@@ -4823,24 +4860,30 @@ def _validate_external_plugin_ast(code: str, filename: str) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = (alias.name or "").split(".", 1)[0]
+                mod_name = (alias.name or "").strip()
+                root_mod = mod_name.split(".", 1)[0]
                 if root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"安全策略拦截：外部插件禁止导入高危模块「{alias.name}」",
+                        detail=f"安全策略拦截：外部插件禁止导入高危模块「{mod_name}」",
+                    )
+                if root_mod == "app" and mod_name not in _ALLOWED_EXTERNAL_APP_MODULES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"安全策略拦截：外部插件仅允许导入 app.core.plugin_engine / app.core.errors / app.core.billing_rules，禁止访问「{mod_name}」",
                     )
         elif isinstance(node, ast.ImportFrom):
-            mod_name = node.module or ""
+            mod_name = (node.module or "").strip()
             root_mod = mod_name.split(".", 1)[0]
             if node.level > 0 or root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
                 raise HTTPException(
                     status_code=400,
                     detail=f"安全策略拦截：外部插件禁止从「{mod_name or '.'}」导入模块",
                 )
-            if mod_name.startswith("app.") and mod_name not in {"app.core.plugin_engine", "app.core.errors"}:
+            if root_mod == "app" and mod_name not in _ALLOWED_EXTERNAL_APP_MODULES:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"安全策略拦截：外部插件仅允许从 app.core.plugin_engine / app.core.errors 导入，禁止访问「{mod_name}」",
+                    detail=f"安全策略拦截：外部插件仅允许从 app.core.plugin_engine / app.core.errors / app.core.billing_rules 导入，禁止访问「{mod_name}」",
                 )
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PLUGIN_CALLS:

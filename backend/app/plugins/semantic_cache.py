@@ -104,6 +104,7 @@ class SemanticCacheEntry:
     expires_at: float
     dense_vector: list[float] = field(default_factory=list)
     dense_norm: float = 0.0
+    embedding_model: str = ""
 
 
 class SemanticCachePlugin(BasePlugin):
@@ -221,7 +222,13 @@ class SemanticCachePlugin(BasePlugin):
             return [], 0.0
 
         try:
-            pm = (
+            from app.plugins.router_fallback import RouterFallbackPlugin
+
+            allowed_regions, region_conflict = RouterFallbackPlugin._resolve_allowed_regions(ctx)
+            if region_conflict:
+                return [], 0.0
+
+            candidates = (
                 await ctx.db.execute(
                     select(ProviderModel)
                     .join(Provider, ProviderModel.provider_id == Provider.id)
@@ -235,9 +242,20 @@ class SemanticCachePlugin(BasePlugin):
                         ProviderModel.model_name == embedding_model,
                     )
                     .order_by(ProviderModel.priority, ProviderModel.id)
-                    .limit(1)
                 )
-            ).scalar_one_or_none()
+            ).scalars().all()
+
+            pm: ProviderModel | None = None
+            for cand_pm in candidates:
+                if cand_pm.provider is None:
+                    continue
+                if allowed_regions:
+                    prov_region = (getattr(cand_pm.provider, "region", "") or "global").strip().lower()
+                    if prov_region not in allowed_regions:
+                        continue
+                pm = cand_pm
+                break
+
             if pm is None or pm.provider is None:
                 return [], 0.0
 
@@ -253,8 +271,43 @@ class SemanticCachePlugin(BasePlugin):
                 return dims, _dense_norm(dims)
 
             key_rec = pm.bound_key
-            if key_rec is None or not key_rec.enabled:
-                key_rec = next((k for k in (prov.api_keys or []) if k.enabled and decrypt_secret(k.api_key).strip()), None)
+            bound_ready = bool(key_rec is not None and key_rec.enabled and decrypt_secret(key_rec.api_key).strip())
+            if not bound_ready:
+                if getattr(pm, "bound_key_id", None) and not bool(getattr(pm, "fallback_to_backup_keys", True)):
+                    return [], 0.0
+                key_rec = None
+                for k in (prov.api_keys or []):
+                    if not k.enabled or not decrypt_secret(k.api_key).strip():
+                        continue
+                    if (
+                        bool(getattr(pm, "stop_on_free_exhausted", False))
+                        and int(getattr(k, "free_quota_tokens", 0) or 0) > 0
+                        and int(getattr(k, "used_free_tokens", 0) or 0) >= int(getattr(k, "free_quota_tokens", 0) or 0)
+                    ):
+                        continue
+                    key_rec = k
+                    break
+            elif (
+                bool(getattr(pm, "stop_on_free_exhausted", False))
+                and int(getattr(key_rec, "free_quota_tokens", 0) or 0) > 0
+                and int(getattr(key_rec, "used_free_tokens", 0) or 0) >= int(getattr(key_rec, "free_quota_tokens", 0) or 0)
+            ):
+                if not bool(getattr(pm, "fallback_to_backup_keys", True)):
+                    return [], 0.0
+                key_rec = next(
+                    (
+                        k
+                        for k in (prov.api_keys or [])
+                        if k.id != key_rec.id
+                        and k.enabled
+                        and decrypt_secret(k.api_key).strip()
+                        and not (
+                            int(getattr(k, "free_quota_tokens", 0) or 0) > 0
+                            and int(getattr(k, "used_free_tokens", 0) or 0) >= int(getattr(k, "free_quota_tokens", 0) or 0)
+                        )
+                    ),
+                    None,
+                )
             api_secret = decrypt_secret(key_rec.api_key).strip() if key_rec else ""
             if adapter.preset.requires_api_key and not api_secret:
                 return [], 0.0
@@ -315,6 +368,7 @@ class SemanticCachePlugin(BasePlugin):
             if dense_vec:
                 ctx.extra_params["_semantic_dense_vec"] = dense_vec
                 ctx.extra_params["_semantic_dense_norm"] = dense_n
+                ctx.extra_params["_semantic_embedding_model"] = emb_model
 
         vec, norm = _text_to_vector(query)
         if not dense_vec and (mode == "embedding" or not vec):
@@ -338,7 +392,7 @@ class SemanticCachePlugin(BasePlugin):
                 continue
             alive.append(entry)
             if entry.tenant == tenant and entry.model == cache_model:
-                if dense_vec and entry.dense_vector:
+                if dense_vec and entry.dense_vector and entry.embedding_model == emb_model:
                     score = _dense_cosine_similarity(dense_vec, dense_n, entry.dense_vector, entry.dense_norm)
                     used_m = "embedding"
                 elif mode != "embedding" and vec and entry.vector:
@@ -417,6 +471,7 @@ class SemanticCachePlugin(BasePlugin):
                 expires_at=time.monotonic() + ttl,
                 dense_vector=list(dense_vec) if isinstance(dense_vec, list) else [],
                 dense_norm=dense_n,
+                embedding_model=str(ctx.extra_params.get("_semantic_embedding_model") or ""),
             )
         )
         kind_tag = "稠密+稀疏" if dense_vec else "稀疏"

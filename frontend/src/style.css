@@ -160,6 +160,7 @@ input[type="range"] {
 [data-theme="dark"] input[type="datetime-local"]::-webkit-calendar-picker-indicator,
 [data-theme="dark"] input[type="time"]::-webkit-calendar-picker-indicator,
 [data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: invert(0.85);
   opacity: 0.85;
   cursor: pointer;
 }
@@ -167,6 +168,11 @@ input[type="range"] {
 [data-theme="dark"] input[type="time"]::-webkit-calendar-picker-indicator:hover,
 [data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator:hover {
   opacity: 1;
+}
+[data-theme="dark"] select option,
+[data-theme="dark"] select optgroup {
+  background-color: var(--og-card);
+  color: var(--og-text);
 }
 .og-code {
   background-color: var(--og-code-bg);
@@ -515,6 +521,22 @@ button.og-badge-danger:active:not(:disabled) {
   background-color: var(--og-accent);
   color: #ffffff;
   border-color: var(--og-accent);
+}
+
+/* Tactile keycap badge for keyboard shortcuts */
+.og-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.1rem 0.38rem;
+  border-radius: 0.35rem;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.25;
+  background-color: var(--og-card);
+  color: var(--og-muted);
+  border: 1px solid var(--og-border-strong);
+  box-shadow: 0 1px 0 var(--og-border-strong);
 }
 
 @keyframes ogToastIn {

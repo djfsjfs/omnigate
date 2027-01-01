@@ -32,9 +32,9 @@ const calc = computed(() => {
   const pIn = Number.isFinite(Number(props.priceIn)) ? Math.max(0, Number(props.priceIn)) : 0
   const pOut = Number.isFinite(Number(props.priceOut)) ? Math.max(0, Number(props.priceOut)) : 0
   const pCache = Number.isFinite(Number(props.priceCacheHit)) ? Math.max(0, Number(props.priceCacheHit)) : 0
-  const disc = Number.isFinite(Number(props.discountRate)) && Number(props.discountRate) > 0 ? Number(props.discountRate) : 1
+  const disc = Number.isFinite(Number(props.discountRate)) && Number(props.discountRate) >= 0 ? Number(props.discountRate) : 1
   const offDisc =
-    Number.isFinite(Number(props.offPeakDiscount)) && Number(props.offPeakDiscount) > 0 ? Number(props.offPeakDiscount) : 1
+    Number.isFinite(Number(props.offPeakDiscount)) && Number(props.offPeakDiscount) >= 0 ? Number(props.offPeakDiscount) : 1
 
   const baseCost = inM * pIn + outM * pOut
   const rawWithCache = freshInM * pIn + cachedInM * pCache + outM * pOut

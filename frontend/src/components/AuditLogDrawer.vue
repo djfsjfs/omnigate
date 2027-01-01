@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, type AuditLogItem } from '../api/client'
 
 const props = defineProps<{
@@ -23,6 +23,23 @@ const loadingCapture = ref(false)
 const captureLoaded = ref(false)
 const captureError = ref('')
 const capturedResponse = ref<{ response_text?: string; reasoning_text?: string; finish_reason?: string } | null>(null)
+const traceFilterMode = ref<'all' | 'issues'>('all')
+
+const issueTraceCount = computed(() =>
+  (props.log.plugin_trace || []).filter((t) => t.status === 'warn' || t.status === 'error').length
+)
+const visiblePluginTrace = computed(() => {
+  const list = props.log.plugin_trace || []
+  return traceFilterMode.value === 'issues' ? list.filter((t) => t.status === 'warn' || t.status === 'error') : list
+})
+
+function tagBadgeClass(tag: string): string {
+  const t = tag.toLowerCase()
+  if (t.includes('blocked') || t.startsWith('ws_cutoff:')) return 'og-badge-danger'
+  if (t.includes('fallback') || t.includes('pii') || t.includes('guard') || t.includes('trimmed')) return 'og-badge-warn'
+  if (t.includes('cache') || t.startsWith('billing:') || t === 'realtime_ws') return 'og-badge-success'
+  return 'og-badge-accent'
+}
 
 async function loadObjectCapture() {
   if (loadingCapture.value) return
@@ -77,7 +94,7 @@ function copyLocal(key: string, text: string, label: string) {
             >
               HTTP {{ log.status_code }}
             </span>
-            <span v-for="t in log.tags" :key="t" class="og-badge-accent px-1.5 py-0.5 rounded font-mono">{{ t }}</span>
+            <span v-for="t in log.tags" :key="t" :class="tagBadgeClass(t)" class="px-1.5 py-0.5 rounded font-mono">{{ t }}</span>
           </div>
           <div class="flex items-center gap-2 font-mono og-muted flex-wrap">
             <span>{{ log.request_id }}</span>
@@ -212,18 +229,49 @@ function copyLocal(key: string, text: string, label: string) {
         </div>
 
         <div class="space-y-2">
-          <div class="font-semibold">策略插件执行链路 ({{ log.plugin_trace.length }})</div>
-          <div v-if="!log.plugin_trace.length" class="og-muted py-6 text-center og-surface border rounded-xl">
-            无插件轨迹记录
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold">策略插件执行链路 ({{ log.plugin_trace.length }})</span>
+            <div v-if="issueTraceCount > 0" class="flex p-0.5 rounded-lg og-surface border text-[11px]">
+              <button
+                type="button"
+                @click="traceFilterMode = 'all'"
+                :class="traceFilterMode === 'all' ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-0.5 rounded cursor-pointer transition"
+              >
+                全部 ({{ log.plugin_trace.length }})
+              </button>
+              <button
+                type="button"
+                @click="traceFilterMode = 'issues'"
+                :class="traceFilterMode === 'issues' ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-0.5 rounded cursor-pointer transition"
+              >
+                告警/异常 ({{ issueTraceCount }})
+              </button>
+            </div>
+          </div>
+          <div v-if="!visiblePluginTrace.length" class="og-muted py-6 text-center og-surface border rounded-xl">
+            {{ traceFilterMode === 'issues' ? '无异常或告警步骤' : '无插件轨迹记录' }}
           </div>
           <div
-            v-for="(item, idx) in log.plugin_trace"
+            v-for="(item, idx) in visiblePluginTrace"
             :key="idx"
-            :class="item.status === 'error' ? 'og-badge-danger' : item.status === 'warn' ? 'og-badge-warn' : 'og-badge-success'"
+            :class="
+              item.status === 'error'
+                ? 'og-badge-danger'
+                : item.status === 'warn'
+                  ? 'og-badge-warn'
+                  : item.status === 'skipped'
+                    ? 'og-surface og-muted border'
+                    : 'og-badge-success'
+            "
             class="p-3 rounded-xl space-y-1"
           >
             <div class="flex items-center justify-between font-semibold">
-              <span><span class="font-mono mr-1">[P{{ item.priority }}]</span>{{ pluginTitle(item.plugin) }}</span>
+              <span>
+                <span class="font-mono mr-1">[P{{ item.priority }}]</span>{{ pluginTitle(item.plugin) }}
+                <span v-if="item.status === 'skipped'" class="ml-1.5 text-[10px] font-normal og-muted">(已跳过)</span>
+              </span>
               <span class="font-mono">{{ item.phase }} · {{ item.duration_ms }}ms</span>
             </div>
             <div class="leading-relaxed">{{ item.detail }}</div>
@@ -235,6 +283,7 @@ function copyLocal(key: string, text: string, label: string) {
         <div class="flex items-center gap-2">
           <button
             v-if="canReplay"
+            type="button"
             @click="$emit('replay', log)"
             class="og-btn-primary px-3.5 py-2 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1.5"
           >
@@ -249,7 +298,7 @@ function copyLocal(key: string, text: string, label: string) {
             {{ copiedKey === 'json' ? '✓ 已复制 JSON' : '复制完整 JSON' }}
           </button>
         </div>
-        <button @click="$emit('close')" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
+        <button type="button" @click="$emit('close')" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
           关闭 (Esc)
         </button>
       </div>

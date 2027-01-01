@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.adaptive_router import adaptive_router
 from app.core.batch_runner import batch_runner, serialize_batch_job, serialize_batch_job_async
+from app.core.cluster import cluster_manager
 from app.core.log_storage import log_storage
 from app.core.config_snapshots import (
     compute_bundle_diff,
@@ -253,6 +254,7 @@ async def update_shadow_config(
     row.config_json = json.dumps(cfg, ensure_ascii=False)
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins")
     await _audit(db, principal, action="shadow.update", resource_type="plugin", resource_name="router_fallback", detail=body.model_dump(), request=request)
     return {"config": body.model_dump()}
 

@@ -130,9 +130,10 @@ async function runImport(dryRun: boolean) {
             confirmText: '确认应用导入',
             tone: 'warn',
           })
-        : typeof window !== 'undefined'
-          ? window.confirm(`确认应用导入？\n${detail}`)
-          : true
+        : false
+      if (!props.confirmAction) {
+        emit('toast', '缺少确认对话框组件，已安全取消高危导入操作', 'warn')
+      }
     } finally {
       confirmingImport = false
     }

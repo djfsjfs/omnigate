@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cluster import cluster_manager
 from app.core.plugin_engine import plugin_manager
 from app.db.models import ConfigSnapshot, PluginConfig, PromptTemplate, RoutingRule
 
@@ -250,6 +251,7 @@ async def rollback_to_snapshot(
 
     await db.commit()
     await plugin_manager.sync_from_db(db)
+    await cluster_manager.broadcast_reload("plugins")
     return {
         "ok": True,
         "restored_version": target_version,

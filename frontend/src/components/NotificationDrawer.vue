@@ -52,6 +52,9 @@ const inboxFilter = ref<'all' | 'unread' | 'sunset' | 'approval' | 'finops_repor
 const checkingSunsets = ref(false)
 const markingAll = ref(false)
 
+const isSunsetCategory = (cat?: string | null) =>
+  cat === 'sunset' || cat === 'model_sunset' || cat === 'deprecation'
+
 const categoryCounts = computed(() => {
   let sunset = 0
   let approval = 0
@@ -59,7 +62,7 @@ const categoryCounts = computed(() => {
   for (const it of props.items) {
     if (it.category === 'approval') approval++
     else if (it.category === 'finops_report') finops++
-    else sunset++
+    else if (isSunsetCategory(it.category)) sunset++
   }
   return { sunset, approval, finops }
 })
@@ -67,7 +70,7 @@ const categoryCounts = computed(() => {
 const filteredNotifications = computed(() =>
   props.items.filter((it) => {
     if (inboxFilter.value === 'unread') return !it.is_read
-    if (inboxFilter.value === 'sunset') return it.category !== 'approval' && it.category !== 'finops_report'
+    if (inboxFilter.value === 'sunset') return isSunsetCategory(it.category)
     if (inboxFilter.value === 'approval') return it.category === 'approval'
     if (inboxFilter.value === 'finops_report') return it.category === 'finops_report'
     return true
@@ -460,11 +463,11 @@ onMounted(() => {
                       ? '审批通知'
                       : item.category === 'finops_report'
                         ? '成本报表'
-                        : item.level === 'critical'
-                          ? '已下线'
-                          : item.level === 'warning'
-                            ? '下线预警'
-                            : '通知'
+                        : isSunsetCategory(item.category)
+                          ? item.level === 'critical'
+                            ? '已下线'
+                            : '下线预警'
+                          : '系统通知'
                   }}
                 </span>
                 <span class="font-semibold truncate">{{ item.title }}</span>

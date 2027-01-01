@@ -117,7 +117,8 @@ function toggleSelect(name: string) {
 }
 
 function selectAllNew() {
-  selectedNames.value = candidateModels.value.filter((m) => !existingSet.value.has(m))
+  const visibleNew = filteredCandidateModels.value.filter((m) => !existingSet.value.has(m))
+  selectedNames.value = Array.from(new Set([...selectedNames.value, ...visibleNew]))
 }
 
 async function submitBatch() {
@@ -244,7 +245,9 @@ defineExpose({
                 <input v-model="hideExisting" type="checkbox" />
                 <span>隐藏已存在</span>
               </label>
-              <button type="button" @click="selectAllNew" class="og-action-link" style="color: var(--og-accent-text)">全选未导入</button>
+              <button type="button" @click="selectAllNew" class="og-action-link" style="color: var(--og-accent-text)">
+                {{ searchQuery.trim() ? '全选当前筛选' : '全选未导入' }}
+              </button>
               <button type="button" @click="selectedNames = []" class="og-action-link og-muted">清空</button>
             </div>
           </div>

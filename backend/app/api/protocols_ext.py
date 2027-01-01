@@ -9,13 +9,14 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.adaptive_router import adaptive_router
+from app.core.billing_rules import estimate_audio_duration_sec
 from app.core.circuit_breaker import circuit_breakers
 from app.core.errors import build_openai_error_response
 from app.core.http_client import get_http_client
@@ -75,6 +76,9 @@ def _extract_bearer_or_header(authorization: str | None, *alt_keys: str | None) 
     return ""
 
 
+_DETACHED_EXT_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
+
+
 async def _finalize_stream_bg(ctx: PluginContext) -> None:
     try:
         async with AsyncSessionLocal() as sdb:
@@ -82,6 +86,13 @@ async def _finalize_stream_bg(ctx: PluginContext) -> None:
             await plugin_manager.run_after_response(ctx)
     finally:
         auth_quota_plugin.release_for_ctx(ctx)
+
+
+def _schedule_detached_ext_finalize(ctx: PluginContext) -> asyncio.Task[Any]:
+    task = asyncio.create_task(_finalize_stream_bg(ctx))
+    _DETACHED_EXT_FINALIZE_TASKS.add(task)
+    task.add_done_callback(_DETACHED_EXT_FINALIZE_TASKS.discard)
+    return task
 
 
 # ==================== 1. OPENAI RESPONSES API (/v1/responses) ====================
@@ -181,9 +192,11 @@ async def openai_responses_endpoint(
         await plugin_manager.run_before_request(ctx)
     except PluginBlockError as exc:
         ctx.status_code = exc.status_code
-        await plugin_manager.run_on_error(ctx, exc)
-        await plugin_manager.run_after_response(ctx)
-        auth_quota_plugin.release_for_ctx(ctx)
+        try:
+            await plugin_manager.run_on_error(ctx, exc)
+            await plugin_manager.run_after_response(ctx)
+        finally:
+            auth_quota_plugin.release_for_ctx(ctx)
         return build_openai_error_response(
             status_code=exc.status_code,
             code=exc.error_code,
@@ -192,6 +205,9 @@ async def openai_responses_endpoint(
             source="plugin",
             plugin=exc.plugin_name,
         )
+    except BaseException:
+        auth_quota_plugin.release_for_ctx(ctx)
+        raise
 
     resp_id = f"resp_{uuid.uuid4().hex[:16]}"
     msg_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -200,6 +216,7 @@ async def openai_responses_endpoint(
     if body.stream:
 
         async def _sse_gen() -> AsyncGenerator[str, None]:
+            finalized = False
             try:
                 created_evt = {
                     "type": "response.created",
@@ -212,6 +229,9 @@ async def openai_responses_endpoint(
                         yield f"event: response.output_text.delta\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 done_evt = {"type": "response.output_text.done", "item_id": msg_id, "text": ctx.response_text}
                 yield f"event: response.output_text.done\ndata: {json.dumps(done_evt, ensure_ascii=False)}\n\n"
+                finalized = True
+                fin_t = _schedule_detached_ext_finalize(ctx)
+                await asyncio.shield(fin_t)
                 completed_evt = {
                     "type": "response.completed",
                     "response": {
@@ -229,12 +249,22 @@ async def openai_responses_endpoint(
                     },
                 }
                 yield f"event: response.completed\ndata: {json.dumps(completed_evt, ensure_ascii=False)}\n\n"
+            except (asyncio.CancelledError, GeneratorExit):
+                if not finalized:
+                    ctx.status_code = 499
+                    ctx.add_tag("client_disconnected")
+                raise
             except Exception as exc:
                 ctx.status_code = getattr(exc, "status_code", 502) or 502
                 err_evt = {"type": "error", "error": {"message": str(exc)}}
                 yield f"event: error\ndata: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
             finally:
-                await _finalize_stream_bg(ctx)
+                if not finalized:
+                    fin_t = _schedule_detached_ext_finalize(ctx)
+                    try:
+                        await asyncio.shield(fin_t)
+                    except BaseException:
+                        pass
 
         return StreamingResponse(_sse_gen(), media_type="text/event-stream")
 
@@ -345,36 +375,67 @@ async def gemini_native_generate_content(
         await plugin_manager.run_before_request(ctx)
     except PluginBlockError as exc:
         ctx.status_code = exc.status_code
-        await plugin_manager.run_on_error(ctx, exc)
-        await plugin_manager.run_after_response(ctx)
-        auth_quota_plugin.release_for_ctx(ctx)
+        try:
+            await plugin_manager.run_on_error(ctx, exc)
+            await plugin_manager.run_after_response(ctx)
+        finally:
+            auth_quota_plugin.release_for_ctx(ctx)
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": {"code": exc.status_code, "message": exc.message, "status": exc.error_code.upper()}},
             headers={"X-OmniGate-Request-Id": ctx.request_id},
         )
+    except BaseException:
+        auth_quota_plugin.release_for_ctx(ctx)
+        raise
 
     if is_stream:
 
         async def _gem_sse() -> AsyncGenerator[str, None]:
+            finalized = False
+            emitted_finish = False
             try:
                 async for delta in execute_stream_with_fallback(ctx):
-                    if delta.content or delta.reasoning_content or delta.tool_calls:
+                    if delta.content or delta.reasoning_content or delta.tool_calls or delta.finish_reason:
+                        if delta.finish_reason:
+                            emitted_finish = True
                         chunk_resp = openai_result_to_gemini_response(
                             model=model_name,
                             text=delta.content,
                             reasoning=delta.reasoning_content,
                             tool_calls=delta.tool_calls,
-                            finish_reason=delta.finish_reason or "stop",
+                            finish_reason=delta.finish_reason,
                             prompt_tokens=ctx.prompt_tokens,
                             completion_tokens=ctx.completion_tokens,
                         )
                         yield f"data: {json.dumps(chunk_resp, ensure_ascii=False)}\n\n"
+                finalized = True
+                fin_t = _schedule_detached_ext_finalize(ctx)
+                await asyncio.shield(fin_t)
+                if not emitted_finish:
+                    final_chunk = openai_result_to_gemini_response(
+                        model=model_name,
+                        text="",
+                        finish_reason=ctx.finish_reason or "stop",
+                        prompt_tokens=ctx.prompt_tokens,
+                        completion_tokens=ctx.completion_tokens,
+                    )
+                    yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
+            except (asyncio.CancelledError, GeneratorExit):
+                if not finalized:
+                    ctx.status_code = 499
+                    ctx.add_tag("client_disconnected")
+                raise
             except Exception as exc:
                 ctx.status_code = getattr(exc, "status_code", 502) or 502
                 yield f"data: {json.dumps({'error': {'code': ctx.status_code, 'message': str(exc)}}, ensure_ascii=False)}\n\n"
             finally:
-                await _finalize_stream_bg(ctx)
+                if not finalized:
+                    fin_t = _schedule_detached_ext_finalize(ctx)
+                    try:
+                        await asyncio.shield(fin_t)
+                    except BaseException:
+                        pass
 
         return StreamingResponse(_gem_sse(), media_type="text/event-stream")
 
@@ -438,11 +499,19 @@ async def openai_images_generations(
     db: AsyncSession = Depends(get_db),
 ):
     app_key = _extract_bearer_or_header(authorization)
+    req_dump = body.model_dump()
     ctx = PluginContext(
         api_key=app_key,
         logical_model=body.model,
         messages=[{"role": "user", "content": body.prompt}],
         extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        raw_request_body=req_dump,
+        billing_metrics={
+            "image_count": body.n,
+            "resolution": str(req_dump.get("size") or req_dump.get("resolution") or "1024x1024").lower(),
+            "quality": str(req_dump.get("quality") or "standard").lower(),
+            "request_count": 1,
+        },
         client_ip=extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip()[:120],
         db=db,
@@ -458,28 +527,50 @@ async def openai_images_generations(
             ctx.selected_candidate = cand
             adapter = provider_registry.get(cand.provider.adapter_type)
             if adapter.is_mock_mode(cand.provider):
+                mock_resp = {
+                    "created": int(time.time()),
+                    "data": [{"b64_json": _MOCK_PNG_B64, "revised_prompt": body.prompt} for _ in range(body.n)],
+                }
+                ctx.raw_response_body = mock_resp
+                ctx.billing_metrics["image_count"] = len(mock_resp["data"])
                 ctx.prompt_tokens = max(1, len(body.prompt) // 2)
                 ctx.completion_tokens = 256 * body.n
                 await plugin_manager.run_after_response(ctx)
                 return JSONResponse(
-                    content={
-                        "created": int(time.time()),
-                        "data": [{"b64_json": _MOCK_PNG_B64, "revised_prompt": body.prompt} for _ in range(body.n)],
-                    },
+                    content=mock_resp,
                     headers={"X-OmniGate-Request-Id": ctx.request_id},
                 )
+            bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
+            t0 = time.monotonic()
             url = adapter.images_endpoint(cand.provider)
-            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            try:
+                await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            except HTTPException as exc:
+                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
             headers = adapter.build_headers(cand.provider, cand.api_key_secret)
-            payload = {**body.model_dump(), "model": cand.provider_model.upstream_model}
-            resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
-            if resp.status_code >= 400:
-                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+            payload = {**req_dump, "model": cand.provider_model.upstream_model}
+            try:
+                resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
+                if resp.status_code >= 400:
+                    if resp.status_code >= 500 or resp.status_code == 429:
+                        circuit_breakers.record_failure(bk)
+                        adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                    last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                    continue
+                resp_json = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                circuit_breakers.record_failure(bk)
+                adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                last_err = UpstreamError(502, f"上游图像接口调用异常: {exc}", cand.display_target)
                 continue
+            circuit_breakers.record_success(bk)
+            ctx.raw_response_body = resp_json if isinstance(resp_json, dict) else {}
+            if isinstance(resp_json, dict) and isinstance(resp_json.get("data"), list):
+                ctx.billing_metrics["image_count"] = len(resp_json["data"])
             ctx.prompt_tokens = max(1, len(body.prompt) // 2)
-            ctx.completion_tokens = 256 * body.n
+            ctx.completion_tokens = 256 * int(ctx.billing_metrics.get("image_count") or body.n)
             await plugin_manager.run_after_response(ctx)
-            return JSONResponse(content=resp.json(), headers={"X-OmniGate-Request-Id": ctx.request_id})
+            return JSONResponse(content=resp_json, headers={"X-OmniGate-Request-Id": ctx.request_id})
         raise last_err or UpstreamError(502, "所有上游图像生成渠道均失败", "gateway")
     except (PluginBlockError, UpstreamError) as exc:
         ctx.status_code = exc.status_code
@@ -505,11 +596,19 @@ async def openai_audio_speech(
     db: AsyncSession = Depends(get_db),
 ):
     app_key = _extract_bearer_or_header(authorization)
+    req_dump = body.model_dump()
     ctx = PluginContext(
         api_key=app_key,
         logical_model=body.model,
         messages=[{"role": "user", "content": body.input}],
         extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        raw_request_body=req_dump,
+        billing_metrics={
+            "char_count": len(body.input),
+            "voice": body.voice,
+            "response_format": body.response_format,
+            "request_count": 1,
+        },
         client_ip=extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip()[:120],
         db=db,
@@ -525,28 +624,49 @@ async def openai_audio_speech(
             ctx.selected_candidate = cand
             adapter = provider_registry.get(cand.provider.adapter_type)
             if adapter.is_mock_mode(cand.provider):
+                wav_data = _minimal_silent_wav_bytes()
+                ctx.billing_metrics["audio_bytes"] = len(wav_data)
+                ctx.billing_metrics["duration_sec"] = estimate_audio_duration_sec(wav_data, "audio/wav", "speech.wav")
                 ctx.prompt_tokens = max(1, len(body.input) // 2)
                 ctx.completion_tokens = max(1, len(body.input) // 2)
                 await plugin_manager.run_after_response(ctx)
                 return Response(
-                    content=_minimal_silent_wav_bytes(),
+                    content=wav_data,
                     media_type="audio/wav",
                     headers={"X-OmniGate-Request-Id": ctx.request_id},
                 )
+            bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
+            t0 = time.monotonic()
             url = adapter.audio_speech_endpoint(cand.provider)
-            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            try:
+                await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            except HTTPException as exc:
+                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
             headers = adapter.build_headers(cand.provider, cand.api_key_secret)
-            payload = {**body.model_dump(), "model": cand.provider_model.upstream_model}
-            resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
-            if resp.status_code >= 400:
-                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+            payload = {**req_dump, "model": cand.provider_model.upstream_model}
+            try:
+                resp = await get_http_client().post(url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec))
+                if resp.status_code >= 400:
+                    if resp.status_code >= 500 or resp.status_code == 429:
+                        circuit_breakers.record_failure(bk)
+                        adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                    last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                    continue
+            except httpx.HTTPError as exc:
+                circuit_breakers.record_failure(bk)
+                adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                last_err = UpstreamError(502, f"上游语音合成接口异常: {exc}", cand.display_target)
                 continue
+            circuit_breakers.record_success(bk)
+            resp_ct = resp.headers.get("content-type", "audio/mpeg")
+            ctx.billing_metrics["audio_bytes"] = len(resp.content)
+            ctx.billing_metrics["duration_sec"] = estimate_audio_duration_sec(resp.content, resp_ct, f"speech.{body.response_format}")
             ctx.prompt_tokens = max(1, len(body.input) // 2)
             ctx.completion_tokens = max(1, len(resp.content) // 512)
             await plugin_manager.run_after_response(ctx)
             return Response(
                 content=resp.content,
-                media_type=resp.headers.get("content-type", "audio/mpeg"),
+                media_type=resp_ct,
                 headers={"X-OmniGate-Request-Id": ctx.request_id},
             )
         raise last_err or UpstreamError(502, "所有上游语音合成渠道均失败", "gateway")
@@ -581,11 +701,21 @@ async def openai_audio_transcriptions(
     extra_fields: dict[str, str] = {}
 
     if "application/json" in ctype:
-        body_json = await request.json()
-        model_name = str(body_json.get("model") or "chat-fast")
-        file_name = str(body_json.get("filename") or "audio.wav")
-        raw_b64 = str(body_json.get("file_base64") or "")
-        file_bytes = base64.b64decode(raw_b64) if raw_b64 else b"mock-audio"
+        try:
+            body_json = await request.json()
+            if not isinstance(body_json, dict):
+                raise ValueError("请求体必须为 JSON 对象")
+            model_name = str(body_json.get("model") or "chat-fast")
+            file_name = str(body_json.get("filename") or "audio.wav")
+            raw_b64 = str(body_json.get("file_base64") or "").strip()
+            file_bytes = base64.b64decode(raw_b64, validate=True) if raw_b64 else b"mock-audio"
+        except Exception as exc:
+            return build_openai_error_response(
+                status_code=400,
+                code="invalid_request",
+                message=f"语音转写 JSON 或 file_base64 参数不合法：{exc}",
+                source="gateway",
+            )
     elif "multipart/form-data" in ctype:
         # Zero-extra-dependency stdlib multipart/form-data parser (no python-multipart required)
         from email.parser import BytesParser
@@ -611,11 +741,18 @@ async def openai_audio_transcriptions(
     else:
         file_bytes = await request.body()
 
+    est_duration = estimate_audio_duration_sec(file_bytes, file_mime, file_name)
     ctx = PluginContext(
         api_key=app_key,
         logical_model=model_name,
         messages=[{"role": "user", "content": f"[audio:{file_name} ({len(file_bytes)} bytes)]"}],
         extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        raw_request_body={"model": model_name, "filename": file_name, "mime_type": file_mime, **extra_fields},
+        billing_metrics={
+            "audio_bytes": len(file_bytes),
+            "duration_sec": est_duration,
+            "request_count": 1,
+        },
         client_ip=extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip()[:120],
         db=db,
@@ -632,25 +769,51 @@ async def openai_audio_transcriptions(
             adapter = provider_registry.get(cand.provider.adapter_type)
             if adapter.is_mock_mode(cand.provider):
                 mock_text = f"【OmniGate Mock 转写】已接收音频 {file_name}（{len(file_bytes)} 字节）。"
+                mock_resp = {"text": mock_text, "duration": est_duration}
+                ctx.raw_response_body = mock_resp
+                ctx.billing_metrics["char_count"] = len(mock_text)
                 ctx.prompt_tokens = max(1, len(file_bytes) // 512)
                 ctx.completion_tokens = max(1, len(mock_text) // 2)
                 await plugin_manager.run_after_response(ctx)
-                return JSONResponse(content={"text": mock_text}, headers={"X-OmniGate-Request-Id": ctx.request_id})
+                return JSONResponse(content=mock_resp, headers={"X-OmniGate-Request-Id": ctx.request_id})
+            bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
+            t0 = time.monotonic()
             url = adapter.audio_transcriptions_endpoint(cand.provider)
-            await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            try:
+                await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            except HTTPException as exc:
+                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
             headers = {
                 k: v for k, v in adapter.build_headers(cand.provider, cand.api_key_secret).items() if k.lower() != "content-type"
             }
             data_fields = {**extra_fields, "model": cand.provider_model.upstream_model}
             files = {"file": (file_name, file_bytes, file_mime)}
-            resp = await get_http_client().post(
-                url, headers=headers, data=data_fields, files=files, timeout=httpx.Timeout(cand.provider.timeout_sec)
-            )
-            if resp.status_code >= 400:
-                last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+            try:
+                resp = await get_http_client().post(
+                    url, headers=headers, data=data_fields, files=files, timeout=httpx.Timeout(cand.provider.timeout_sec)
+                )
+                if resp.status_code >= 400:
+                    if resp.status_code >= 500 or resp.status_code == 429:
+                        circuit_breakers.record_failure(bk)
+                        adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                    last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                    continue
+                out_json = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() else {"text": resp.text}
+            except (httpx.HTTPError, ValueError) as exc:
+                circuit_breakers.record_failure(bk)
+                adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                last_err = UpstreamError(502, f"上游语音转写接口异常: {exc}", cand.display_target)
                 continue
+            circuit_breakers.record_success(bk)
             ctx.prompt_tokens = max(1, len(file_bytes) // 512)
-            out_json = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() else {"text": resp.text}
+            if isinstance(out_json, dict):
+                ctx.raw_response_body = out_json
+                if out_json.get("duration") is not None:
+                    try:
+                        ctx.billing_metrics["duration_sec"] = float(out_json["duration"])
+                    except (TypeError, ValueError):
+                        pass
+                ctx.billing_metrics["char_count"] = len(str(out_json.get("text") or ""))
             ctx.completion_tokens = max(1, len(str(out_json.get("text") or "")) // 2)
             await plugin_manager.run_after_response(ctx)
             return JSONResponse(content=out_json, headers={"X-OmniGate-Request-Id": ctx.request_id})

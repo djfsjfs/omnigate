@@ -75,7 +75,8 @@ async function askV2Confirm(opts: {
   tone?: 'danger' | 'warn' | 'primary'
 }): Promise<boolean> {
   if (props.confirmAction) return await props.confirmAction(opts)
-  return typeof window !== 'undefined' ? window.confirm(opts.message) : true
+  emit('toast', `操作已取消：${opts.title}（未挂载应用内确认框）`, 'warn')
+  return false
 }
 
 function batchProgressPct(b: BatchJobItem): number {
@@ -452,6 +453,7 @@ async function deleteEndUser(id: number) {
   v2Busy.value = `delUser:${id}`
   try {
     await api.deleteEndUserQuota(id)
+    if (editingEndUserId.value === id) cancelEditEndUser()
     emit('toast', '已删除该终端用户限额', 'success')
     await loadTab('users_invoice')
   } catch (e) {

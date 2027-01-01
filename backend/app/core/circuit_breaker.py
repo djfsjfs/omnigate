@@ -118,7 +118,7 @@ class CircuitBreakerRegistry:
             st.opened_at = time.monotonic()
             st.cooldown_override_sec = 0.0
             st.half_open_probe_started_at = 0.0
-        elif action in {"force_close", "success"}:
+        elif action == "force_close":
             st = self._get(channel)
             st.manual_open = False
             st.state = "CLOSED"
@@ -126,6 +126,14 @@ class CircuitBreakerRegistry:
             st.opened_at = 0.0
             st.cooldown_override_sec = 0.0
             st.half_open_probe_started_at = 0.0
+        elif action == "success":
+            st = self._get(channel)
+            if not st.manual_open:
+                st.state = "CLOSED"
+                st.failure_count = 0
+                st.opened_at = 0.0
+                st.cooldown_override_sec = 0.0
+                st.half_open_probe_started_at = 0.0
         elif action == "open":
             st = self._get(channel)
             cd = float(payload.get("cooldown_sec") or self.cooldown_seconds)

@@ -98,7 +98,43 @@ class _InMemoryDocStore(DocumentLogStore):
                 deleted[col] = len(bucket)
                 bucket.clear()
             return deleted
-        return {"audit_traces": 0}
+        cutoff_utc = cutoff if cutoff.tzinfo is not None else cutoff.replace(tzinfo=timezone.utc)
+        removed_traces = 0
+        for rid in list(self.traces.keys()):
+            raw_ts = self.traces[rid].get("created_at")
+            if isinstance(raw_ts, str):
+                try:
+                    ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if ts <= cutoff_utc:
+                        self.traces.pop(rid, None)
+                        removed_traces += 1
+                except ValueError:
+                    pass
+            else:
+                self.traces.pop(rid, None)
+                removed_traces += 1
+        deleted: dict[str, int] = {"audit_traces": removed_traces}
+        for col, bucket in self.details.items():
+            cnt = 0
+            for ref_id in list(bucket.keys()):
+                raw_ts = bucket[ref_id].get("created_at")
+                if isinstance(raw_ts, str):
+                    try:
+                        ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=timezone.utc)
+                        if ts <= cutoff_utc:
+                            bucket.pop(ref_id, None)
+                            cnt += 1
+                    except ValueError:
+                        pass
+                else:
+                    bucket.pop(ref_id, None)
+                    cnt += 1
+            deleted[col] = cnt
+        return deleted
 
     async def health_check(self) -> StorageHealth:
         return StorageHealth(backend=self.backend_name, ok=True, detail="memdoc ok", stats={"traces": len(self.traces)})

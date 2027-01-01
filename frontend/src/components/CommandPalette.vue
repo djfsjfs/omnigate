@@ -102,7 +102,8 @@ function moveSelection(delta: number) {
   })
 }
 
-function executeSelected() {
+function executeSelected(ev?: KeyboardEvent) {
+  if (ev && (ev.isComposing || ev.keyCode === 229)) return
   const chosen = flatVisualItems.value[activeIndex.value] || flatVisualItems.value[0]
   if (chosen) emit('execute', chosen)
 }
@@ -136,7 +137,7 @@ function executeSelected() {
           @keydown.down.prevent="moveSelection(1)"
           @keydown.up.prevent="moveSelection(-1)"
           @keydown.tab.prevent="moveSelection($event.shiftKey ? -1 : 1)"
-          @keydown.enter.prevent="executeSelected"
+          @keydown.enter.prevent="executeSelected($event)"
         />
         <button
           v-if="query"
@@ -180,8 +181,13 @@ function executeSelected() {
           </button>
         </div>
       </div>
-      <div class="px-3 py-2 border-t og-border og-surface flex items-center justify-between text-[11px] og-muted">
-        <span>↑↓ 选择 · ↵ 确认 · Esc 关闭</span>
+      <div class="px-3 py-2 border-t og-border og-surface flex flex-wrap items-center justify-between gap-2 text-[11px] og-muted">
+        <span class="flex items-center gap-1.5 flex-wrap">
+          <kbd class="og-kbd">↑</kbd><kbd class="og-kbd">↓</kbd><span>选择</span>
+          <kbd class="og-kbd">Tab</kbd><span>下一项</span>
+          <kbd class="og-kbd">↵</kbd><span>跳转</span>
+          <kbd class="og-kbd">Esc</kbd><span>关闭</span>
+        </span>
         <span class="font-mono og-tabular">共 {{ items.length }} 项</span>
       </div>
     </div>

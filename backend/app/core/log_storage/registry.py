@@ -145,10 +145,16 @@ def build_object_store_from_config(cfg: dict[str, object], *, strict: bool = Fal
     if name == "inline":
         return InlineBlobStore()
     if name == "local":
+        from pathlib import Path
+
         raw_dir = str(cfg.get("object_local_dir") or "./data/objects").strip() or "./data/objects"
         if "\x00" in raw_dir:
             raise ValueError("本地对象存储目录包含非法字符")
-        return LocalFsBlobStore(base_dir=raw_dir)
+        resolved = Path(raw_dir).resolve()
+        # Prevent pointing object_local_dir at filesystem root or system directories (DoS via os.walk)
+        if resolved == resolved.parent or len(resolved.parts) <= 2 and resolved.anchor:
+            raise ValueError("安全策略拦截：本地对象存储目录不能指向磁盘根目录或顶层系统目录")
+        return LocalFsBlobStore(base_dir=str(resolved))
     if name == "s3":
         endpoint = str(cfg.get("s3_endpoint") or "").strip()
         bucket = str(cfg.get("s3_bucket") or "").strip()

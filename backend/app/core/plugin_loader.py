@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
+from app.core.billing_rules import BaseBillingRulePlugin, billing_rule_registry
 from app.core.plugin_engine import BasePlugin, plugin_manager
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,7 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
     # Preserve existing _global_configs across reload so DB-synced enabled/priority/config values
     # do not momentarily revert to plugin class defaults before sync_from_db() completes.
     plugin_manager.unregister_external(preserve_configs=True)
+    billing_rule_registry.unregister_external()
     # Purge stale omnigate_ext.* module cache entries so deleted files never linger in sys.modules
     for mod_key in [k for k in list(sys.modules.keys()) if k.startswith("omnigate_ext.")]:
         sys.modules.pop(mod_key, None)
@@ -61,9 +63,24 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
                 continue
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
+            before_billing_names = {p["name"] for p in billing_rule_registry.list_plugins()}
             spec.loader.exec_module(module)
+            after_billing_names = {p["name"] for p in billing_rule_registry.list_plugins()}
+            registered_during_exec = after_billing_names - before_billing_names
 
             found_in_file = 0
+            for bname in sorted(registered_during_exec):
+                bplug = billing_rule_registry.get(bname)
+                if bplug is not None:
+                    loaded.append(
+                        {
+                            "name": bplug.name,
+                            "title": bplug.title or bplug.name,
+                            "file": py_file.name,
+                            "kind": "billing_rule_plugin",
+                        }
+                    )
+                    found_in_file += 1
             for _, obj in inspect.getmembers(module, inspect.isclass):
                 if (
                     issubclass(obj, BasePlugin)
@@ -90,12 +107,46 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
                             "name": instance.name,
                             "title": instance.title or instance.name,
                             "file": py_file.name,
+                            "kind": "gateway_plugin",
+                        }
+                    )
+                    found_in_file += 1
+                elif (
+                    issubclass(obj, BaseBillingRulePlugin)
+                    and obj is not BaseBillingRulePlugin
+                    and obj.__module__ == mod_name
+                    and getattr(obj, "name", "")
+                ):
+                    b_instance = obj()
+                    if b_instance.name in registered_during_exec:
+                        # Already registered via register_billing_rule_plugin() at module import time
+                        continue
+                    if billing_rule_registry.get(b_instance.name) is not None:
+                        conflict_kind = (
+                            "已加载扩展计费插件"
+                            if billing_rule_registry.is_external(b_instance.name)
+                            else "内置计费插件"
+                        )
+                        errors.append(
+                            {
+                                "file": py_file.name,
+                                "error": f"计费插件名 '{b_instance.name}' 与{conflict_kind}冲突，禁止覆盖",
+                            }
+                        )
+                        continue
+                    billing_rule_registry.register(b_instance, external=True)
+                    loaded.append(
+                        {
+                            "name": b_instance.name,
+                            "title": b_instance.title or b_instance.name,
+                            "file": py_file.name,
+                            "kind": "billing_rule_plugin",
                         }
                     )
                     found_in_file += 1
 
             if found_in_file == 0:
-                errors.append({"file": py_file.name, "error": "未发现继承 BasePlugin 的有效插件类"})
+                errors.append({"file": py_file.name, "error": "未发现继承 BasePlugin 或 BaseBillingRulePlugin 的有效插件类"})
         except Exception as exc:
             sys.modules.pop(mod_name, None)
             errors.append({"file": py_file.name, "error": str(exc)})

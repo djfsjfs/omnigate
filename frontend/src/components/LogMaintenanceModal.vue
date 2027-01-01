@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   api,
   type LogStorageConfigData,
@@ -71,6 +71,14 @@ const form = reactive({
   archive_on_cleanup: true,
   capture_full_response: false,
 })
+
+watch(
+  form,
+  () => {
+    if (testResult.value) testResult.value = null
+  },
+  { deep: true }
+)
 
 const hasExternalObjectStore = computed(() => {
   const backend = info.value?.log_storage?.object?.backend || 'inline'
@@ -283,9 +291,10 @@ async function runCleanup() {
             confirmText: '确认清空全部日志',
             tone: 'danger',
           })
-        : typeof window !== 'undefined'
-          ? window.confirm('高危确认：保留天数为 0 将永久清空全部历史审计日志，确定继续吗？')
-          : true
+        : false
+      if (!props.confirmAction) {
+        emit('toast', '缺少确认对话框组件，已安全取消全量清空操作', 'warn')
+      }
     } finally {
       confirmingCleanup = false
     }

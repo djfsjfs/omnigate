@@ -162,6 +162,14 @@ async def init_db() -> None:
                     await conn.execute(
                         text("ALTER TABLE provider_models ADD COLUMN sunset_auto_disable BOOLEAN DEFAULT 0")
                     )
+                if "billing_mode" not in pm_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_models ADD COLUMN billing_mode VARCHAR(32) DEFAULT 'token'")
+                    )
+                if "billing_config_json" not in pm_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_models ADD COLUMN billing_config_json TEXT DEFAULT '{}'")
+                    )
 
             pk_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_api_keys)"))).fetchall()}
             if pk_cols:
@@ -318,6 +326,10 @@ async def init_db() -> None:
                 dialect = sync_conn.dialect.name.lower()
                 dt_type = "TIMESTAMP WITH TIME ZONE" if "postgres" in dialect else "DATETIME"
                 table_additions: dict[str, list[tuple[str, str]]] = {
+                    "provider_models": [
+                        ("billing_mode", "VARCHAR(32) DEFAULT 'token'"),
+                        ("billing_config_json", "TEXT DEFAULT '{}'"),
+                    ],
                     "audit_logs": [
                         ("payload_uri", "VARCHAR(512) DEFAULT ''"),
                         ("trace_ref", "VARCHAR(255) DEFAULT ''"),

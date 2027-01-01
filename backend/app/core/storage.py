@@ -35,37 +35,43 @@ local req_id = ARGV[6]
 local cutoff = now_ms - window_ms
 local ttl_sec = math.ceil(window_ms / 1000) + 10
 
-redis.call('ZREMRANGEBYSCORE', rpm_key, '-inf', cutoff)
-redis.call('ZREMRANGEBYSCORE', tpm_key, '-inf', cutoff)
+local has_rpm = (rpm_key ~= '' and string.find(rpm_key, ':_noop_', 1, true) == nil)
+local has_tpm = (tpm_key ~= '' and string.find(tpm_key, ':_noop_', 1, true) == nil)
 
-local cur_rpm = redis.call('ZCARD', rpm_key)
-if max_rpm > 0 and cur_rpm >= max_rpm then
-    return {0, 'rpm', cur_rpm, 0}
-end
-
-local tpm_members = redis.call('ZRANGE', tpm_key, 0, -1)
-local used_tpm = 0
-for _, m in ipairs(tpm_members) do
-    local tok_str = string.match(m, ':(%d+)$')
-    if tok_str then
-        local tok = tonumber(tok_str) or 0
-        used_tpm = used_tpm + tok
+local cur_rpm = 0
+if has_rpm then
+    redis.call('ZREMRANGEBYSCORE', rpm_key, '-inf', cutoff)
+    cur_rpm = redis.call('ZCARD', rpm_key)
+    if max_rpm > 0 and cur_rpm >= max_rpm then
+        return {0, 'rpm', cur_rpm, 0}
     end
 end
 
-if max_tpm > 0 and (used_tpm >= max_tpm or (used_tpm + est_tokens) > max_tpm) then
-    return {0, 'tpm', cur_rpm, used_tpm}
+local used_tpm = 0
+if has_tpm then
+    redis.call('ZREMRANGEBYSCORE', tpm_key, '-inf', cutoff)
+    local tpm_members = redis.call('ZRANGE', tpm_key, 0, -1)
+    for _, m in ipairs(tpm_members) do
+        local tok_str = string.match(m, ':(%d+)$')
+        if tok_str then
+            local tok = tonumber(tok_str) or 0
+            used_tpm = used_tpm + tok
+        end
+    end
+    if max_tpm > 0 and (used_tpm >= max_tpm or (used_tpm + est_tokens) > max_tpm) then
+        return {0, 'tpm', cur_rpm, used_tpm}
+    end
 end
 
-if rpm_key ~= '' then
+if has_rpm then
     redis.call('ZADD', rpm_key, now_ms, req_id)
     redis.call('EXPIRE', rpm_key, ttl_sec)
 end
-if tpm_key ~= '' then
+if has_tpm then
     redis.call('ZADD', tpm_key, now_ms, req_id .. ':' .. tostring(est_tokens))
     redis.call('EXPIRE', tpm_key, ttl_sec)
 end
-return {1, '', cur_rpm + (rpm_key ~= '' and 1 or 0), used_tpm + est_tokens}
+return {1, '', cur_rpm + (has_rpm and 1 or 0), used_tpm + (has_tpm and est_tokens or 0)}
 """
 
 # KEYS[1] = tpm_zset_key
@@ -281,9 +287,12 @@ class RedisRateLimitBackend(RateLimitBackend):
         self._reconcile_script = self._client.register_script(_REDIS_RL_RECONCILE_LUA)
 
     @staticmethod
-    def _cluster_key(kind: str, bucket: str) -> str:
+    def _cluster_key(kind: str, bucket: str, *, fallback_tag_bucket: str = "") -> str:
         # Hash-tag by tenant prefix so RPM and TPM keys for the same app map to the same Redis Cluster slot
-        tag = bucket.split("::model::", 1)[0]
+        effective = bucket or fallback_tag_bucket
+        tag = effective.split("::model::", 1)[0] if effective else "noop"
+        if not bucket:
+            return f"omnigate:rl:{{{tag}}}:_noop_{kind}"
         return f"omnigate:rl:{{{tag}}}:{kind}:{bucket}"
 
     async def check_and_reserve(
@@ -297,10 +306,16 @@ class RedisRateLimitBackend(RateLimitBackend):
         window_sec: int,
         request_id: str,
     ) -> tuple[bool, str, int, int]:
+        if not rpm_bucket and not tpm_bucket:
+            return True, "", 0, 0
         now_ms = int(time.time() * 1000)
         window_ms = max(1000, int(window_sec) * 1000)
+        tag_anchor = rpm_bucket or tpm_bucket
         res = await self._check_script(
-            keys=[self._cluster_key("rpm", rpm_bucket), self._cluster_key("tpm", tpm_bucket)],
+            keys=[
+                self._cluster_key("rpm", rpm_bucket, fallback_tag_bucket=tag_anchor),
+                self._cluster_key("tpm", tpm_bucket, fallback_tag_bucket=tag_anchor),
+            ],
             args=[now_ms, window_ms, max_rpm, max_tpm, est_tokens, request_id],
         )
         allowed = bool(int(res[0]))

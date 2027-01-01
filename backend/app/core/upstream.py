@@ -372,6 +372,8 @@ async def _call_single_candidate_non_stream(cand: RouteCandidate, ctx: PluginCon
         raise UpstreamError(resp.status_code, resp.text[:300], cand.display_target, retry_after_sec=retry_after_sec)
 
     data = resp.json()
+    if isinstance(data, dict):
+        ctx.raw_response_body = data
     if isinstance(data, dict) and data.get("error"):
         err_obj = data["error"]
         err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)

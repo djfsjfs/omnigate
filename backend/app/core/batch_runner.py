@@ -7,7 +7,7 @@ import logging
 import math
 from typing import Any
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -108,21 +108,30 @@ class BatchJobRunner:
         lease_timeout = max(30, int(settings.omnigate_batch_lease_timeout_sec or 120))
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(seconds=lease_timeout)
-        stale_clauses = [
+        stale_cond = or_(
             BatchJob.heartbeat_at.is_(None),
             BatchJob.heartbeat_at < cutoff,
-        ]
+        )
         if own_node_only:
-            stale_clauses.extend(
-                [
-                    BatchJob.worker_id == "",
-                    BatchJob.worker_id == cluster_manager.node_id,
-                ]
+            # On startup / periodic node recovery: reap stale-heartbeat jobs from any dead node AND
+            # orphaned jobs belonging to this node (or legacy empty worker_id), while NEVER killing
+            # healthy peer-node jobs or jobs actively executing in self._active_jobs.
+            reap_scope = or_(
+                stale_cond,
+                BatchJob.worker_id == "",
+                BatchJob.worker_id == cluster_manager.node_id,
             )
+            where_cond = and_(BatchJob.status == "running", reap_scope)
+            if self._active_jobs:
+                where_cond = and_(where_cond, ~BatchJob.batch_id.in_(list(self._active_jobs)))
+        else:
+            where_cond = and_(BatchJob.status == "running", stale_cond)
+            if self._active_jobs:
+                where_cond = and_(where_cond, ~BatchJob.batch_id.in_(list(self._active_jobs)))
         async with AsyncSessionLocal() as db:
             res = await db.execute(
                 update(BatchJob)
-                .where(BatchJob.status == "running", or_(*stale_clauses))
+                .where(where_cond)
                 .values(
                     status="failed",
                     error_message="执行节点重启或租约心跳超时导致任务中断，请重新提交批量任务",

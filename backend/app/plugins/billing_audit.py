@@ -94,6 +94,9 @@ class BillingAuditPlugin(BasePlugin):
         key_department = (getattr(ctx.key_record, "department", "") if ctx.key_record is not None else "") or "默认部门"
 
         has_billable_tokens = (ctx.prompt_tokens + ctx.completion_tokens) > 0
+        has_billable_metrics = bool(ctx.billing_metrics) or (
+            cand is not None and (getattr(cand.provider_model, "billing_mode", "token") or "token") != "token"
+        )
         if ctx.cache_hit or cand is None or (ctx.status_code != 200 and not has_billable_tokens):
             ctx.cost_cny = 0.0
         else:
@@ -111,10 +114,22 @@ class BillingAuditPlugin(BasePlugin):
                 completion_tokens=ctx.completion_tokens,
                 cached_tokens=ctx.cached_tokens,
                 cache_write_tokens=ctx.cache_write_tokens,
+                billing_metrics=ctx.billing_metrics,
+                request_data=ctx.raw_request_body,
+                response_data=ctx.raw_response_body,
             )
             ctx.cost_cny = breakdown.cost_cny
             free_consumed = breakdown.free_tokens_consumed
             cost_summary = breakdown.summary
+            if breakdown.billing_mode and breakdown.billing_mode != "token":
+                ctx.add_tag(f"billing:{breakdown.billing_mode}")
+            used_custom_rule = bool(
+                breakdown.plugin_name
+                or breakdown.formula_used
+                or (breakdown.billing_mode and breakdown.billing_mode != "token")
+            )
+            if not has_billable_tokens and not has_billable_metrics and not used_custom_rule:
+                ctx.cost_cny = 0.0
 
         if ctx.db is None:
             return f"已计量：{cost_summary}"

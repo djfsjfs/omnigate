@@ -147,6 +147,8 @@ class ModelCreateRequest(BaseModel):
     price_cache_hit_per_1m: float = Field(default=0.5, ge=0, le=1_000_000, allow_inf_nan=False)
     price_cache_write_per_1m: float = Field(default=0.0, ge=0, le=1_000_000, allow_inf_nan=False)
     discount_rate: float = Field(default=1.0, gt=0, le=1.0, allow_inf_nan=False)
+    billing_mode: str = "token"
+    billing_config: dict[str, Any] = Field(default_factory=dict)
 
     off_peak_enabled: bool = False
     off_peak_mode: Literal["peak", "off_peak"] = "peak"
@@ -192,6 +194,8 @@ class ModelUpdateRequest(BaseModel):
     price_cache_hit_per_1m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     price_cache_write_per_1m: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     discount_rate: float | None = Field(default=None, gt=0, le=1.0, allow_inf_nan=False)
+    billing_mode: str | None = None
+    billing_config: dict[str, Any] | None = None
 
     off_peak_enabled: bool | None = None
     off_peak_mode: Literal["peak", "off_peak"] | None = None

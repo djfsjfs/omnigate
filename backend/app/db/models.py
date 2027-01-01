@@ -92,6 +92,10 @@ class ProviderModel(Base):
     price_cache_write_per_1m: Mapped[float] = mapped_column(Float, default=0.0)
     discount_rate: Mapped[float] = mapped_column(Float, default=1.0)  # 1.0=原价, 0.5=5折
 
+    # Pluggable multimodal / custom rule billing (token | per_image | per_10k_chars | per_minute | per_request | tiered_matrix | custom_formula | realtime_ws | plugin)
+    billing_mode: Mapped[str] = mapped_column(String(32), default="token")
+    billing_config_json: Mapped[str] = mapped_column(Text, default="{}")
+
     # Off-peak pricing (e.g. DeepSeek 00:30-08:30 50% off)
     off_peak_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     off_peak_mode: Mapped[str] = mapped_column(String(16), default="peak")  # peak | off_peak

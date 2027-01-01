@@ -187,6 +187,7 @@ const modelSummaries = computed(() => {
   return displayModels.value.map((model) => {
     let pass = 0
     let done = 0
+    let latencyCount = 0
     let ttftSum = 0
     let totalMsSum = 0
     let costSum = 0
@@ -195,8 +196,11 @@ const modelSummaries = computed(() => {
       if (!r || r.status === 'idle' || r.status === 'running') continue
       done++
       if (r.status === 'pass') pass++
-      ttftSum += r.ttftMs
-      totalMsSum += r.totalMs
+      if (r.totalMs > 0) {
+        latencyCount++
+        ttftSum += r.ttftMs
+        totalMsSum += r.totalMs
+      }
       costSum += r.costCny
     }
     return {
@@ -204,8 +208,8 @@ const modelSummaries = computed(() => {
       done,
       pass,
       passRate: done ? Math.round((pass / done) * 100) : 0,
-      avgTtft: done ? Math.round(ttftSum / done) : 0,
-      avgTotalMs: done ? Math.round(totalMsSum / done) : 0,
+      avgTtft: latencyCount ? Math.round(ttftSum / latencyCount) : 0,
+      avgTotalMs: latencyCount ? Math.round(totalMsSum / latencyCount) : 0,
       totalCost: costSum,
     }
   })
@@ -377,8 +381,18 @@ function stopBatchEval() {
   emit('toast', '已中止当前批量评测任务', 'warn')
 }
 
+const totalCellCount = computed(() => Object.keys(results.value).length)
+const finishedCellCount = computed(
+  () =>
+    Object.values(results.value).filter((r) => r.status === 'pass' || r.status === 'fail' || r.status === 'error')
+      .length
+)
+const progressDisplayDone = computed(() => (running.value ? completedCount.value : finishedCellCount.value))
+const progressDisplayTotal = computed(() => (running.value ? totalRuns.value : totalCellCount.value))
 const progressPct = computed(() =>
-  totalRuns.value > 0 ? Math.min(100, Math.round((completedCount.value / totalRuns.value) * 100)) : 0
+  progressDisplayTotal.value > 0
+    ? Math.min(100, Math.round((progressDisplayDone.value / progressDisplayTotal.value) * 100))
+    : 0
 )
 
 const statusCounters = computed(() => {
@@ -526,7 +540,7 @@ function exportEvalCsv() {
         <div class="flex items-center gap-2 font-medium">
           <span v-if="running" class="w-2 h-2 rounded-full bg-indigo-500 animate-pulse" />
           <span>{{ running ? '批量评测执行中' : '批量评测进度' }}</span>
-          <span class="font-mono og-muted og-tabular">{{ completedCount }} / {{ totalRuns }} ({{ progressPct }}%)</span>
+          <span class="font-mono og-muted og-tabular">{{ progressDisplayDone }} / {{ progressDisplayTotal }} ({{ progressPct }}%)</span>
         </div>
         <div class="flex items-center gap-2.5 font-mono text-[11px] og-tabular">
           <span style="color: var(--og-success-text)">通过 {{ statusCounters.pass }}</span>

@@ -182,6 +182,7 @@ def gemini_to_openai_request(body: dict[str, Any]) -> tuple[list[dict[str, Any]]
         if sys_txt.strip():
             messages.append({"role": "system", "content": sys_txt.strip()})
 
+    pending_call_ids: dict[str, list[str]] = {}
     for item in body.get("contents") or []:
         if not isinstance(item, dict):
             continue
@@ -206,38 +207,44 @@ def gemini_to_openai_request(body: dict[str, Any]) -> tuple[list[dict[str, Any]]
                 media_blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
             elif isinstance(p.get("functionCall"), dict):
                 fc = p["functionCall"]
+                fn_name = str(fc.get("name") or "tool")
+                call_id = f"call_{uuid.uuid4().hex[:10]}"
+                pending_call_ids.setdefault(fn_name, []).append(call_id)
                 tool_calls.append(
                     {
-                        "id": f"call_{uuid.uuid4().hex[:10]}",
+                        "id": call_id,
                         "type": "function",
                         "function": {
-                            "name": str(fc.get("name") or "tool"),
+                            "name": fn_name,
                             "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
                         },
                     }
                 )
             elif isinstance(p.get("functionResponse"), dict):
                 fr = p["functionResponse"]
+                fn_name = str(fr.get("name") or "tool")
+                q = pending_call_ids.get(fn_name)
+                matched_id = q.pop(0) if q else f"call_{fn_name}"
                 tool_resps.append(
                     {
                         "role": "tool",
-                        "tool_call_id": f"call_{fr.get('name', 'tool')}",
-                        "name": str(fr.get("name") or "tool"),
+                        "tool_call_id": matched_id,
+                        "name": fn_name,
                         "content": json.dumps(fr.get("response") or {}, ensure_ascii=False),
                     }
                 )
 
         if tool_resps:
             messages.extend(tool_resps)
-            continue
         has_media = any(b.get("type") != "text" for b in media_blocks)
-        msg_obj: dict[str, Any] = {
-            "role": role,
-            "content": media_blocks if has_media else "\n".join(text_chunks),
-        }
-        if tool_calls:
-            msg_obj["tool_calls"] = tool_calls
-        messages.append(msg_obj)
+        if text_chunks or has_media or tool_calls or not tool_resps:
+            msg_obj: dict[str, Any] = {
+                "role": role,
+                "content": media_blocks if has_media else "\n".join(text_chunks),
+            }
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+            messages.append(msg_obj)
 
     gen_cfg = body.get("generationConfig") or body.get("generation_config") or {}
     temperature = float(gen_cfg["temperature"]) if gen_cfg.get("temperature") is not None else None
@@ -278,7 +285,7 @@ def openai_result_to_gemini_response(
     text: str,
     reasoning: str = "",
     tool_calls: list[dict[str, Any]] | None = None,
-    finish_reason: str = "stop",
+    finish_reason: str | None = "stop",
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
 ) -> dict[str, Any]:
@@ -297,20 +304,19 @@ def openai_result_to_gemini_response(
             parts.append({"functionCall": {"name": str(fn["name"]), "args": args if isinstance(args, dict) else {}}})
     if not parts:
         parts.append({"text": ""})
-    gem_fin = {
-        "stop": "STOP",
-        "tool_calls": "STOP",
-        "length": "MAX_TOKENS",
-        "content_filter": "SAFETY",
-    }.get(finish_reason, "STOP")
+    cand_obj: dict[str, Any] = {
+        "index": 0,
+        "content": {"role": "model", "parts": parts},
+    }
+    if finish_reason is not None:
+        cand_obj["finishReason"] = {
+            "stop": "STOP",
+            "tool_calls": "STOP",
+            "length": "MAX_TOKENS",
+            "content_filter": "SAFETY",
+        }.get(finish_reason, "STOP")
     return {
-        "candidates": [
-            {
-                "index": 0,
-                "content": {"role": "model", "parts": parts},
-                "finishReason": gem_fin,
-            }
-        ],
+        "candidates": [cand_obj],
         "usageMetadata": {
             "promptTokenCount": prompt_tokens,
             "candidatesTokenCount": completion_tokens,
@@ -415,9 +421,17 @@ def openai_to_bedrock_converse_payload(
         role = str(msg.get("role") or "user")
         content = msg.get("content")
         if role in {"system", "developer"}:
-            txt = content if isinstance(content, str) else ""
-            if txt.strip():
-                system_blocks.append({"text": txt})
+            if isinstance(content, str):
+                if content.strip():
+                    system_blocks.append({"text": content})
+            elif isinstance(content, list):
+                joined = "\n".join(
+                    str(p.get("text") or "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") in {"text", "input_text"} and p.get("text")
+                ).strip()
+                if joined:
+                    system_blocks.append({"text": joined})
             continue
         b_role = "assistant" if role == "assistant" else "user"
         blocks: list[dict[str, Any]] = []
@@ -455,7 +469,11 @@ def openai_to_bedrock_converse_payload(
                         }
                     )
         if blocks:
-            converse_msgs.append({"role": b_role, "content": blocks})
+            # Bedrock Converse strictly requires alternating user/assistant turns; merge consecutive same-role turns (e.g. parallel tool results)
+            if converse_msgs and converse_msgs[-1]["role"] == b_role:
+                converse_msgs[-1]["content"].extend(blocks)
+            else:
+                converse_msgs.append({"role": b_role, "content": blocks})
 
     payload: dict[str, Any] = {"messages": converse_msgs or [{"role": "user", "content": [{"text": ""}]}]}
     if system_blocks:
