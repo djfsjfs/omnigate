@@ -27,6 +27,7 @@ from app.config import settings
 from app.core.alerts import alert_dispatcher
 from app.core.errors import build_openai_error_response
 from app.core.http_client import close_http_client
+from app.core.log_storage import log_storage
 from app.core.metrics import metrics_collector
 from app.core.otel_exporter import otel_exporter
 from app.core.plugin_engine import plugin_manager
@@ -43,8 +44,39 @@ from app.plugins import register_builtin_plugins
 logger = logging.getLogger("omnigate")
 
 
+class _JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        import json as _json
+        from datetime import datetime, timezone
+
+        payload: dict[str, Any] = {
+            "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return _json.dumps(payload, ensure_ascii=False)
+
+
+def _configure_runtime_logging() -> None:
+    if (settings.omnigate_runtime_log_format or "text").strip().lower() != "json":
+        return
+    root = logging.getLogger()
+    formatter = _JsonLogFormatter()
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+    else:
+        for h in root.handlers:
+            h.setFormatter(formatter)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _configure_runtime_logging()
     if (
         settings.omnigate_admin_auth_enabled
         and settings.omnigate_secret_key == "omnigate-dev-secret-change-me-in-prod-2026"
@@ -55,6 +87,7 @@ async def lifespan(_app: FastAPI):
     register_builtin_plugins()
     load_external_plugins()
     await init_db()
+    await log_storage.initialize()
     async with AsyncSessionLocal() as db:
         await seed_initial_data(db)
         # Recover orphaned BatchJobs left in "running" after an unexpected server restart
@@ -77,6 +110,7 @@ async def lifespan(_app: FastAPI):
         await otel_exporter.sync_from_db(db)
         await quality_judge.sync_from_db(db)
         await replay_capture.sync_from_db(db)
+        await log_storage.sync_from_db(db)
     sunset_stop = asyncio.Event()
     sunset_task = asyncio.create_task(run_sunset_scheduler_loop(sunset_stop))
     try:
@@ -125,6 +159,7 @@ async def lifespan(_app: FastAPI):
                     await aclose_fn()
                 except Exception:
                     pass
+        await log_storage.aclose()
         await close_http_client()
         await engine.dispose()
 
@@ -267,11 +302,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
+async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": settings.omnigate_app_name,
         "storage_backend": get_storage_mode(),
+        "log_storage": log_storage.get_modes(),
     }
 
 
@@ -306,6 +342,16 @@ async def health_ready() -> JSONResponse:
             logger.warning("[OmniGate ReadyCheck] redis error: %s", exc)
             checks["redis"] = f"error: {exc}" if settings.omnigate_debug else "unavailable"
             ok = False
+
+    ls_health = await log_storage.health_check()
+    doc_h = ls_health["document"]
+    obj_h = ls_health["object"]
+    checks["document_store"] = f"{doc_h['backend']}:{'ok' if doc_h['ok'] else 'unavailable'}"
+    checks["object_store"] = f"{obj_h['backend']}:{'ok' if obj_h['ok'] else 'unavailable'}"
+    if (log_storage.doc_store.is_external and not doc_h["ok"]) or (
+        log_storage.blob_store.is_external and not obj_h["ok"]
+    ):
+        ok = False
 
     return JSONResponse(
         status_code=200 if ok else 503,

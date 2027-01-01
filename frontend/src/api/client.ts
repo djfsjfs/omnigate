@@ -255,6 +255,8 @@ export interface AuditLogItem {
   caller_trace_id?: string
   cost_tags?: string[]
   prompt_preview: string
+  payload_uri?: string
+  trace_ref?: string
   plugin_trace: PluginTraceItem[]
   created_at: string | null
 }
@@ -396,12 +398,79 @@ export interface ErrorCatalogEntry {
   customized: boolean
 }
 
+export interface StorageTierStatus {
+  backend: string
+  ok: boolean
+  detail?: string
+  stats?: Record<string, unknown>
+}
+
+export interface LogStorageConfigData {
+  source: 'database' | 'env'
+  relational_backend: string
+  doc_store_backend: string
+  mongo_url_masked: string
+  has_mongo_url: boolean
+  mongo_db: string
+  es_url: string
+  has_es_api_key: boolean
+  es_index_prefix: string
+  doc_ttl_days: number
+  object_store_backend: string
+  object_local_dir: string
+  s3_endpoint: string
+  s3_bucket: string
+  s3_region: string
+  s3_access_key: string
+  has_s3_secret_key: boolean
+  s3_prefix: string
+  s3_addressing_style: 'auto' | 'path' | 'virtual'
+  archive_on_cleanup: boolean
+  capture_full_response: boolean
+  available_backends: {
+    document: string[]
+    object: string[]
+  }
+}
+
+export interface LogStorageSettingsPayload {
+  doc_store_backend: string
+  mongo_url?: string
+  clear_mongo_url?: boolean
+  mongo_db?: string
+  es_url?: string
+  es_api_key?: string
+  clear_es_api_key?: boolean
+  es_index_prefix?: string
+  doc_ttl_days?: number
+  object_store_backend: string
+  object_local_dir?: string
+  s3_endpoint?: string
+  s3_bucket?: string
+  s3_region?: string
+  s3_access_key?: string
+  s3_secret_key?: string
+  clear_s3_secret_key?: boolean
+  s3_prefix?: string
+  s3_addressing_style?: 'auto' | 'path' | 'virtual'
+  archive_on_cleanup?: boolean
+  capture_full_response?: boolean
+}
+
 export interface StorageInfoData {
   audit_logs_count: number
   admin_audit_logs_count: number
   oldest_audit_at: string | null
   db_size_bytes: number
   db_size_kb: number
+  log_storage?: {
+    relational: { backend: string; ok: boolean }
+    document: StorageTierStatus
+    object: StorageTierStatus
+    available_backends?: { document: string[]; object: string[] }
+  }
+  archive_on_cleanup_default?: boolean
+  capture_full_response?: boolean
 }
 
 export interface StatsData {
@@ -1062,12 +1131,37 @@ export const api = {
   getErrorCatalog: () =>
     req<{ schema_sample: Record<string, unknown>; items: ErrorCatalogEntry[] }>('/api/diagnostics/error-catalog'),
   getStorageInfo: () => req<StorageInfoData>('/api/maintenance/storage-info'),
-  cleanupLogs: (body: { retention_days: number; include_admin_audit?: boolean; optimize_db?: boolean }) =>
+  getLogStorageSettings: () =>
+    req<{
+      config: LogStorageConfigData
+      health: NonNullable<StorageInfoData['log_storage']>
+    }>('/api/settings/log-storage'),
+  testLogStorageSettings: (body: LogStorageSettingsPayload) =>
+    req<{
+      ok: boolean
+      document: StorageTierStatus
+      object: StorageTierStatus
+    }>('/api/settings/log-storage/test', { method: 'POST', body: JSON.stringify(body) }),
+  updateLogStorageSettings: (body: LogStorageSettingsPayload) =>
+    req<{
+      ok: boolean
+      config: LogStorageConfigData
+      health: NonNullable<StorageInfoData['log_storage']>
+    }>('/api/settings/log-storage', { method: 'PUT', body: JSON.stringify(body) }),
+  cleanupLogs: (body: {
+    retention_days: number
+    include_admin_audit?: boolean
+    optimize_db?: boolean
+    archive_before_delete?: boolean
+  }) =>
     req<{
       ok: boolean
       retention_days: number
       deleted_audit_logs: number
       deleted_admin_audit_logs: number
+      deleted_doc_records?: Record<string, number>
+      archived?: boolean
+      archive_uris?: string[]
       db_size_before_kb: number
       db_size_after_kb: number
     }>('/api/maintenance/cleanup-logs', { method: 'POST', body: JSON.stringify(body) }),
@@ -1211,6 +1305,12 @@ export const api = {
         temperature?: number | null
         max_tokens?: number | null
       }
+      payload_uri?: string
+      response_capture?: {
+        response_text?: string
+        reasoning_text?: string
+        finish_reason?: string
+      } | null
     }>(`/api/logs/${logId}/replay-payload`),
 
   getBatchJobs: () => req<{ items: BatchJobItem[] }>('/api/batches'),

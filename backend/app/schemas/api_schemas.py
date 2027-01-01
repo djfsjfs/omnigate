@@ -307,3 +307,4 @@ class LogCleanupRequest(BaseModel):
     retention_days: int = Field(default=30, ge=0, le=3650)
     include_admin_audit: bool = False
     optimize_db: bool = True
+    archive_before_delete: bool | None = None
