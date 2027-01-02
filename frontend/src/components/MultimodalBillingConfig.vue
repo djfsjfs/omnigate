@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import {
   api,
   type BillingRulePluginItem,
+  type BillingRulePresetItem,
   type BillingSimulateResult,
 } from '../api/client'
 
@@ -108,7 +109,38 @@ interface PluginParamRow {
   value: string
 }
 
+const BILLING_MODE_GROUPS = [
+  {
+    group: '按量单价',
+    items: [
+      { value: 'per_image', short: '按张(图)' },
+      { value: 'per_10k_chars', short: '按万字(TTS)' },
+      { value: 'per_minute', short: '按分钟(ASR)' },
+      { value: 'per_request', short: '按次' },
+    ],
+  },
+  {
+    group: '复合规则',
+    items: [
+      { value: 'tiered_matrix', short: '分档矩阵' },
+      { value: 'custom_formula', short: '自定义公式' },
+    ],
+  },
+  {
+    group: '实时流',
+    items: [{ value: 'realtime_ws', short: 'Realtime WS' }],
+  },
+  {
+    group: '扩展',
+    items: [{ value: 'plugin', short: 'Python 插件' }],
+  },
+]
+
 const plugins = ref<BillingRulePluginItem[]>([])
+const presets = ref<BillingRulePresetItem[]>([])
+const showPresetMenu = ref(false)
+const appliedPresetName = ref('')
+const expandedFallbackRows = ref<Record<number, boolean>>({})
 
 // Visual Form State
 const extractorRows = ref<ExtractorRow[]>([])
@@ -991,10 +1023,188 @@ async function runSimulation() {
   }
 }
 
+const tierFieldList = computed(() =>
+  tierFieldsText.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+)
+
+const tierKeyFormatPreview = computed(() => {
+  const fields = tierFieldList.value
+  if (fields.length <= 1) return fields[0] || 'resolution'
+  return fields.join(tierSeparator.value || ':')
+})
+
+const groupedPresets = computed(() => {
+  const map = new Map<string, BillingRulePresetItem[]>()
+  for (const p of presets.value) {
+    const cat = p.category || '通用模板'
+    if (!map.has(cat)) map.set(cat, [])
+    map.get(cat)!.push(p)
+  }
+  return Array.from(map.entries()).map(([category, items]) => ({ category, items }))
+})
+
+function toggleFallbackRow(idx: number) {
+  expandedFallbackRows.value = { ...expandedFallbackRows.value, [idx]: !expandedFallbackRows.value[idx] }
+}
+
+function addExtractorFallback(idx: number) {
+  const row = extractorRows.value[idx]
+  if (!row) return
+  row.fallbacks.push('request.')
+  expandedFallbackRows.value = { ...expandedFallbackRows.value, [idx]: true }
+  syncFormToConfig()
+}
+
+function removeExtractorFallback(rowIdx: number, fbIdx: number) {
+  const row = extractorRows.value[rowIdx]
+  if (!row) return
+  row.fallbacks.splice(fbIdx, 1)
+  syncFormToConfig()
+}
+
+function applyPresetTemplate(preset: BillingRulePresetItem) {
+  showPresetMenu.value = false
+  simResult.value = null
+  simError.value = ''
+  const clonedCfg = JSON.parse(JSON.stringify(preset.billing_config || {})) as Record<string, unknown>
+  emit('update:billingMode', preset.billing_mode)
+  hydrateFormFromConfig(clonedCfg)
+  emitBuiltConfig(clonedCfg)
+  if (preset.sample_input && typeof preset.sample_input === 'object') {
+    const s = preset.sample_input as Record<string, unknown>
+    const sampleObj = {
+      request: (s.request as Record<string, unknown>) || {},
+      response: (s.response as Record<string, unknown>) || {},
+      ws: (s.ws as Record<string, unknown>) || {},
+      ctx: (s.ctx as Record<string, unknown>) || {},
+    }
+    simSampleText.value = JSON.stringify(sampleObj, null, 2)
+    // Hydrate quick form fields from sample_input when possible
+    const merged: Record<string, unknown> = {
+      ...sampleObj.ctx,
+      ...sampleObj.request,
+      ...sampleObj.ws,
+    }
+    if (sampleObj.response && typeof sampleObj.response === 'object') {
+      const resp = sampleObj.response as Record<string, unknown>
+      if (resp.duration !== undefined) merged.duration_sec = resp.duration
+      if (Array.isArray(resp.data)) merged.image_count = resp.data.length
+      const vm = resp.video_meta as Record<string, unknown> | undefined
+      if (vm?.resolution) merged.resolution = vm.resolution
+      if (vm?.duration !== undefined) merged.duration_sec = vm.duration
+      const usage = resp.usage as Record<string, unknown> | undefined
+      if (usage?.total_tokens !== undefined) merged.total_tokens = usage.total_tokens
+      if (usage?.video_tokens !== undefined) merged.video_tokens = usage.video_tokens
+    }
+    for (const [k, v] of Object.entries(merged)) {
+      if (typeof v === 'string' || typeof v === 'number') {
+        simFormValues.value[k] = v
+      }
+    }
+    // Complex vendor presets often nest fields uniquely; switch to JSON mode if sample_input has nested response objects
+    if (preset.billing_mode === 'tiered_matrix' || preset.billing_mode === 'custom_formula') {
+      simInputMode.value = 'json'
+    }
+  }
+  appliedPresetName.value = preset.name
+}
+
+const _FORMULA_BUILTINS = new Set([
+  'min', 'max', 'round', 'abs', 'ceil', 'floor', 'int', 'float',
+  'if', 'else', 'and', 'or', 'not', 'in', 'True', 'False', 'true', 'false',
+  'price_in_per_1m', 'price_out_per_1m', 'price_cache_hit_per_1m', 'price_cache_write_per_1m',
+  'matched_tier', 'prompt_tokens', 'completion_tokens', 'total_tokens', 'cached_tokens',
+  'duration_sec', 'image_count', 'char_count', 'request_count',
+])
+
+const ruleValidationWarnings = computed<string[]>(() => {
+  const warnings: string[] = []
+  if (!isFormulaOrMatrixMode.value) return warnings
+
+  const formula = String(cfg.value.formula ?? '').trim()
+  if (props.billingMode === 'custom_formula' && !formula) {
+    warnings.push('自定义公式模式需要填写非空的计费公式')
+  }
+  if (formula) {
+    let depth = 0
+    let unbalanced = false
+    for (const ch of formula) {
+      if (ch === '(') depth++
+      else if (ch === ')') {
+        depth--
+        if (depth < 0) unbalanced = true
+      }
+    }
+    if (unbalanced || depth !== 0) {
+      warnings.push('计费公式括号未成对闭合，请检查 ( 与 )')
+    }
+    const knownVars = new Set<string>([
+      ..._FORMULA_BUILTINS,
+      ...availableFormulaVars.value.map((v) => v.name),
+    ])
+    // Strip string literals before scanning identifiers
+    const stripped = formula.replace(/'[^']*'|"[^"]*"/g, ' ')
+    const ids = stripped.match(/\b[a-zA-Z_][a-zA-Z0-9_]*\b/g) || []
+    const unknown = Array.from(new Set(ids.filter((id) => !knownVars.has(id))))
+    if (unknown.length) {
+      warnings.push(`公式中包含未声明的变量：${unknown.join(', ')}（运行时将默认按 0 计算）`)
+    }
+  }
+
+  if (props.billingMode === 'tiered_matrix') {
+    if (!tierRows.value.length) {
+      warnings.push('分档单价表为空，请至少新增 1 个档位')
+    } else {
+      const names = tierRows.value.map((r) => r.name.trim().toLowerCase()).filter(Boolean)
+      const dupTiers = names.filter((n, i) => names.indexOf(n) !== i)
+      if (dupTiers.length) {
+        warnings.push(`存在重复的档位名称：${Array.from(new Set(dupTiers)).join(', ')}`)
+      }
+      const def = (defaultTierName.value || '').trim().toLowerCase()
+      if (def && !names.includes(def)) {
+        warnings.push(`默认兜底档位「${defaultTierName.value}」不在当前档位列表中`)
+      }
+    }
+    const extractorNames = new Set(extractorRows.value.map((r) => r.varName.trim()).filter(Boolean))
+    const defaultKnownDims = new Set(['resolution', 'quality', 'size'])
+    const missingDims = tierFieldList.value.filter(
+      (f) => !extractorNames.has(f) && !defaultKnownDims.has(f)
+    )
+    if (missingDims.length) {
+      warnings.push(`分档维度「${missingDims.join(', ')}」尚未在步骤 2 配置提取规则`)
+    }
+  }
+
+  if (props.billingMode === 'custom_formula') {
+    const rNames = rateRows.value.map((r) => r.key.trim()).filter(Boolean)
+    const dupRates = rNames.filter((n, i) => rNames.indexOf(n) !== i)
+    if (dupRates.length) {
+      warnings.push(`存在重复的单价变量名：${Array.from(new Set(dupRates)).join(', ')}`)
+    }
+  }
+  return warnings
+})
+
+const simMetricEntries = computed(() => {
+  const m = simResult.value?.extracted_metrics
+  if (!m || typeof m !== 'object') return []
+  const sources = simResult.value?.extracted_sources || {}
+  return Object.entries(m).map(([k, v]) => {
+    const src = sources[k] || ''
+    const isDefault = src === 'default'
+    const isZeroOrEmpty = v === 0 || v === '' || v === null || v === undefined
+    return { key: k, value: v, source: src, isDefault, isZeroOrEmpty }
+  })
+})
+
 onMounted(async () => {
   try {
     const res = await api.getBillingRulePlugins()
     plugins.value = res.plugins || []
+    presets.value = res.presets || []
   } catch {
     // Non-blocking fallback
   }
@@ -1003,30 +1213,98 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-5 text-xs">
-    <!-- Clean Single-Row Top Bar: Mode + Standard Example Action -->
-    <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-      <div class="flex flex-wrap items-center gap-3 flex-1 min-w-[240px]">
-        <label class="og-muted font-medium shrink-0">计费规则类型</label>
-        <select
-          :value="billingMode || 'per_image'"
-          @change="onModeChange(($event.target as HTMLSelectElement).value)"
-          aria-label="选择计费规则类型"
-          class="og-input border rounded-lg px-3 py-1.5 font-medium cursor-pointer min-w-[240px]"
-        >
-          <option v-for="m in BILLING_MODES" :key="m.value" :value="m.value">
-            {{ m.label }}
-          </option>
-        </select>
-        <span class="og-muted text-[11px]">{{ modeExampleHint }}</span>
+    <!-- Clean Top Bar: Grouped Mode Rail (sm+) + Vendor Preset Library Selector (UE-01 + UI-01) -->
+    <div class="space-y-2.5 pt-1">
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex items-center gap-2 min-w-0">
+          <label class="og-muted font-medium shrink-0">计费规则类型</label>
+          <span class="og-muted text-[11px] truncate">{{ modeExampleHint }}</span>
+        </div>
+        <div class="flex items-center gap-2 shrink-0 relative">
+          <!-- Vendor Preset Library Dropdown (UE-01) -->
+          <div v-if="presets.length" class="relative">
+            <button
+              type="button"
+              @click="showPresetMenu = !showPresetMenu"
+              class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1"
+            >
+              <span>场景模板库 ({{ presets.length }})</span>
+              <span>{{ showPresetMenu ? '▴' : '▾' }}</span>
+            </button>
+            <div
+              v-if="showPresetMenu"
+              class="og-card og-modal-panel border rounded-xl p-2 w-80 max-h-80 overflow-y-auto absolute right-0 top-full mt-1.5 z-30 space-y-2"
+            >
+              <div class="flex items-center justify-between px-2 pt-1">
+                <span class="font-semibold text-[11px]">选择厂商 / 模态开箱模板</span>
+                <button type="button" @click="showPresetMenu = false" class="og-icon-btn !w-5 !h-5">✕</button>
+              </div>
+              <div v-for="grp in groupedPresets" :key="grp.category" class="space-y-1">
+                <div class="px-2 text-[10px] font-semibold uppercase tracking-wide og-muted">{{ grp.category }}</div>
+                <button
+                  v-for="p in grp.items"
+                  :key="p.id"
+                  type="button"
+                  @click="applyPresetTemplate(p)"
+                  class="w-full text-left px-2.5 py-2 rounded-lg og-row-hover border border-transparent hover:border-[var(--og-border)] cursor-pointer transition space-y-0.5"
+                >
+                  <div class="flex items-center justify-between gap-1.5">
+                    <span class="font-medium">{{ p.name }}</span>
+                    <span class="og-surface border px-1.5 py-0 rounded font-mono text-[10px] og-muted shrink-0">{{ p.billing_mode }}</span>
+                  </div>
+                  <div class="og-muted text-[10px] leading-snug">{{ p.description }}</div>
+                </button>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            @click="applyStandardExample()"
+            class="og-btn-ghost border px-3 py-1.5 rounded-lg font-medium shrink-0 cursor-pointer"
+            title="按当前计费规则类型一键填入标准参考配置，照着改单价即可"
+          >
+            填入标准示例
+          </button>
+        </div>
       </div>
-      <button
-        type="button"
-        @click="applyStandardExample()"
-        class="og-btn-ghost border px-3 py-1.5 rounded-lg font-medium shrink-0 cursor-pointer"
-        title="按当前计费规则类型一键填入标准参考配置，照着改单价即可"
+
+      <!-- Mobile fallback select (< sm) -->
+      <select
+        :value="billingMode || 'per_image'"
+        @change="onModeChange(($event.target as HTMLSelectElement).value)"
+        aria-label="选择计费规则类型"
+        class="sm:hidden og-input border rounded-lg px-3 py-1.5 font-medium cursor-pointer w-full"
       >
-        填入标准示例
-      </button>
+        <option v-for="m in BILLING_MODES" :key="m.value" :value="m.value">
+          {{ m.label }}
+        </option>
+      </select>
+
+      <!-- Desktop grouped pill rail (sm+, UI-01) -->
+      <div class="hidden sm:flex flex-wrap items-center gap-2 og-surface border rounded-xl p-2">
+        <div
+          v-for="grp in BILLING_MODE_GROUPS"
+          :key="grp.group"
+          class="flex items-center gap-1 pr-2 border-r og-border last:border-r-0 last:pr-0"
+        >
+          <span class="og-muted text-[10px] font-medium px-1">{{ grp.group }}</span>
+          <button
+            v-for="item in grp.items"
+            :key="item.value"
+            type="button"
+            @click="onModeChange(item.value)"
+            :class="(billingMode || 'per_image') === item.value ? 'og-seg-active' : 'og-card border hover:border-[var(--og-border-strong)] og-muted'"
+            class="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition"
+          >
+            {{ item.short }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="appliedPresetName" class="og-callout-info rounded-xl px-3 py-2 text-[11px] flex items-center justify-between gap-2">
+        <span>已套用场景模板「<strong>{{ appliedPresetName }}</strong>」并同步填充测试样本，点击下方「试算费用」即可验证。</span>
+        <button type="button" @click="appliedPresetName = ''" class="og-muted hover:opacity-100 cursor-pointer">✕</button>
+      </div>
     </div>
 
     <!-- MODE GROUP A: Standard Multimodal (per_image / per_10k_chars / per_minute / per_request) -->
@@ -1104,92 +1382,120 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
-      <div>
-        <label class="block og-muted mb-1.5">文本输入 (¥/1M)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          :value="cfg.price_text_in_per_1m ?? 35"
-          @input="patchNumberField('price_text_in_per_1m', $event)"
-          @blur="patchNumberField('price_text_in_per_1m', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
-      <div>
-        <label class="block og-muted mb-1.5">文本输出 (¥/1M)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          :value="cfg.price_text_out_per_1m ?? 140"
-          @input="patchNumberField('price_text_out_per_1m', $event)"
-          @blur="patchNumberField('price_text_out_per_1m', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
-      <div>
-        <label class="block og-muted mb-1.5">音频输入 (¥/1M)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          :value="cfg.price_audio_in_per_1m ?? 280"
-          @input="patchNumberField('price_audio_in_per_1m', $event)"
-          @blur="patchNumberField('price_audio_in_per_1m', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
-      <div>
-        <label class="block og-muted mb-1.5">音频输出 (¥/1M)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          :value="cfg.price_audio_out_per_1m ?? 560"
-          @input="patchNumberField('price_audio_out_per_1m', $event)"
-          @blur="patchNumberField('price_audio_out_per_1m', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
-      <div>
-        <label class="block og-muted mb-1.5">缓存命中 (¥/1M)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          :value="cfg.price_cache_hit_per_1m ?? 17.5"
-          @input="patchNumberField('price_cache_hit_per_1m', $event)"
-          @blur="patchNumberField('price_cache_hit_per_1m', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
-      <div>
-        <label class="block og-muted mb-1.5">连接时长费 (¥/分钟)</label>
-        <input
-          type="number"
-          step="0.01"
-          min="0"
-          :value="cfg.price_per_minute ?? 0"
-          @input="patchNumberField('price_per_minute', $event)"
-          @blur="patchNumberField('price_per_minute', $event, true)"
-          class="og-input w-full border rounded-lg px-3 py-2 font-mono og-tabular"
-        />
-      </div>
+      <!-- 3 Labeled Mini-Panels for Realtime WS Rates (UI-02) -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div class="og-surface border rounded-xl p-3 space-y-2.5">
+          <div class="font-semibold text-[11px] flex items-center justify-between">
+            <span>文本 Token 单价</span>
+            <span class="og-muted font-mono">¥ / 1M</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">文本输入</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                :value="cfg.price_text_in_per_1m ?? 35"
+                @input="patchNumberField('price_text_in_per_1m', $event)"
+                @blur="patchNumberField('price_text_in_per_1m', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">文本输出</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                :value="cfg.price_text_out_per_1m ?? 140"
+                @input="patchNumberField('price_text_out_per_1m', $event)"
+                @blur="patchNumberField('price_text_out_per_1m', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="og-surface border rounded-xl p-3 space-y-2.5">
+          <div class="font-semibold text-[11px] flex items-center justify-between">
+            <span>音频 Token 单价</span>
+            <span class="og-muted font-mono">¥ / 1M</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">音频输入</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                :value="cfg.price_audio_in_per_1m ?? 280"
+                @input="patchNumberField('price_audio_in_per_1m', $event)"
+                @blur="patchNumberField('price_audio_in_per_1m', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">音频输出</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                :value="cfg.price_audio_out_per_1m ?? 560"
+                @input="patchNumberField('price_audio_out_per_1m', $event)"
+                @blur="patchNumberField('price_audio_out_per_1m', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="og-surface border rounded-xl p-3 space-y-2.5">
+          <div class="font-semibold text-[11px] flex items-center justify-between">
+            <span>缓存与连接时长</span>
+            <span class="og-muted font-mono">附加费</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2.5">
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">缓存命中 (¥/1M)</label>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                :value="cfg.price_cache_hit_per_1m ?? 17.5"
+                @input="patchNumberField('price_cache_hit_per_1m', $event)"
+                @blur="patchNumberField('price_cache_hit_per_1m', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+            <div>
+              <label class="block og-muted mb-1 text-[11px]">时长费 (¥/分钟)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                :value="cfg.price_per_minute ?? 0"
+                @input="patchNumberField('price_per_minute', $event)"
+                @blur="patchNumberField('price_per_minute', $event, true)"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular text-right"
+              />
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <!-- MODE GROUP C: Tiered Matrix & Custom Formula (Uniform Left-Aligned Stepper Rhythm!) -->
+    <!-- MODE GROUP C: Tiered Matrix & Custom Formula (Vertical Stepper Rail UI-02 + UE-02) -->
     <div v-if="isFormulaOrMatrixMode" class="space-y-5 pt-1">
       <!-- Step 1: Tiered Matrix Prices -->
-      <div v-if="billingMode === 'tiered_matrix'" class="space-y-3">
+      <div v-if="billingMode === 'tiered_matrix'" class="og-step-item space-y-3">
+        <span class="og-step-dot font-mono">1</span>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="og-badge-accent w-5 h-5 rounded-full inline-flex items-center justify-center font-mono text-[11px] font-semibold shrink-0">1</span>
             <span class="font-semibold text-sm">单价配置（分档单价表）</span>
             <span class="og-muted text-[11px]">
-              按 <code class="font-mono">{{ tierFieldsText || 'resolution' }}</code> 匹配 · 兜底 <code class="font-mono">{{ defaultTierName || 'default' }}</code>
+              档位键格式 <code class="og-badge-info px-1.5 py-0 rounded font-mono">{{ tierKeyFormatPreview }}</code>
+              · 兜底 <code class="font-mono">{{ defaultTierName || 'default' }}</code>
             </span>
           </div>
           <div class="flex items-center gap-2">
@@ -1206,14 +1512,23 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Optional Matrix Meta Settings (Hidden by default so table stays clean) -->
-        <div v-if="showMatrixMetaPanel" class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <!-- Optional Matrix Meta Settings (now exposes tier_separator UE-02!) -->
+        <div v-if="showMatrixMetaPanel" class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
-            <label class="block og-muted mb-1">分档维度字段</label>
+            <label class="block og-muted mb-1">分档维度字段（逗号分隔）</label>
             <input
               v-model="tierFieldsText"
               @input="syncFormToConfig"
-              placeholder="resolution 或 resolution, quality"
+              placeholder="resolution, quality"
+              class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+            />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">多维拼接分隔符</label>
+            <input
+              v-model="tierSeparator"
+              @input="syncFormToConfig"
+              placeholder=":"
               class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
             />
           </div>
@@ -1242,14 +1557,14 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Clean Hairline Table (zero box-in-box noise!) -->
+        <!-- Clean Hairline Table with currency prefix & default tier highlight (UI-02) -->
         <div class="overflow-x-auto border og-border rounded-xl">
           <table class="w-full text-left">
             <thead class="og-surface og-muted border-b og-border">
               <tr>
                 <th class="px-3.5 py-2.5 font-medium">档位名称</th>
-                <th v-for="col in tierColumns" :key="col" class="px-3.5 py-2.5 font-medium">
-                  <div class="inline-flex items-center gap-1">
+                <th v-for="col in tierColumns" :key="col" class="px-3.5 py-2.5 font-medium text-right">
+                  <div class="inline-flex items-center justify-end gap-1">
                     <span>{{ RATE_LABEL_MAP[col] || col }}</span>
                     <button
                       v-if="showMatrixMetaPanel && tierColumns.length > 1"
@@ -1271,24 +1586,44 @@ onMounted(async () => {
                   暂无档位，点击右上角「+ 新增档位」
                 </td>
               </tr>
-              <tr v-for="(tr, rIdx) in tierRows" :key="'tr-' + rIdx" class="og-row-hover">
+              <tr
+                v-for="(tr, rIdx) in tierRows"
+                :key="'tr-' + rIdx"
+                class="og-row-hover"
+                :style="
+                  tr.name.trim().toLowerCase() === (defaultTierName || '').trim().toLowerCase()
+                    ? 'background-color: var(--og-accent-soft)'
+                    : ''
+                "
+              >
                 <td class="px-3 py-2.5">
-                  <input
-                    v-model="tr.name"
-                    @input="syncFormToConfig"
-                    placeholder="如 1080p"
-                    class="og-input w-36 border rounded-lg px-2.5 py-1.5 font-mono font-medium"
-                  />
+                  <div class="flex items-center gap-1.5">
+                    <input
+                      v-model="tr.name"
+                      @input="syncFormToConfig"
+                      placeholder="如 1080p"
+                      class="og-input w-36 border rounded-lg px-2.5 py-1.5 font-mono font-medium"
+                    />
+                    <span
+                      v-if="tr.name.trim().toLowerCase() === (defaultTierName || '').trim().toLowerCase()"
+                      class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                    >
+                      兜底
+                    </span>
+                  </div>
                 </td>
-                <td v-for="col in tierColumns" :key="col" class="px-3 py-2.5">
-                  <input
-                    v-model.number="tr.rates[col]"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    @input="syncFormToConfig"
-                    class="og-input w-28 border rounded-lg px-2.5 py-1.5 font-mono og-tabular"
-                  />
+                <td v-for="col in tierColumns" :key="col" class="px-3 py-2.5 text-right">
+                  <div class="inline-flex items-center og-input border rounded-lg px-2 py-1 w-28 focus-within:border-[var(--og-accent)]">
+                    <span class="og-muted font-mono text-[11px] mr-1">¥</span>
+                    <input
+                      v-model.number="tr.rates[col]"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      @input="syncFormToConfig"
+                      class="w-full bg-transparent font-mono og-tabular text-right focus:outline-none"
+                    />
+                  </div>
                 </td>
                 <td class="px-2.5 py-2.5 text-right">
                   <button
@@ -1307,13 +1642,11 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- Step 1: Rates List (custom_formula — sleek single-layer joined inputs, zero double-box clutter!) -->
-      <div v-if="billingMode === 'custom_formula'" class="space-y-3">
+      <!-- Step 1: Rates List (custom_formula) -->
+      <div v-if="billingMode === 'custom_formula'" class="og-step-item space-y-3">
+        <span class="og-step-dot font-mono">1</span>
         <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span class="og-badge-accent w-5 h-5 rounded-full inline-flex items-center justify-center font-mono text-[11px] font-semibold shrink-0">1</span>
-            <span class="font-semibold text-sm">单价配置项</span>
-          </div>
+          <span class="font-semibold text-sm">单价配置项</span>
           <button type="button" @click="addRateRow" class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer">
             + 添加单价项
           </button>
@@ -1360,11 +1693,11 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- Step 2: Field Extractors (Flush-Left Aligned Header Matching Steps 1, 3, 4!) -->
-      <div class="space-y-2.5">
+      <!-- Step 2: Field Extractors with Inline Fallback Path Editor (UE-02 + UI-02) -->
+      <div class="og-step-item space-y-2.5">
+        <span class="og-step-dot font-mono">2</span>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="og-badge-accent w-5 h-5 rounded-full inline-flex items-center justify-center font-mono text-[11px] font-semibold shrink-0">2</span>
             <span class="font-semibold text-sm">计费字段提取</span>
             <span class="og-muted text-[11px]">
               {{ extractorRows.length ? `已映射 ${extractorRows.length} 个字段` : '使用默认提取规则' }}
@@ -1396,7 +1729,6 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Collapsed compact summary chips (flush-aligned with Step 1 & Step 3 content!) -->
         <div v-if="!showExtractorsPanel" class="flex flex-wrap items-center gap-2">
           <button
             v-for="(row, idx) in extractorRows"
@@ -1407,6 +1739,7 @@ onMounted(async () => {
           >
             <span class="font-medium">{{ row.varName }}</span>
             <span class="og-muted">← {{ row.source }}.{{ row.path }}</span>
+            <span v-if="row.fallbacks.length" class="og-badge-info px-1 py-0 rounded text-[10px]">+{{ row.fallbacks.length }} 回退</span>
           </button>
           <span v-if="!extractorRows.length" class="og-muted text-[11px]">
             默认自动识别时长、分辨率、出图张数与 Token，如需自定义点击右侧「展开编辑」
@@ -1417,112 +1750,183 @@ onMounted(async () => {
           <table class="w-full text-left">
             <thead class="og-surface og-muted border-b og-border">
               <tr>
-                <th class="px-3.5 py-2 font-medium">变量名</th>
-                <th class="px-3 py-2 font-medium">数据来源</th>
-                <th class="px-3 py-2 font-medium">字段路径</th>
-                <th class="px-3 py-2 font-medium">转换</th>
-                <th class="px-3 py-2 font-medium">默认值</th>
+                <th class="px-3 py-2 font-medium">变量名</th>
+                <th class="px-2.5 py-2 font-medium">主来源</th>
+                <th class="px-2.5 py-2 font-medium">字段路径</th>
+                <th class="px-2.5 py-2 font-medium">转换</th>
+                <th class="px-2.5 py-2 font-medium">默认值</th>
+                <th class="px-2.5 py-2 font-medium">回退路径</th>
                 <th class="px-2 py-2 w-9" />
               </tr>
             </thead>
             <tbody class="divide-y og-border">
               <tr v-if="!extractorRows.length">
-                <td colspan="6" class="px-4 py-5 text-center og-muted">
+                <td colspan="7" class="px-4 py-5 text-center og-muted">
                   暂无自定义提取字段，可通过右上角「+ 添加字段」新增。
                 </td>
               </tr>
-              <tr v-for="(row, idx) in extractorRows" :key="'ext-' + idx" class="og-row-hover">
-                <td class="px-3 py-2">
-                  <input
-                    v-model="row.varName"
-                    @input="syncFormToConfig"
-                    placeholder="变量名"
-                    class="og-input w-28 border rounded-lg px-2 py-1 font-mono text-[11px]"
-                  />
-                </td>
-                <td class="px-2.5 py-2">
-                  <select
-                    v-model="row.source"
-                    @change="syncFormToConfig"
-                    class="og-input w-36 border rounded-lg px-2 py-1 text-[11px] cursor-pointer"
-                  >
-                    <option v-for="s in SOURCE_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</option>
-                  </select>
-                </td>
-                <td class="px-2.5 py-2">
-                  <input
-                    v-model="row.path"
-                    @input="syncFormToConfig"
-                    placeholder="如 usage.total_tokens"
-                    class="og-input w-44 border rounded-lg px-2 py-1 font-mono text-[11px]"
-                  />
-                </td>
-                <td class="px-2.5 py-2">
-                  <select
-                    v-model="row.pipe"
-                    @change="syncFormToConfig"
-                    class="og-input w-28 border rounded-lg px-2 py-1 text-[11px] cursor-pointer"
-                  >
-                    <option v-for="p in PIPE_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</option>
-                    <option v-if="row.pipe && !PIPE_OPTIONS.some((p) => p.value === row.pipe)" :value="row.pipe">
-                      {{ row.pipe }}
-                    </option>
-                  </select>
-                </td>
-                <td class="px-2.5 py-2">
-                  <input
-                    v-model="row.defaultVal"
-                    @input="syncFormToConfig"
-                    placeholder="0"
-                    class="og-input w-16 border rounded-lg px-2 py-1 font-mono text-[11px]"
-                  />
-                </td>
-                <td class="px-2 py-2 text-right">
-                  <button
-                    type="button"
-                    aria-label="删除此字段"
-                    title="删除"
-                    @click="removeExtractorRow(idx)"
-                    class="og-icon-btn hover:!text-[var(--og-danger-text)]"
-                  >
-                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
-                  </button>
-                </td>
-              </tr>
+              <template v-for="(row, idx) in extractorRows" :key="'ext-' + idx">
+                <tr class="og-row-hover">
+                  <td class="px-3 py-2">
+                    <input
+                      v-model="row.varName"
+                      @input="syncFormToConfig"
+                      placeholder="变量名"
+                      class="og-input w-28 border rounded-lg px-2 py-1 font-mono text-[11px]"
+                    />
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <select
+                      v-model="row.source"
+                      @change="syncFormToConfig"
+                      class="og-input w-32 border rounded-lg px-2 py-1 text-[11px] cursor-pointer"
+                    >
+                      <option v-for="s in SOURCE_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</option>
+                    </select>
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <input
+                      v-model="row.path"
+                      @input="syncFormToConfig"
+                      placeholder="如 usage.total_tokens"
+                      class="og-input w-40 border rounded-lg px-2 py-1 font-mono text-[11px]"
+                    />
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <select
+                      v-model="row.pipe"
+                      @change="syncFormToConfig"
+                      class="og-input w-24 border rounded-lg px-2 py-1 text-[11px] cursor-pointer"
+                    >
+                      <option v-for="p in PIPE_OPTIONS" :key="p.value" :value="p.value">{{ p.label }}</option>
+                      <option v-if="row.pipe && !PIPE_OPTIONS.some((p) => p.value === row.pipe)" :value="row.pipe">
+                        {{ row.pipe }}
+                      </option>
+                    </select>
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <input
+                      v-model="row.defaultVal"
+                      @input="syncFormToConfig"
+                      placeholder="0"
+                      class="og-input w-16 border rounded-lg px-2 py-1 font-mono text-[11px]"
+                    />
+                  </td>
+                  <td class="px-2.5 py-2">
+                    <button
+                      type="button"
+                      @click="toggleFallbackRow(idx)"
+                      :class="row.fallbacks.length ? 'og-badge-info' : 'og-btn-ghost border'"
+                      class="px-2 py-0.5 rounded-md font-mono text-[10px] cursor-pointer whitespace-nowrap"
+                    >
+                      回退 ({{ row.fallbacks.length }}) {{ expandedFallbackRows[idx] ? '▴' : '▾' }}
+                    </button>
+                  </td>
+                  <td class="px-2 py-2 text-right">
+                    <button
+                      type="button"
+                      aria-label="删除此字段"
+                      title="删除"
+                      @click="removeExtractorRow(idx)"
+                      class="og-icon-btn hover:!text-[var(--og-danger-text)]"
+                    >
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                    </button>
+                  </td>
+                </tr>
+                <!-- Inline Fallback Chain Sub-Row (UE-02) -->
+                <tr v-if="expandedFallbackRows[idx]" class="og-surface">
+                  <td colspan="7" class="px-3.5 py-2.5 space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="og-muted text-[11px]">
+                        备选回退路径（主路径为空时依次尝试，格式如 <code class="font-mono">request.resolution|lower</code> 或 <code class="font-mono">ctx.duration_sec|float</code>）
+                      </span>
+                      <button
+                        type="button"
+                        @click="addExtractorFallback(idx)"
+                        class="og-badge-accent px-2 py-0.5 rounded text-[10px] cursor-pointer shrink-0"
+                      >
+                        + 添加回退路径
+                      </button>
+                    </div>
+                    <div v-if="!row.fallbacks.length" class="og-muted text-[11px]">暂无备选路径，主路径未命中时将直接使用默认值。</div>
+                    <div v-else class="space-y-1.5">
+                      <div v-for="(_fb, fbIdx) in row.fallbacks" :key="'fb-' + fbIdx" class="flex items-center gap-2">
+                        <span class="font-mono text-[10px] og-muted w-6 text-right">#{{ fbIdx + 2 }}</span>
+                        <input
+                          v-model="row.fallbacks[fbIdx]"
+                          @input="syncFormToConfig"
+                          placeholder="request.duration|float"
+                          class="og-input flex-1 border rounded-lg px-2.5 py-1 font-mono text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          aria-label="删除备选路径"
+                          @click="removeExtractorFallback(idx, fbIdx)"
+                          class="og-icon-btn !w-6 !h-6 hover:!text-[var(--og-danger-text)]"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- Step 3: Billing Formula (After Prices & Field Extraction!) -->
-      <div class="space-y-2.5">
+      <!-- Step 3: Billing Formula with Semantic Variable Chips, Affix & Static Self-Check (UI-01 + UE-02) -->
+      <div class="og-step-item space-y-2.5">
+        <span class="og-step-dot font-mono">3</span>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <span class="og-badge-accent w-5 h-5 rounded-full inline-flex items-center justify-center font-mono text-[11px] font-semibold shrink-0">3</span>
             <label class="font-semibold text-sm">计费公式（CNY）</label>
+            <span class="og-muted text-[10px] inline-flex items-center gap-1.5">
+              <span class="og-badge-info px-1 py-0 rounded">量</span>提取指标
+              <span class="og-badge-accent px-1 py-0 rounded">价</span>单价变量
+            </span>
           </div>
           <div v-if="availableFormulaVars.length" class="flex flex-wrap items-center gap-1.5">
-            <span class="og-muted text-[11px]">点选插入：</span>
             <button
               v-for="v in availableFormulaVars"
               :key="v.name"
               type="button"
               @click="insertFormulaToken(v.name)"
-              class="og-surface hover:opacity-80 border px-2 py-0.5 rounded-md font-mono text-[11px] cursor-pointer transition"
+              :class="v.kind === 'metric' ? 'og-badge-info' : 'og-badge-accent'"
+              class="px-2 py-0.5 rounded-md font-mono text-[11px] cursor-pointer transition inline-flex items-center gap-1"
               :title="`${v.label} (${v.name})`"
             >
-              {{ v.name }}
+              <span class="text-[9px] opacity-80">{{ v.kind === 'metric' ? '量' : '价' }}</span>
+              <span>{{ v.name }}</span>
             </button>
           </div>
         </div>
-        <input
-          ref="formulaInputRef"
-          type="text"
-          :value="String(cfg.formula ?? '')"
-          @input="patchConfig({ formula: ($event.target as HTMLInputElement).value })"
-          placeholder="例如：base_fee + duration_sec * price_per_sec + (total_tokens / 1000000) * price_per_1m_tokens"
-          class="og-input w-full border rounded-xl px-3.5 py-2.5 font-mono"
-        />
+        <div class="og-input border rounded-xl flex items-center overflow-hidden focus-within:border-[var(--og-accent)] transition">
+          <span class="px-3 py-2.5 og-surface border-r og-border font-mono font-semibold text-[11px] og-muted shrink-0">CNY =</span>
+          <input
+            ref="formulaInputRef"
+            type="text"
+            :value="String(cfg.formula ?? '')"
+            @input="patchConfig({ formula: ($event.target as HTMLInputElement).value })"
+            placeholder="例如：base_fee + duration_sec * price_per_sec + (total_tokens / 1000000) * price_per_1m_tokens"
+            class="flex-1 min-w-0 bg-transparent px-3 py-2.5 font-mono focus:outline-none"
+          />
+          <div class="hidden sm:flex items-center gap-1 px-2 border-l og-border og-surface self-stretch">
+            <button type="button" @click="insertFormulaToken('+')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[11px] cursor-pointer">+</button>
+            <button type="button" @click="insertFormulaToken('*')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[11px] cursor-pointer">*</button>
+            <button type="button" @click="insertFormulaToken('/ 1000000')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer">/ 1M</button>
+          </div>
+        </div>
+
+        <!-- Real-time Static Rule Self-Check Strip (UE-02) -->
+        <div v-if="ruleValidationWarnings.length" class="og-badge-warn rounded-xl px-3 py-2 space-y-1 text-[11px]">
+          <div class="font-semibold">规则静态自检提醒（{{ ruleValidationWarnings.length }}）</div>
+          <ul class="list-disc pl-4 space-y-0.5">
+            <li v-for="(w, i) in ruleValidationWarnings" :key="i">{{ w }}</li>
+          </ul>
+        </div>
       </div>
     </div>
 
@@ -1641,22 +2045,58 @@ onMounted(async () => {
 
         <div v-if="simError" class="og-badge-danger px-3 py-2 rounded-lg">{{ simError }}</div>
 
-        <div v-if="simResult" class="og-surface border rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-x-5 gap-y-1 font-mono og-tabular">
-            <span class="og-muted">原价 ¥{{ simResult.base_cost_cny.toFixed(6) }}</span>
-            <span class="og-muted">
-              折率 ×{{ simResult.applied_discount }}
-              <span v-if="simResult.in_off_peak" class="og-badge-success px-1.5 py-0 rounded text-[10px] ml-1">低谷</span>
-            </span>
-            <span class="text-sm font-semibold" style="color: var(--og-accent-text)">
-              实付 ¥{{ simResult.cost_cny.toFixed(6) }}
-            </span>
+        <!-- 2-Zone Receipt Card + Diagnostic Breakdown (UI-01 + UE-01) -->
+        <div
+          v-if="simResult"
+          class="og-card border rounded-xl overflow-hidden"
+          style="border-left: 3px solid var(--og-accent)"
+        >
+          <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-baseline gap-3 flex-wrap">
+              <div>
+                <div class="og-muted text-[10px]">试算实付金额</div>
+                <div class="text-lg font-bold font-mono og-tabular" style="color: var(--og-accent-text)">
+                  ¥{{ simResult.cost_cny.toFixed(6) }}
+                </div>
+              </div>
+              <div class="og-muted font-mono text-[11px] og-tabular flex items-center gap-1.5 flex-wrap">
+                <span>原价 ¥{{ simResult.base_cost_cny.toFixed(6) }}</span>
+                <span>×</span>
+                <span>折率 {{ simResult.applied_discount }}</span>
+                <span v-if="simResult.in_off_peak" class="og-badge-success px-1.5 py-0 rounded text-[10px]">低谷</span>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <span v-if="simResult.matched_tier" class="og-badge-accent px-2 py-0.5 rounded-md font-semibold">
+                命中档位：{{ simResult.matched_tier }}
+              </span>
+              <span v-if="simResult.plugin_name" class="og-surface border px-2 py-0.5 rounded-md og-muted">
+                插件：{{ simResult.plugin_name }}
+              </span>
+            </div>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-            <span v-if="simResult.matched_tier" class="og-badge-accent px-2 py-0.5 rounded-md">
-              档位：{{ simResult.matched_tier }}
-            </span>
-            <span class="og-muted">{{ simResult.summary }}</span>
+          <!-- Diagnostic Breakdown: Extracted Metrics + Source Trace + Formula Used (UE-01) -->
+          <div class="px-4 py-2.5 border-t og-border og-surface space-y-2 text-[11px]">
+            <div class="og-muted">{{ simResult.summary }}</div>
+            <div v-if="simMetricEntries.length" class="flex flex-wrap items-center gap-1.5">
+              <span class="og-muted text-[10px] mr-0.5">提取变量：</span>
+              <span
+                v-for="m in simMetricEntries"
+                :key="m.key"
+                :class="m.isDefault || m.isZeroOrEmpty ? 'og-badge-warn' : 'og-card border'"
+                class="px-2 py-0.5 rounded-md font-mono text-[10px] og-tabular inline-flex items-center gap-1"
+                :title="m.source ? `来源：${m.source}` : ''"
+              >
+                <span class="opacity-75">{{ m.key }}=</span>
+                <strong>{{ m.value }}</strong>
+                <span v-if="m.source" class="opacity-70 text-[9px]">
+                  ({{ m.source === 'default' ? '默认值' : m.source }})
+                </span>
+              </span>
+            </div>
+            <div v-if="simResult.formula_used" class="font-mono text-[10px] og-muted break-all">
+              执行公式：<span class="og-code border px-1.5 py-0.5 rounded">{{ simResult.formula_used }}</span>
+            </div>
           </div>
         </div>
       </div>

@@ -170,6 +170,54 @@ def resolve_dotted_path(sources: dict[str, Any], expr: str) -> Any:
     return cur
 
 
+def extract_billing_metrics_with_sources(
+    extractors: dict[str, Any] | None,
+    sources: dict[str, Any],
+    base_metrics: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """
+    Evaluate declarative extractor rules against request/response/ws/ctx payloads,
+    returning `(metrics, matched_sources)` where `matched_sources[field]` records
+    either the matched path expression (e.g. `"response.duration|float"`), `"default"`,
+    or `"base_metrics"`.
+    """
+    result: dict[str, Any] = dict(base_metrics or {})
+    matched_sources: dict[str, str] = {k: "base_metrics" for k in result}
+    if not isinstance(extractors, dict):
+        return result, matched_sources
+
+    _SOURCE_PREFIXES = ("request.", "response.", "ws.", "ctx.")
+    for field_name, spec in extractors.items():
+        key = str(field_name or "").strip()
+        if not key:
+            continue
+        candidates = spec if isinstance(spec, list) else [spec]
+        resolved: Any = None
+        source_label = ""
+        for item in candidates:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped.startswith(_SOURCE_PREFIXES):
+                    val = resolve_dotted_path(sources, stripped)
+                    if val is not None and val != "":
+                        resolved = val
+                        source_label = stripped
+                        break
+                else:
+                    # Literal string default fallback
+                    resolved = stripped
+                    source_label = "default"
+                    break
+            elif item is not None:
+                resolved = item
+                source_label = "default"
+                break
+        if resolved is not None:
+            result[key] = resolved
+            matched_sources[key] = source_label
+    return result, matched_sources
+
+
 def extract_billing_metrics(
     extractors: dict[str, Any] | None,
     sources: dict[str, Any],
@@ -184,35 +232,8 @@ def extract_billing_metrics(
         where strings starting with `request.`, `response.`, `ws.`, `ctx.` are evaluated as paths,
         and any non-path value (int/float/bool/literal string) acts as the fallback default!
     """
-    result: dict[str, Any] = dict(base_metrics or {})
-    if not isinstance(extractors, dict):
-        return result
-
-    _SOURCE_PREFIXES = ("request.", "response.", "ws.", "ctx.")
-    for field_name, spec in extractors.items():
-        key = str(field_name or "").strip()
-        if not key:
-            continue
-        candidates = spec if isinstance(spec, list) else [spec]
-        resolved: Any = None
-        for item in candidates:
-            if isinstance(item, str):
-                stripped = item.strip()
-                if stripped.startswith(_SOURCE_PREFIXES):
-                    val = resolve_dotted_path(sources, stripped)
-                    if val is not None and val != "":
-                        resolved = val
-                        break
-                else:
-                    # Literal string default fallback
-                    resolved = stripped
-                    break
-            elif item is not None:
-                resolved = item
-                break
-        if resolved is not None:
-            result[key] = resolved
-    return result
+    metrics, _ = extract_billing_metrics_with_sources(extractors, sources, base_metrics=base_metrics)
+    return metrics
 
 
 # ==================== SAFE AST FORMULA ENGINE ====================
@@ -408,6 +429,7 @@ class BillingRuleResult:
     matched_tier: str = ""
     formula_used: str = ""
     detail: str = ""
+    extracted_sources: dict[str, str] = field(default_factory=dict)
 
 
 class BaseBillingRulePlugin(ABC):
@@ -546,7 +568,9 @@ class StandardMultimodalBillingPlugin(BaseBillingRulePlugin):
         sources: dict[str, Any],
         model_prices: dict[str, float],
     ) -> BillingRuleResult:
-        metrics = extract_billing_metrics(_merge_extractors(billing_mode, config.get("extractors")), sources)
+        metrics, extracted_sources = extract_billing_metrics_with_sources(
+            _merge_extractors(billing_mode, config.get("extractors")), sources
+        )
         min_charge = max(0.0, _num(config.get("min_charge_cny", 0.0)))
 
         if billing_mode == "per_image":
@@ -566,6 +590,7 @@ class StandardMultimodalBillingPlugin(BaseBillingRulePlugin):
             billed_sec = math.ceil(sec / step) * step if (step > 0 and sec > 0) else sec
             base = (billed_sec / 60.0) * unit_price
             metrics["billed_duration_sec"] = round(billed_sec, 4)
+            extracted_sources["billed_duration_sec"] = "derived:round_up_seconds"
             detail = f"按分钟计费：{billed_sec:.2f} 秒 × ¥{unit_price}/分钟"
         else:  # per_request
             unit_price = max(0.0, _num(config.get("unit_price", config.get("price_per_request", 0.0))))
@@ -584,6 +609,7 @@ class StandardMultimodalBillingPlugin(BaseBillingRulePlugin):
             billing_mode=billing_mode,
             extracted_metrics=metrics,
             detail=detail,
+            extracted_sources=extracted_sources,
         )
 
 
@@ -638,12 +664,15 @@ class TieredMatrixBillingPlugin(BaseBillingRulePlugin):
         sources: dict[str, Any],
         model_prices: dict[str, float],
     ) -> BillingRuleResult:
-        metrics = extract_billing_metrics(_merge_extractors(billing_mode, config.get("extractors")), sources)
+        metrics, extracted_sources = extract_billing_metrics_with_sources(
+            _merge_extractors(billing_mode, config.get("extractors")), sources
+        )
         # Ensure total_tokens is always populated even if upstream only gave prompt + completion
         prompt_t = _num(metrics.get("prompt_tokens", 0))
         comp_t = _num(metrics.get("completion_tokens", 0))
         if _num(metrics.get("total_tokens", 0)) <= 0 and (prompt_t + comp_t) > 0:
             metrics["total_tokens"] = int(prompt_t + comp_t)
+            extracted_sources["total_tokens"] = "derived:prompt_tokens+completion_tokens"
 
         tier_fields = config.get("tier_fields") or ([config["tier_field"]] if config.get("tier_field") else ["resolution"])
         if isinstance(tier_fields, str):
@@ -706,6 +735,7 @@ class TieredMatrixBillingPlugin(BaseBillingRulePlugin):
             matched_tier=matched_key,
             formula_used=formula_used,
             detail=f"矩阵计费[{matched_key or 'default'}]：¥{base:.6f}",
+            extracted_sources=extracted_sources,
         )
 
 
@@ -746,11 +776,14 @@ class CustomFormulaBillingPlugin(BaseBillingRulePlugin):
         sources: dict[str, Any],
         model_prices: dict[str, float],
     ) -> BillingRuleResult:
-        metrics = extract_billing_metrics(_merge_extractors(billing_mode, config.get("extractors")), sources)
+        metrics, extracted_sources = extract_billing_metrics_with_sources(
+            _merge_extractors(billing_mode, config.get("extractors")), sources
+        )
         prompt_t = _num(metrics.get("prompt_tokens", 0))
         comp_t = _num(metrics.get("completion_tokens", 0))
         if _num(metrics.get("total_tokens", 0)) <= 0 and (prompt_t + comp_t) > 0:
             metrics["total_tokens"] = int(prompt_t + comp_t)
+            extracted_sources["total_tokens"] = "derived:prompt_tokens+completion_tokens"
 
         variables: dict[str, Any] = {}
         variables.update(model_prices)
@@ -771,6 +804,7 @@ class CustomFormulaBillingPlugin(BaseBillingRulePlugin):
             extracted_metrics=metrics,
             formula_used=formula,
             detail=f"自定义公式计费：¥{base:.6f}",
+            extracted_sources=extracted_sources,
         )
 
 
@@ -820,7 +854,9 @@ class RealtimeWebSocketBillingPlugin(BaseBillingRulePlugin):
         sources: dict[str, Any],
         model_prices: dict[str, float],
     ) -> BillingRuleResult:
-        metrics = extract_billing_metrics(_merge_extractors("realtime_ws", config.get("extractors")), sources)
+        metrics, extracted_sources = extract_billing_metrics_with_sources(
+            _merge_extractors("realtime_ws", config.get("extractors")), sources
+        )
         in_text = max(0.0, _num(metrics.get("input_text_tokens", 0)))
         out_text = max(0.0, _num(metrics.get("output_text_tokens", 0)))
         in_audio = max(0.0, _num(metrics.get("input_audio_tokens", 0)))
@@ -872,6 +908,7 @@ class RealtimeWebSocketBillingPlugin(BaseBillingRulePlugin):
                 f"Realtime WS：文本({int(in_text)}/{int(out_text)}) "
                 f"音频({int(in_audio)}/{int(out_audio)}) 时长({duration_sec:.1f}s) → ¥{base:.6f}"
             ),
+            extracted_sources=extracted_sources,
         )
 
 

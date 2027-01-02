@@ -55,6 +55,7 @@ const allowRollbackSnapshots = computed(() => props.canRollbackSnapshots ?? prop
 const emit = defineEmits<{
   (e: 'toast', msg: string, tone?: 'success' | 'error' | 'warn' | 'info'): void
   (e: 'refresh-all'): void
+  (e: 'dirty-change', dirty: boolean): void
 }>()
 
 const loadingTab = ref(false)
@@ -95,6 +96,8 @@ const shadowCfg = ref<ShadowConfigItem>({
   sample_rate: 0.1,
 })
 const shadowCfgLoaded = ref(false)
+const shadowCfgSaved = ref('')
+const replayCfgSaved = ref('')
 
 // #6 End-User Quota & Cost Tags + #7 Invoice Reconciliation
 const endUsers = ref<EndUserQuotaItem[]>([])
@@ -243,6 +246,7 @@ async function loadTab(t: V2Tab) {
         shadowByPair.value = sRes.value.by_pair || []
         if (sRes.value.config) {
           shadowCfg.value = { ...sRes.value.config }
+          shadowCfgSaved.value = JSON.stringify(shadowCfg.value)
           shadowCfgLoaded.value = true
         }
       } else {
@@ -287,6 +291,7 @@ async function loadTab(t: V2Tab) {
       else emit('toast', `加载配置快照失败：${errMsg(snRes.reason)}`, 'error')
       if (rpRes.status === 'fulfilled' && rpRes.value.config) {
         replayCfg.value = { ...rpRes.value.config }
+        replayCfgSaved.value = JSON.stringify(replayCfg.value)
         replayCfgLoaded.value = true
       } else if (rpRes.status === 'rejected') {
         emit('toast', `加载重放捕获策略失败：${errMsg(rpRes.reason)}`, 'error')
@@ -748,6 +753,7 @@ async function saveReplayCfg() {
   try {
     const res = await api.updateReplayCaptureSettings({ ...replayCfg.value, max_bytes: maxB })
     replayCfg.value = { ...res.config }
+    replayCfgSaved.value = JSON.stringify(replayCfg.value)
     emit('toast', '审计日志完整重放捕获策略已保存', 'success')
   } catch (e) {
     emit('toast', `保存失败：${errMsg(e)}`, 'error')
@@ -755,12 +761,65 @@ async function saveReplayCfg() {
     v2Busy.value = null
   }
 }
+
+const isV2Dirty = computed(() => {
+  if (props.tab === 'adaptive_shadow') {
+    return shadowCfgLoaded.value && shadowCfgSaved.value !== '' && JSON.stringify(shadowCfg.value) !== shadowCfgSaved.value
+  }
+  if (props.tab === 'users_invoice') {
+    return (
+      editingEndUserId.value !== null ||
+      endUserForm.value.user_id.trim().length > 0 ||
+      Number(invoiceForm.value.official_cost_cny || 0) > 0 ||
+      invoiceForm.value.note.trim().length > 0
+    )
+  }
+  if (props.tab === 'batches') {
+    return batchForm.value.name.trim().length > 0
+  }
+  if (props.tab === 'snapshots') {
+    return (
+      snapSummary.value.trim().length > 0 ||
+      (replayCfgLoaded.value && replayCfgSaved.value !== '' && JSON.stringify(replayCfg.value) !== replayCfgSaved.value)
+    )
+  }
+  return false
+})
+
+watch(
+  isV2Dirty,
+  (val) => emit('dirty-change', val),
+  { immediate: true }
+)
+
+function resetV2Drafts() {
+  if (editingEndUserId.value !== null) cancelEditEndUser()
+  else {
+    endUserForm.value.user_id = ''
+    endUserForm.value.display_name = ''
+  }
+  invoiceForm.value.official_cost_cny = 0
+  invoiceForm.value.note = ''
+  batchForm.value.name = ''
+  snapSummary.value = ''
+  if (shadowCfgSaved.value) {
+    try { shadowCfg.value = JSON.parse(shadowCfgSaved.value) } catch { /* ignore */ }
+  }
+  if (replayCfgSaved.value) {
+    try { replayCfg.value = JSON.parse(replayCfgSaved.value) } catch { /* ignore */ }
+  }
+}
+
+defineExpose({
+  hasUnsavedChanges: () => isV2Dirty.value,
+  resetDrafts: resetV2Drafts,
+})
 </script>
 
 <template>
   <!-- TAB A: Adaptive Latency Routing & Shadow Traffic Mirroring (#1, #2) -->
   <div v-if="tab === 'adaptive_shadow'" class="space-y-5">
-    <div v-if="!hideGuides" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+    <div v-if="!hideGuides" class="og-callout-info rounded-xl p-3.5 space-y-1">
       <div class="font-semibold">这个页面用来干什么？</div>
       <div class="leading-relaxed opacity-90">
         ① <strong>动态延迟路由</strong>：同名模型挂了多家供应商时，自动记录近 5 分钟延迟与错误率，哪家卡顿就自动降权。
@@ -898,7 +957,7 @@ async function saveReplayCfg() {
 
   <!-- TAB B: End-User Quotas, Cost Tags & Invoice Reconciliation (#6, #7) -->
   <div v-else-if="tab === 'users_invoice'" class="space-y-5">
-    <div v-if="!hideGuides" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+    <div v-if="!hideGuides" class="og-callout-info rounded-xl p-3.5 space-y-1">
       <div class="font-semibold">使用步骤：管住单个员工预算 & 跟供应商官方账单对账</div>
       <div class="leading-relaxed opacity-90">
         ① <strong>终端用户限额</strong>：多人共用一个应用 Key 时，让客户端在请求头传 <span class="font-mono">X-OmniGate-User: 员工ID</span>，即可按人限制日/月花销与 RPM；传 <span class="font-mono">X-OmniGate-Tags: project:crm</span> 自动出分摊报表。
@@ -910,34 +969,38 @@ async function saveReplayCfg() {
         <div class="font-semibold">{{ editingEndUserId !== null ? '编辑终端用户限额' : '终端用户级限额管控' }}</div>
         <button v-if="editingEndUserId !== null" type="button" @click="cancelEditEndUser" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">取消编辑</button>
       </div>
-      <div v-if="canManageApps" class="grid grid-cols-1 sm:grid-cols-7 gap-2.5 items-end">
-        <div>
-          <label class="block og-muted mb-1">用户 ID *</label>
-          <input v-model="endUserForm.user_id" :disabled="editingEndUserId !== null" autocomplete="off" placeholder="emp_1001" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono disabled:opacity-60" />
+      <div v-if="canManageApps" class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div>
+            <label class="block og-muted mb-1">用户 ID <span class="og-required">*</span></label>
+            <input v-model="endUserForm.user_id" :disabled="editingEndUserId !== null" autocomplete="off" placeholder="emp_1001" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono disabled:opacity-60" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">显示姓名</label>
+            <input v-model="endUserForm.display_name" autocomplete="off" placeholder="张三" class="og-input w-full border rounded-lg px-2.5 py-2" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">所属部门</label>
+            <input v-model="endUserForm.department" autocomplete="off" placeholder="研发部" class="og-input w-full border rounded-lg px-2.5 py-2" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">日上限 (元)</label>
+            <input v-model.number="endUserForm.daily_budget_cny" type="number" min="0" step="1" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">月上限 (元)</label>
+            <input v-model.number="endUserForm.monthly_budget_cny" type="number" min="0" step="10" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">独立 RPM</label>
+            <input v-model.number="endUserForm.rpm_limit" type="number" min="0" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
         </div>
-        <div>
-          <label class="block og-muted mb-1">显示姓名</label>
-          <input v-model="endUserForm.display_name" autocomplete="off" placeholder="张三" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
+        <div class="flex justify-end">
+          <button :disabled="v2Busy === 'createEndUser'" @click="createEndUser" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">
+            {{ v2Busy === 'createEndUser' ? '保存中...' : editingEndUserId !== null ? '保存修改' : '添加限额' }}
+          </button>
         </div>
-        <div>
-          <label class="block og-muted mb-1">所属部门</label>
-          <input v-model="endUserForm.department" autocomplete="off" placeholder="研发部" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">日上限 (元)</label>
-          <input v-model.number="endUserForm.daily_budget_cny" type="number" min="0" step="1" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">月上限 (元)</label>
-          <input v-model.number="endUserForm.monthly_budget_cny" type="number" min="0" step="10" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">独立 RPM</label>
-          <input v-model.number="endUserForm.rpm_limit" type="number" min="0" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
-        </div>
-        <button :disabled="v2Busy === 'createEndUser'" @click="createEndUser" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
-          {{ v2Busy === 'createEndUser' ? '保存中...' : editingEndUserId !== null ? '保存修改' : '添加限额' }}
-        </button>
       </div>
       <div v-if="!endUsers.length" class="og-muted py-1">暂未配置终端用户独立限额规则。</div>
       <div v-else class="space-y-1.5 pt-1">
@@ -980,33 +1043,35 @@ async function saveReplayCfg() {
     <!-- #7 Invoice Reconciliation -->
     <div class="og-surface border rounded-xl p-4 space-y-3">
       <div class="font-semibold">上游供应商账单核对与偏差诊断</div>
-      <div class="grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end">
-        <div>
-          <label class="block og-muted mb-1">选择供应商</label>
-          <select v-model="invoiceForm.provider_name" class="og-input w-full border rounded-lg px-2.5 py-1.5">
-            <option v-for="p in providers" :key="p.id" :value="p.name">{{ p.name }}</option>
-          </select>
+      <div class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div>
+            <label class="block og-muted mb-1">选择供应商</label>
+            <select v-model="invoiceForm.provider_name" class="og-input w-full border rounded-lg px-2.5 py-2">
+              <option v-for="p in providers" :key="p.id" :value="p.name">{{ p.name }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="block og-muted mb-1">账期开始</label>
+            <input v-model="invoiceForm.period_start" type="date" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">账期结束</label>
+            <input v-model="invoiceForm.period_end" type="date" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
+          <div>
+            <label class="block og-muted mb-1">官方实付 (元)</label>
+            <input v-model.number="invoiceForm.official_cost_cny" type="number" step="0.01" min="0" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="block og-muted mb-1">对账备注 (可选)</label>
+            <input v-model="invoiceForm.note" placeholder="如：含平台优惠券" class="og-input w-full border rounded-lg px-2.5 py-2" />
+          </div>
         </div>
-        <div>
-          <label class="block og-muted mb-1">账期开始</label>
-          <input v-model="invoiceForm.period_start" type="date" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">账期结束</label>
-          <input v-model="invoiceForm.period_end" type="date" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">官方实付 (元)</label>
-          <input v-model.number="invoiceForm.official_cost_cny" type="number" step="0.01" min="0" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
-        </div>
-        <div>
-          <label class="block og-muted mb-1">对账备注 (可选)</label>
-          <input v-model="invoiceForm.note" placeholder="如：含平台优惠券" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
-        </div>
-        <div class="flex items-center gap-1.5">
-          <button v-if="allowInvoicePreview" @click="runInvoicePreview" class="og-badge-accent px-3 py-1.5 rounded-lg cursor-pointer flex-1">核对预览</button>
-          <button v-if="canManageApps" :disabled="v2Busy === 'saveInvoice'" @click="saveInvoice" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer flex-1 disabled:opacity-50">
-            {{ v2Busy === 'saveInvoice' ? '归档中...' : '归档' }}
+        <div class="flex items-center justify-end gap-2">
+          <button v-if="allowInvoicePreview" @click="runInvoicePreview" class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer">核对预览</button>
+          <button v-if="canManageApps" :disabled="v2Busy === 'saveInvoice'" @click="saveInvoice" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">
+            {{ v2Busy === 'saveInvoice' ? '归档中...' : '归档账单' }}
           </button>
         </div>
       </div>
@@ -1046,7 +1111,7 @@ async function saveReplayCfg() {
 
   <!-- TAB C: Offline Batch Jobs (#9) -->
   <div v-else-if="tab === 'batches'" class="space-y-4">
-    <div v-if="!hideGuides" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+    <div v-if="!hideGuides" class="og-callout-info rounded-xl p-3.5 space-y-1">
       <div class="font-semibold">使用步骤：一次丢进去几十上百条提问，后台排队自动跑完下载结果</div>
       <div class="leading-relaxed opacity-90">
         选择扣费应用和目标模型，在文本框中<strong>每行写一条 Prompt</strong>，点击「提交批量队列」即可后台并发执行；若勾选「仅低谷时段执行」，遇到高峰期会自动暂停等待低谷折扣时段再跑。完成后可点「下载 JSONL」。
@@ -1054,32 +1119,32 @@ async function saveReplayCfg() {
     </div>
     <div v-if="allowBatches" class="og-surface border rounded-xl p-4 space-y-3">
       <div class="font-semibold">创建离线批量推理任务</div>
-      <div class="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-end">
         <div>
           <label class="block og-muted mb-1">任务名称</label>
-          <input v-model="batchForm.name" autocomplete="off" placeholder="如：夜间客服工单分类" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
+          <input v-model="batchForm.name" autocomplete="off" placeholder="如：夜间客服工单分类" class="og-input w-full border rounded-lg px-2.5 py-2" />
         </div>
         <div>
-          <label class="block og-muted mb-1">扣费应用 *</label>
-          <select v-model.number="batchForm.app_id" class="og-input w-full border rounded-lg px-2.5 py-1.5">
+          <label class="block og-muted mb-1">扣费应用 <span class="og-required">*</span></label>
+          <select v-model.number="batchForm.app_id" class="og-input w-full border rounded-lg px-2.5 py-2">
             <option v-if="!apps.length" :value="0">暂无可选应用</option>
             <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }}</option>
           </select>
         </div>
         <div>
-          <label class="block og-muted mb-1">目标模型 *</label>
-          <input v-model="batchForm.model_name" list="v2-batch-models" autocomplete="off" placeholder="如：deepseek-flash" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+          <label class="block og-muted mb-1">目标模型 <span class="og-required">*</span></label>
+          <input v-model="batchForm.model_name" list="v2-batch-models" autocomplete="off" placeholder="如：deepseek-flash" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono" />
           <datalist id="v2-batch-models">
             <option v-for="m in models" :key="m.model" :value="m.model" />
           </datalist>
         </div>
         <div>
           <label class="block og-muted mb-1">并发数 (1~8)</label>
-          <input v-model.number="batchForm.concurrency" type="number" min="1" max="8" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+          <input v-model.number="batchForm.concurrency" type="number" min="1" max="8" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
         </div>
-        <div class="flex items-center gap-2 pb-1.5">
+        <div class="sm:col-span-2 flex items-center gap-2 pb-2">
           <label class="inline-flex items-center gap-1.5 cursor-pointer shrink-0">
-            <input v-model="batchForm.off_peak_only" type="checkbox" /> 仅低谷时段执行
+            <input v-model="batchForm.off_peak_only" type="checkbox" /> 仅低谷时段执行（高峰自动暂停等待折扣时段）
           </label>
         </div>
       </div>
@@ -1163,7 +1228,7 @@ async function saveReplayCfg() {
 
   <!-- TAB D: Config Snapshots Rollback & Replay Capture (#10, #8) -->
   <div v-else-if="tab === 'snapshots'" class="space-y-5">
-    <div v-if="!hideGuides" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+    <div v-if="!hideGuides" class="og-callout-info rounded-xl p-3.5 space-y-1">
       <div class="font-semibold">这个页面用来干什么？</div>
       <div class="leading-relaxed opacity-90">
         ① <strong>日志完整重放开关</strong>：开启后，去左侧「审计日志」点任意一条日志 → 点「回放到在线调试」，就能 1:1 还原完整多轮对话现场。

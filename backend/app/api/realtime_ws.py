@@ -136,7 +136,14 @@ class _RealtimeSessionMeter:
     total_messages_out: int = 0
     turns_completed: int = 0
     total_cost_cny: float = 0.0
+    total_base_cost_cny: float = 0.0
     settlement_count: int = 0
+    last_billing_mode: str = "realtime_ws"
+    last_plugin_name: str = "realtime_ws"
+    last_matched_tier: str = ""
+    last_formula_used: str = ""
+    last_applied_discount: float = 1.0
+    last_in_off_peak: bool = False
 
     # Pending unbilled deltas
     delta_input_text_tokens: int = 0
@@ -289,7 +296,14 @@ async def _settle_incremental_cost(
         )
         delta_cost = float(breakdown.cost_cny or 0.0)
         meter.total_cost_cny = round(meter.total_cost_cny + delta_cost, 6)
+        meter.total_base_cost_cny = round(meter.total_base_cost_cny + float(breakdown.base_cost_cny or delta_cost), 6)
         meter.settlement_count += 1
+        meter.last_billing_mode = breakdown.billing_mode or "realtime_ws"
+        meter.last_plugin_name = breakdown.plugin_name or "realtime_ws"
+        meter.last_matched_tier = breakdown.matched_tier or ""
+        meter.last_formula_used = breakdown.formula_used or ""
+        meter.last_applied_discount = breakdown.applied_discount
+        meter.last_in_off_peak = bool(breakdown.in_off_peak)
 
         budget_exhausted = False
         if key_id is not None and (delta_cost > 0 or check_budget):
@@ -344,11 +358,42 @@ async def _write_realtime_audit_log(
         }
     )
 
+    ws_billing_breakdown = {
+        "source": "recorded",
+        "billing_mode": meter.last_billing_mode or "realtime_ws",
+        "plugin_name": meter.last_plugin_name or "realtime_ws",
+        "matched_tier": meter.last_matched_tier or "",
+        "formula_used": (meter.last_formula_used or "realtime_ws_dual_track")[:240],
+        "extracted_metrics": {
+            "input_text_tokens": meter.total_input_text_tokens,
+            "output_text_tokens": meter.total_output_text_tokens,
+            "input_audio_tokens": meter.total_input_audio_tokens,
+            "output_audio_tokens": meter.total_output_audio_tokens,
+            "cached_tokens": meter.total_cached_tokens,
+            "duration_sec": round(total_ms / 1000.0, 2),
+            "turns_completed": meter.turns_completed,
+            "settlement_count": meter.settlement_count,
+        },
+        "extracted_sources": {},
+        "base_cost_cny": round(meter.total_base_cost_cny, 6),
+        "applied_discount": meter.last_applied_discount,
+        "in_off_peak": meter.last_in_off_peak,
+        "cutoff_reason": meter.cutoff_reason or "",
+        "cost_cny": round(meter.total_cost_cny, 6),
+        "summary": (
+            f"Realtime WS · {meter.turns_completed} 轮 · "
+            f"文本({meter.total_input_text_tokens}/{meter.total_output_text_tokens}) · "
+            f"音频({meter.total_input_audio_tokens}/{meter.total_output_audio_tokens}) · "
+            f"¥{meter.total_cost_cny:.6f}"
+        ),
+    }
+
     artifacts = await log_storage.write_audit_artifacts(
         request_id=ctx.request_id,
         plugin_trace=trace_snapshot,
         replay_payload_json="",
         full_response_payload=None,
+        billing_breakdown=ws_billing_breakdown,
         meta={
             "logical_model": (ctx.logical_model or "")[:120],
             "provider_name": (provider_name or "")[:100],

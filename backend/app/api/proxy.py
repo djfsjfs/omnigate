@@ -222,9 +222,34 @@ def _dump_chat_message(m: Any) -> dict[str, Any]:
     return d
 
 
+def _normalize_cost_tags(raw: str | list[str] | None) -> str:
+    if raw is None:
+        return ""
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    seen: list[str] = []
+    for item in items:
+        clean = str(item or "").strip()
+        if clean and clean not in seen:
+            seen.append(clean)
+    return ",".join(seen)[:255]
+
+
 def _extract_extra_params(req: ChatCompletionRequest | PlaygroundChatRequest) -> dict[str, Any]:
     raw = req.model_dump(exclude_none=True)
-    reserved = {"api_key", "app_id", "model", "prompt", "messages", "stream", "temperature", "max_tokens", "simulate_429"}
+    reserved = {
+        "api_key",
+        "app_id",
+        "model",
+        "prompt",
+        "messages",
+        "stream",
+        "temperature",
+        "max_tokens",
+        "simulate_429",
+        "caller_user",
+        "cost_tags",
+        "caller_trace_id",
+    }
     return {k: v for k, v in raw.items() if k not in reserved and not str(k).startswith("_")}
 
 
@@ -568,6 +593,9 @@ async def _build_playground_ctx(
         extra_params=_extract_extra_params(req),
         simulate_429=bool(req.simulate_429) and allow_sim,
         client_ip=_extract_client_ip(request) if request is not None else "",
+        caller_user=(req.caller_user or "").strip()[:120],
+        caller_trace_id=(req.caller_trace_id or "").strip()[:120],
+        cost_tags=_normalize_cost_tags(req.cost_tags),
         internal_trusted=internal_trusted,
         db=db,
     )

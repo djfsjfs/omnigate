@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,6 +60,58 @@ async def get_storage_info(
         "cluster": cluster_manager.get_status(),
         "archive_on_cleanup_default": log_storage.archive_on_cleanup,
         "capture_full_response": log_storage.capture_full_response,
+    }
+
+
+@maintenance_router.get("/maintenance/cleanup-preview")
+async def preview_cleanup_expired_logs(
+    retention_days: int = Query(default=30, ge=0, le=3650),
+    include_admin_audit: bool = Query(default=False),
+    archive_before_delete: bool | None = Query(default=None),
+    principal: AuthPrincipal = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只读预估按保留天数清理历史日志的影响条数与归档行为（Dry-Run）。"""
+    now_utc = datetime.now(timezone.utc)
+    bounded_cutoff = now_utc if retention_days == 0 else (now_utc - timedelta(days=retention_days))
+
+    audit_count = int(
+        (await db.scalar(select(func.count(AuditLog.id)).where(AuditLog.created_at < bounded_cutoff))) or 0
+    )
+    quality_count = int(
+        (await db.scalar(select(func.count(QualityEvalRecord.id)).where(QualityEvalRecord.created_at < bounded_cutoff))) or 0
+    )
+    shadow_count = int(
+        (await db.scalar(select(func.count(ShadowCompareRecord.id)).where(ShadowCompareRecord.created_at < bounded_cutoff))) or 0
+    )
+    admin_audit_count = (
+        int((await db.scalar(select(func.count(AdminAuditLog.id)).where(AdminAuditLog.created_at < bounded_cutoff))) or 0)
+        if include_admin_audit
+        else 0
+    )
+
+    should_archive = (
+        log_storage.archive_on_cleanup
+        if archive_before_delete is None
+        else bool(archive_before_delete)
+    )
+    modes = log_storage.get_modes()
+    will_archive = bool(should_archive and log_storage.blob_store.is_external)
+    return {
+        "retention_days": retention_days,
+        "include_admin_audit": include_admin_audit,
+        "clear_all": retention_days == 0,
+        "cutoff_at": bounded_cutoff.isoformat(),
+        "audit_logs_count": audit_count,
+        "admin_audit_logs_count": admin_audit_count,
+        "quality_eval_count": quality_count,
+        "shadow_compare_count": shadow_count,
+        "total_records_count": audit_count + admin_audit_count + quality_count + shadow_count,
+        "will_archive": will_archive,
+        "archive_on_cleanup_default": log_storage.archive_on_cleanup,
+        "object_store_backend": modes.get("object", "inline"),
+        "doc_store_backend": modes.get("document", "inline"),
+        "will_cleanup_doc_store": bool(log_storage.doc_store.is_external),
     }
 
 
@@ -326,6 +378,7 @@ async def simulate_billing_rule(
         "matched_tier": breakdown.matched_tier,
         "formula_used": breakdown.formula_used,
         "extracted_metrics": breakdown.extracted_metrics or {},
+        "extracted_sources": breakdown.extracted_sources or {},
         "base_cost_cny": breakdown.base_cost_cny,
         "applied_discount": breakdown.applied_discount,
         "in_off_peak": breakdown.in_off_peak,
