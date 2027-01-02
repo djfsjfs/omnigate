@@ -1032,7 +1032,7 @@ function exportEvalJsonl() {
               @click="deleteSavedEvalSet(item.name)"
               :aria-label="`删除用例集 ${item.name}`"
               title="删除此用例集"
-              class="px-1.5 py-1 border-l og-border og-muted hover:text-rose-500 cursor-pointer"
+              class="px-1.5 py-1 border-l og-border og-muted hover:text-[var(--og-danger-text)] cursor-pointer"
             >
               ✕
             </button>

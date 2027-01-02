@@ -214,9 +214,9 @@ defineExpose({
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-batch-import-title"
-    class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+    class="fixed inset-0 z-50 flex justify-end og-backdrop text-xs"
   >
-    <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
+    <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l flex flex-col">
       <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
         <div>
           <h3 id="og-batch-import-title" class="font-semibold text-sm">批量发现并导入模型 · {{ provider.name }}</h3>

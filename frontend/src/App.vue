@@ -1,22 +1,25 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import AsyncTasksPanel from './components/AsyncTasksPanel.vue'
-import AuditLogDrawer from './components/AuditLogDrawer.vue'
-import BatchEvalPanel from './components/BatchEvalPanel.vue'
-import BatchImportModelsModal from './components/BatchImportModelsModal.vue'
-import BatchSkuModal from './components/BatchSkuModal.vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import CommandPalette, { type CommandPaletteItem } from './components/CommandPalette.vue'
-import ConfigTransferModal from './components/ConfigTransferModal.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
-import EnterpriseHubModal, { type HubTab } from './components/EnterpriseHubModal.vue'
-import ErrorCatalogModal from './components/ErrorCatalogModal.vue'
-import MicrokernelInspectorModal from './components/MicrokernelInspectorModal.vue'
-import LogMaintenanceModal from './components/LogMaintenanceModal.vue'
-import ModelPriceCalculator from './components/ModelPriceCalculator.vue'
-import MultimodalBillingConfig from './components/MultimodalBillingConfig.vue'
-import NotificationDrawer from './components/NotificationDrawer.vue'
-import PolicyDryRunModal from './components/PolicyDryRunModal.vue'
-import SdkQuickstartModal from './components/SdkQuickstartModal.vue'
+import type { HubTab } from './components/EnterpriseHubModal.vue'
+
+const AsyncTasksPanel = defineAsyncComponent(() => import('./components/AsyncTasksPanel.vue'))
+const AuditLogDrawer = defineAsyncComponent(() => import('./components/AuditLogDrawer.vue'))
+const BatchEvalPanel = defineAsyncComponent(() => import('./components/BatchEvalPanel.vue'))
+const BatchImportModelsModal = defineAsyncComponent(() => import('./components/BatchImportModelsModal.vue'))
+const BatchSkuModal = defineAsyncComponent(() => import('./components/BatchSkuModal.vue'))
+const ConfigTransferModal = defineAsyncComponent(() => import('./components/ConfigTransferModal.vue'))
+const EnterpriseHubModal = defineAsyncComponent(() => import('./components/EnterpriseHubModal.vue'))
+const ErrorCatalogModal = defineAsyncComponent(() => import('./components/ErrorCatalogModal.vue'))
+const MicrokernelInspectorModal = defineAsyncComponent(() => import('./components/MicrokernelInspectorModal.vue'))
+const LogMaintenanceModal = defineAsyncComponent(() => import('./components/LogMaintenanceModal.vue'))
+const ModelPriceCalculator = defineAsyncComponent(() => import('./components/ModelPriceCalculator.vue'))
+const MultimodalBillingConfig = defineAsyncComponent(() => import('./components/MultimodalBillingConfig.vue'))
+const NotificationDrawer = defineAsyncComponent(() => import('./components/NotificationDrawer.vue'))
+const PolicyDryRunModal = defineAsyncComponent(() => import('./components/PolicyDryRunModal.vue'))
+const SdkQuickstartModal = defineAsyncComponent(() => import('./components/SdkQuickstartModal.vue'))
+const ShortcutCheatsheetModal = defineAsyncComponent(() => import('./components/ShortcutCheatsheetModal.vue'))
 import {
   api,
   authFetch,
@@ -334,14 +337,21 @@ function setModelViewMode(mode: 'cards' | 'table') {
 // Per-key connectivity probe tracking (U7)
 const testingKeyId = ref<number | 'all' | null>(null)
 
-// RBAC Member & Admin Audit local filters (U16)
+// RBAC Member & Admin Audit filters / server pagination (U16 / R5-UE-10)
 const memberSearchQuery = ref('')
 const memberRoleFilter = ref('all')
 const memberStatusFilter = ref<'all' | 'active' | 'disabled'>('all')
 const adminAuditSearchQuery = ref('')
+const adminAuditHours = ref<number>(0)
+const adminAuditPage = ref(1)
+const adminAuditPageSize = ref(25)
+const adminAuditTotal = ref(0)
+const adminAuditTotalPages = computed(() => Math.max(1, Math.ceil(adminAuditTotal.value / adminAuditPageSize.value)))
 const adminAuditLoading = ref(false)
+let adminAuditSearchTimer: ReturnType<typeof setTimeout> | null = null
+let lastFetchedAdminAuditQuery = ''
 
-// Dirty-state snapshots for editors & drawers (U6 / U11 / R2)
+// Dirty-state snapshots for editors & drawers (U6 / U11 / R2 / R5-UE-09)
 const modelFormSnapshot = ref('')
 const pluginDraftSnapshot = ref('')
 const extCodeSnapshot = ref('')
@@ -350,6 +360,9 @@ const appGrantsSnapshot = ref('')
 const promptFormSnapshot = ref('')
 const alertFormSnapshot = ref('')
 const keyFormSnapshot = ref('')
+const providerFormSnapshot = ref('')
+const menuFormSnapshot = ref('')
+const userFormSnapshot = ref('')
 
 // Policy Center tools dropdown & Plugin Drawer priority/fail_mode drafts (U12)
 const showPolicyToolsMenu = ref(false)
@@ -521,6 +534,15 @@ const isAlertFormDirty = computed(
 const isKeyFormDirty = computed(
   () => showKeyModal.value && Boolean(keyFormSnapshot.value) && JSON.stringify(newKeyForm.value) !== keyFormSnapshot.value
 )
+const isProviderFormDirty = computed(
+  () => showProviderModal.value && Boolean(providerFormSnapshot.value) && JSON.stringify(providerForm.value) !== providerFormSnapshot.value
+)
+const isMenuFormDirty = computed(
+  () => showMenuDrawer.value && Boolean(menuFormSnapshot.value) && JSON.stringify(menuForm.value) !== menuFormSnapshot.value
+)
+const isUserFormDirty = computed(
+  () => showUserDrawer.value && Boolean(userFormSnapshot.value) && JSON.stringify(userForm.value) !== userFormSnapshot.value
+)
 
 const pluginConfigJsonValidity = computed<{ valid: boolean; error: string }>(() => {
   try {
@@ -617,9 +639,37 @@ async function switchRbacSubTab(next: RbacSubTab) {
 // Gateway health / storage backend badge
 const gatewayHealth = ref<{ online: boolean; storage: string }>({ online: true, storage: 'memory' })
 
-// Quick Command Palette (Ctrl+K / ⌘K)
+// Quick Command Palette (Ctrl+K / ⌘K) & Keyboard Shortcuts Cheatsheet (?, /, g+key)
 const showCommandPalette = ref(false)
 const commandQuery = ref('')
+const showShortcutsModal = ref(false)
+const pendingChord = ref<'g' | null>(null)
+let chordTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingChord() {
+  pendingChord.value = null
+  if (chordTimer) {
+    clearTimeout(chordTimer)
+    chordTimer = null
+  }
+}
+
+function armGChord() {
+  clearPendingChord()
+  pendingChord.value = 'g'
+  chordTimer = setTimeout(() => {
+    pendingChord.value = null
+    chordTimer = null
+  }, 800)
+}
+
+function isEditableTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable || el.closest('[contenteditable="true"]')) return true
+  return false
+}
 
 // Search & Filter states across pages
 const providerSearchQuery = ref('')
@@ -627,7 +677,46 @@ const providerStatusFilter = ref<'all' | 'ready' | 'issue' | 'disabled'>('all')
 const modelStatusFilter = ref<'all' | 'routable' | 'issue'>('all')
 const modelBillingFilter = ref<'all' | 'token' | 'standard_mm' | 'advanced_rule' | 'realtime_ws'>('all')
 const modelExecModeFilter = ref<'all' | 'sync' | 'async'>('all')
-const modelSortBy = ref<'newest' | 'routable_first' | 'name_asc' | 'price_asc' | 'priority_asc'>('newest')
+type ModelSortKey = 'newest' | 'routable_first' | 'name_asc' | 'name_desc' | 'price_asc' | 'price_desc' | 'context_desc' | 'priority_asc'
+const VALID_MODEL_SORTS: ModelSortKey[] = [
+  'newest',
+  'routable_first',
+  'name_asc',
+  'name_desc',
+  'price_asc',
+  'price_desc',
+  'context_desc',
+  'priority_asc',
+]
+const savedModelSortRaw = typeof window !== 'undefined' ? window.localStorage.getItem('omnigate_model_sort') : null
+const modelSortBy = ref<ModelSortKey>(
+  savedModelSortRaw && VALID_MODEL_SORTS.includes(savedModelSortRaw as ModelSortKey)
+    ? (savedModelSortRaw as ModelSortKey)
+    : 'newest'
+)
+watch(modelSortBy, (val) => {
+  if (typeof window !== 'undefined') window.localStorage.setItem('omnigate_model_sort', val)
+})
+
+function toggleModelColumnSort(col: 'name' | 'context' | 'price' | 'status') {
+  if (col === 'name') {
+    modelSortBy.value = modelSortBy.value === 'name_asc' ? 'name_desc' : 'name_asc'
+  } else if (col === 'price') {
+    modelSortBy.value = modelSortBy.value === 'price_asc' ? 'price_desc' : 'price_asc'
+  } else if (col === 'context') {
+    modelSortBy.value = modelSortBy.value === 'context_desc' ? 'newest' : 'context_desc'
+  } else if (col === 'status') {
+    modelSortBy.value = modelSortBy.value === 'routable_first' ? 'newest' : 'routable_first'
+  }
+}
+
+function modelColumnAriaSort(col: 'name' | 'context' | 'price' | 'status'): 'ascending' | 'descending' | 'none' {
+  if (col === 'name') return modelSortBy.value === 'name_asc' ? 'ascending' : modelSortBy.value === 'name_desc' ? 'descending' : 'none'
+  if (col === 'price') return modelSortBy.value === 'price_asc' ? 'ascending' : modelSortBy.value === 'price_desc' ? 'descending' : 'none'
+  if (col === 'context') return modelSortBy.value === 'context_desc' ? 'descending' : 'none'
+  if (col === 'status') return modelSortBy.value === 'routable_first' ? 'descending' : 'none'
+  return 'none'
+}
 const pluginSearchQuery = ref('')
 const pluginStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const pluginStageFilter = ref<string>('all')
@@ -970,6 +1059,18 @@ function onDocumentVisibilityChange() {
     fetchOverviewStats().catch(() => {})
     if (can('apps:read')) api.getKeys().then((k) => (keys.value = k)).catch(() => {})
   }
+  if (
+    logsAutoRefresh.value &&
+    activeTab.value === 'logs' &&
+    logsSubTab.value === 'requests' &&
+    !selectedAuditLog.value &&
+    logPage.value === 1 &&
+    isAuthenticated.value &&
+    !logsLoading.value
+  ) {
+    logsCountdownSec.value = 5
+    fetchPaginatedLogs(false).catch(() => {})
+  }
 }
 
 function toggleOverviewAutoRefresh() {
@@ -1087,8 +1188,119 @@ const showMoreLogTags = ref(false)
 if (initialLogQuery.get('tag')) logFilter.value = initialLogQuery.get('tag') || 'all'
 if (initialLogQuery.get('q')) logSearchQuery.value = initialLogQuery.get('q') || ''
 
+const savedLogPageSizeRaw = typeof window !== 'undefined' ? Number(window.localStorage.getItem('omnigate_log_page_size')) : 0
 const logPage = ref(1)
-const logPageSize = ref(25)
+const logPageSize = ref([25, 50, 100].includes(savedLogPageSizeRaw) ? savedLogPageSizeRaw : 25)
+const savedLogDensityRaw = typeof window !== 'undefined' ? window.localStorage.getItem('omnigate_log_density') : null
+const logRowDensity = ref<'standard' | 'compact'>(savedLogDensityRaw === 'compact' ? 'compact' : 'standard')
+function setLogRowDensity(density: 'standard' | 'compact') {
+  logRowDensity.value = density
+  if (typeof window !== 'undefined') window.localStorage.setItem('omnigate_log_density', density)
+}
+
+const logsAutoRefresh = ref(false)
+const logsCountdownSec = ref(5)
+let logsRefreshTimer: ReturnType<typeof setInterval> | null = null
+
+function stopLogsAutoRefresh() {
+  logsAutoRefresh.value = false
+  logsCountdownSec.value = 5
+  if (logsRefreshTimer) {
+    clearInterval(logsRefreshTimer)
+    logsRefreshTimer = null
+  }
+}
+
+function toggleLogsAutoRefresh() {
+  if (logsAutoRefresh.value) {
+    stopLogsAutoRefresh()
+    showToast('已关闭日志实时刷新', 'info')
+    return
+  }
+  logsAutoRefresh.value = true
+  logsCountdownSec.value = 5
+  showToast('已开启请求日志 5 秒自动刷新（第 1 页且未打开详情抽屉时生效）', 'info')
+  logsRefreshTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (
+      activeTab.value !== 'logs' ||
+      logsSubTab.value !== 'requests' ||
+      selectedAuditLog.value !== null ||
+      logPage.value !== 1 ||
+      !isAuthenticated.value ||
+      logsLoading.value
+    ) {
+      return
+    }
+    logsCountdownSec.value -= 1
+    if (logsCountdownSec.value <= 0) {
+      logsCountdownSec.value = 5
+      fetchPaginatedLogs(false).catch(() => {})
+    }
+  }, 1000)
+}
+
+const exportingLogsFormat = ref<'csv' | 'json' | null>(null)
+async function exportFilteredAuditLogs(format: 'csv' | 'json') {
+  if (exportingLogsFormat.value) return
+  exportingLogsFormat.value = format
+  try {
+    const res = await api.exportFilteredLogs({
+      format,
+      tag: logFilter.value,
+      status: logStatusFilter.value,
+      status_code: logStatusCodeFilter.value ?? undefined,
+      q: logSearchQuery.value,
+      model: logModelFilter.value || undefined,
+      plugin: logPluginFilter.value || undefined,
+      task_phase: logTaskPhaseFilter.value !== 'all' ? logTaskPhaseFilter.value : undefined,
+      hours: logHoursFilter.value > 0 ? logHoursFilter.value : undefined,
+    })
+    triggerBlobDownload(res.blob, res.filename)
+    if (res.truncated) {
+      showToast(`已导出 ${format.toUpperCase()}（结果达到单次上限已截断，建议缩小时间窗口或筛选条件）`, 'warn')
+    } else {
+      showToast(`已导出当前筛选日志 (${format.toUpperCase()})`)
+    }
+  } catch (e: unknown) {
+    showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    exportingLogsFormat.value = null
+  }
+}
+
+function latencyColorVar(ms: number, kind: 'ttft' | 'total'): string {
+  if (!ms || ms <= 0) return 'var(--og-muted)'
+  if (kind === 'ttft') {
+    if (ms < 500) return 'var(--og-success-text)'
+    if (ms < 1500) return 'var(--og-warn-text)'
+    return 'var(--og-danger-text)'
+  }
+  if (ms < 2000) return 'var(--og-success-text)'
+  if (ms < 6000) return 'var(--og-warn-text)'
+  return 'var(--og-danger-text)'
+}
+
+function ttftRatioPct(ttft: number, total: number): number {
+  if (!total || total <= 0 || !ttft || ttft <= 0) return 0
+  return Math.min(100, Math.max(4, Math.round((ttft / total) * 100)))
+}
+
+function auditLogRowClass(row: AuditLogItem): string {
+  if (row.status_code < 200 || row.status_code >= 400) {
+    return 'border-l-[3px] border-l-[var(--og-danger-text)] bg-[var(--og-danger-soft)]/25'
+  }
+  if (row.tags.includes('fallback')) {
+    return 'border-l-[3px] border-l-[var(--og-warn-text)]'
+  }
+  if (row.tags.includes('cache') || (row.cached_tokens ?? 0) > 0) {
+    return 'border-l-[3px] border-l-[var(--og-info-text)]'
+  }
+  if ((row.free_tokens_consumed ?? 0) > 0) {
+    return 'border-l-[3px] border-l-[var(--og-success-text)]'
+  }
+  return ''
+}
 const logJumpPageInput = ref('')
 const logTotal = ref(0)
 const logsLoading = ref(false)
@@ -1230,8 +1442,9 @@ function submitLogJumpPage() {
 }
 
 function changeLogPageSize(size: number) {
-  const safeSize = Math.max(10, Math.min(200, Math.trunc(Number(size) || 20)))
+  const safeSize = Math.max(10, Math.min(200, Math.trunc(Number(size) || 25)))
   logPageSize.value = safeSize
+  if (typeof window !== 'undefined') window.localStorage.setItem('omnigate_log_page_size', String(safeSize))
   fetchPaginatedLogs(true)
 }
 
@@ -1331,13 +1544,17 @@ async function replayAuditLog(row: AuditLogItem) {
 
 async function downloadAdminAuditCsv() {
   try {
-    const res = await authFetch(
-      `/api/admin-audit-logs/export?resource_type=${encodeURIComponent(adminAuditFilter.value)}`
-    )
-    if (!res.ok) throw new Error(await parseErrorResponse(res))
-    const blob = await res.blob()
-    triggerBlobDownload(blob, `omnigate_admin_audit_${new Date().toISOString().slice(0, 10)}.csv`)
-    showToast('已导出管理操作审计 CSV')
+    const res = await api.exportAdminAuditLogsCsv({
+      resource_type: adminAuditFilter.value,
+      q: adminAuditSearchQuery.value.trim() || undefined,
+      hours: adminAuditHours.value > 0 ? adminAuditHours.value : undefined,
+    })
+    triggerBlobDownload(res.blob, res.filename)
+    if (res.truncated) {
+      showToast('已导出管理操作审计 CSV（达到单次上限已截断，建议缩小筛选范围）', 'warn')
+    } else {
+      showToast('已导出管理操作审计 CSV')
+    }
   } catch (e: unknown) {
     showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error')
   }
@@ -2247,6 +2464,7 @@ function openCreateMenuDrawer(nodeType: 'directory' | 'menu' | 'button', parentI
     enabled: true,
     description: '',
   }
+  menuFormSnapshot.value = JSON.stringify(menuForm.value)
   showMenuDrawer.value = true
 }
 
@@ -2303,7 +2521,23 @@ function openEditMenuDrawer(node: MenuTreeNode) {
     enabled: node.enabled,
     description: node.description,
   }
+  menuFormSnapshot.value = JSON.stringify(menuForm.value)
   showMenuDrawer.value = true
+}
+
+async function closeMenuDrawer() {
+  if (crudSaving.value) return
+  if (isMenuFormDirty.value) {
+    const ok = await askConfirm({
+      title: '放弃未保存的菜单配置？',
+      message: `资源「${menuForm.value.name || menuForm.value.code || '新资源'}」存在未保存修改，关闭后更改将丢失。`,
+      confirmText: '放弃修改',
+      tone: 'warn',
+    })
+    if (!ok) return
+  }
+  menuFormSnapshot.value = ''
+  showMenuDrawer.value = false
 }
 
 function applyMenuPreset(preset: 'swagger' | 'prometheus' | 'external') {
@@ -2382,6 +2616,7 @@ async function saveMenuNode() {
       })
       showToast(`已更新资源「${menuForm.value.name}」（左侧导航已实时同步）`)
     }
+    menuFormSnapshot.value = ''
     showMenuDrawer.value = false
     await Promise.all([loadRbacData(), refreshAuthPrincipal()])
   } catch (e: unknown) {
@@ -2610,6 +2845,18 @@ function countDirPerms(dir: MenuTreeNode): { selected: number; total: number } {
   const codes = collectNodePermCodes(dir)
   const selected = codes.filter((c) => roleDraft.value.permissions.includes(c)).length
   return { selected, total: codes.length }
+}
+
+function dirCoveragePct(dir: MenuTreeNode): number {
+  const c = countDirPerms(dir)
+  return c.total > 0 ? Math.min(100, Math.round((c.selected / c.total) * 100)) : 0
+}
+
+function roleCoveragePct(r: RoleItem): number {
+  if (r.is_wildcard || r.code === 'super_admin') return 100
+  const total = allPermissionTreeCodes.value.length
+  if (total <= 0) return 0
+  return Math.min(100, Math.round((r.permissions.length / total) * 100))
 }
 
 const filteredPermissionTree = computed<{ dir: MenuTreeNode; menus: MenuTreeNode[]; collapsed: boolean }[]>(() => {
@@ -2943,6 +3190,7 @@ function openCreateUserDrawer() {
     allowed_app_ids: [],
     active: true,
   }
+  userFormSnapshot.value = JSON.stringify(userForm.value)
   showUserDrawer.value = true
 }
 
@@ -2960,7 +3208,23 @@ function openEditUserDrawer(u: AdminUserItem) {
     allowed_app_ids: [...(u.allowed_app_ids || [])],
     active: u.active,
   }
+  userFormSnapshot.value = JSON.stringify(userForm.value)
   showUserDrawer.value = true
+}
+
+async function closeUserDrawer() {
+  if (crudSaving.value) return
+  if (isUserFormDirty.value) {
+    const ok = await askConfirm({
+      title: '放弃未保存的成员配置？',
+      message: `成员「${userForm.value.display_name || userForm.value.username || '新成员'}」存在未保存修改，关闭后更改将丢失。`,
+      confirmText: '放弃修改',
+      tone: 'warn',
+    })
+    if (!ok) return
+  }
+  userFormSnapshot.value = ''
+  showUserDrawer.value = false
 }
 
 function toggleUserAllowedApp(appId: number) {
@@ -3035,6 +3299,7 @@ async function saveRbacUser() {
       }
       showToast(`已更新成员「${username}」配置`)
     }
+    userFormSnapshot.value = ''
     showUserDrawer.value = false
     await loadRbacData()
   } catch (e: unknown) {
@@ -3087,28 +3352,49 @@ const filteredAdminUsers = computed(() => {
   })
 })
 
-const filteredAdminAuditLogs = computed(() => {
-  const q = adminAuditSearchQuery.value.trim().toLowerCase()
-  if (!q) return adminAuditLogs.value
-  return adminAuditLogs.value.filter(
-    (al) =>
-      al.actor_username.toLowerCase().includes(q) ||
-      al.action.toLowerCase().includes(q) ||
-      (al.resource_name || '').toLowerCase().includes(q) ||
-      (al.detail || '').toLowerCase().includes(q) ||
-      (al.client_ip || '').toLowerCase().includes(q)
-  )
+watch(adminAuditSearchQuery, () => {
+  if (activeTab.value !== 'rbac' || rbacSubTab.value !== 'audit') return
+  if (adminAuditSearchQuery.value === lastFetchedAdminAuditQuery) return
+  if (adminAuditSearchTimer) clearTimeout(adminAuditSearchTimer)
+  adminAuditSearchTimer = setTimeout(() => {
+    adminAuditSearchTimer = null
+    loadAdminAuditLogs(true).catch(() => {})
+  }, 350)
 })
 
-async function loadAdminAuditLogs() {
+async function loadAdminAuditLogs(resetPage = false) {
   if (!can('admin_audit:read')) return
+  if (adminAuditSearchTimer) {
+    clearTimeout(adminAuditSearchTimer)
+    adminAuditSearchTimer = null
+  }
+  if (resetPage) adminAuditPage.value = 1
+  lastFetchedAdminAuditQuery = adminAuditSearchQuery.value
   const seq = ++adminAuditReqSeq
   adminAuditLoading.value = true
   try {
-    const rows = await api.getAdminAuditLogs(adminAuditFilter.value)
-    if (seq === adminAuditReqSeq) {
-      adminAuditLogs.value = rows
+    const queryParams = {
+      resource_type: adminAuditFilter.value,
+      q: adminAuditSearchQuery.value.trim() || undefined,
+      hours: adminAuditHours.value > 0 ? adminAuditHours.value : undefined,
+      limit: adminAuditPageSize.value,
+      offset: (adminAuditPage.value - 1) * adminAuditPageSize.value,
     }
+    const res = await api.getAdminAuditLogsPaginated(queryParams)
+    if (seq !== adminAuditReqSeq) return
+    if (res.items.length === 0 && res.total > 0 && adminAuditPage.value > 1) {
+      adminAuditPage.value = Math.max(1, Math.ceil(res.total / adminAuditPageSize.value))
+      const retry = await api.getAdminAuditLogsPaginated({
+        ...queryParams,
+        offset: (adminAuditPage.value - 1) * adminAuditPageSize.value,
+      })
+      if (seq !== adminAuditReqSeq) return
+      adminAuditLogs.value = retry.items
+      adminAuditTotal.value = retry.total
+      return
+    }
+    adminAuditLogs.value = res.items
+    adminAuditTotal.value = res.total
   } catch (e: unknown) {
     if (seq === adminAuditReqSeq) {
       showToast(`加载管理操作日志失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -3116,6 +3402,18 @@ async function loadAdminAuditLogs() {
   } finally {
     if (seq === adminAuditReqSeq) adminAuditLoading.value = false
   }
+}
+
+async function goAdminAuditPage(nextPage: number) {
+  const clamped = Math.max(1, Math.min(adminAuditTotalPages.value, nextPage))
+  if (clamped === adminAuditPage.value) return
+  adminAuditPage.value = clamped
+  await loadAdminAuditLogs(false)
+}
+
+function changeAdminAuditPageSize(size: number) {
+  adminAuditPageSize.value = [25, 50, 100].includes(size) ? size : 25
+  loadAdminAuditLogs(true)
 }
 
 async function loadRbacData() {
@@ -3482,6 +3780,35 @@ function openEditPromptModal(pt: PromptTemplateItem) {
   }
   promptFormSnapshot.value = JSON.stringify(promptForm.value)
   showPromptModal.value = true
+}
+
+function openClonePromptModal(pt: PromptTemplateItem) {
+  if (!isGlobalScope.value && !keys.value.length) {
+    showToast('非全局账号仅可创建应用级 Prompt 模板，请先创建或获取可用应用', 'warn')
+    return
+  }
+  editingPromptId.value = null
+  const clonedScope = isGlobalScope.value
+    ? pt.target_scope
+    : pt.target_scope.startsWith('app:')
+      ? pt.target_scope
+      : `app:${keys.value[0].id}`
+  promptForm.value = {
+    name: `${pt.name}（副本）`,
+    description: pt.description,
+    content: pt.content,
+    target_scope: clonedScope,
+    inject_mode: pt.inject_mode,
+    enabled: true,
+  }
+  promptFormSnapshot.value = JSON.stringify(promptForm.value)
+  showPromptModal.value = true
+}
+
+function promptScopeBorderStyle(scope: string): string {
+  if (scope.startsWith('app:')) return 'border-left-width: 3px; border-left-color: var(--og-accent)'
+  if (scope.startsWith('model:')) return 'border-left-width: 3px; border-left-color: var(--og-info-text)'
+  return 'border-left-width: 3px; border-left-color: var(--og-border-strong)'
 }
 
 async function closePromptModal() {
@@ -3993,6 +4320,110 @@ function formatCostCny(v: number): string {
   if (v >= 1) return `¥${v.toFixed(3)}`
   if (v >= 0.01) return `¥${v.toFixed(4)}`
   return `¥${v.toFixed(6)}`
+}
+
+function buildOverviewMarkdownReport(): string {
+  const st = stats.value
+  const rangeLabelMap: Record<StatsTimeRange, string> = {
+    '1h': '近 1 小时',
+    '24h': '近 24 小时',
+    '7d': '近 7 天',
+    '30d': '近 30 天',
+    all: '全部历史',
+  }
+  const nowStr = new Date().toLocaleString()
+  const lines: string[] = [
+    `# OmniGate FinOps 监控周报（${rangeLabelMap[statsTimeRange.value]}）`,
+    '',
+    `> 导出时间：${nowStr} · 网关地址：\`${gatewayOrigin}\``,
+    '',
+  ]
+  if (!st) {
+    lines.push('暂无监控统计数据。')
+    return lines.join('\n')
+  }
+  const totalTok = st.total_tokens ?? (st.total_prompt_tokens || 0) + (st.total_completion_tokens || 0)
+  lines.push(
+    '## 一、核心运行指标',
+    '',
+    '| 指标 | 数值 |',
+    '| --- | ---: |',
+    `| 总请求数 | ${st.total_requests.toLocaleString()} |`,
+    `| 请求成功率 | ${st.success_rate}% |`,
+    `| 总费用 (CNY) | ${formatCostCny(st.total_cost_cny)} |`,
+    `| 总 Token 消耗 | ${formatTokenCount(totalTok)}（输入 ${formatTokenCount(st.total_prompt_tokens || 0)} / 输出 ${formatTokenCount(st.total_completion_tokens || 0)}） |`,
+    `| 缓存命中 / 命中率 | ${st.cache_hits.toLocaleString()} (${st.cache_hit_rate}%) |`,
+    `| 缓存读 Token / 免费额度抵扣 | ${formatTokenCount(st.total_cached_tokens || 0)} / ${formatTokenCount(st.total_free_tokens_consumed || 0)} |`,
+    `| 平均首字延迟 (TTFT) | ${st.avg_ttft_ms} ms |`,
+    `| 兜底 / 脱敏 / 安全拦截 | ${st.fallback_count} / ${st.pii_count} / ${st.blocked_count} |`,
+    ''
+  )
+  if (st.latency_percentiles && st.latency_percentiles.sample_count > 0) {
+    const lp = st.latency_percentiles
+    lines.push(
+      `**延迟分位（${lp.sample_count} 样本）**：P50 \`${lp.p50_ttft_ms}ms\` · P95 \`${lp.p95_ttft_ms}ms\` · P99 \`${lp.p99_ttft_ms}ms\` · 平均吞吐 \`${lp.avg_tps} tok/s\``,
+      ''
+    )
+  }
+  if (sortedOverviewModels.value.length) {
+    lines.push(
+      '## 二、模型消耗排行（Top 10）',
+      '',
+      '| 模型 | 请求数 | Token 消耗 | 费用 (CNY) |',
+      '| --- | ---: | ---: | ---: |'
+    )
+    for (const m of sortedOverviewModels.value.slice(0, 10)) {
+      lines.push(`| \`${m.model}\` | ${m.requests.toLocaleString()} | ${formatTokenCount(m.tokens || 0)} | ${formatCostCny(m.cost_cny)} |`)
+    }
+    lines.push('')
+  }
+  if (st.by_provider?.length) {
+    lines.push(
+      '## 三、上游供应商分布',
+      '',
+      '| 供应商 | 请求数 | Token 消耗 | 费用 (CNY) |',
+      '| --- | ---: | ---: | ---: |'
+    )
+    for (const p of st.by_provider) {
+      lines.push(`| ${p.provider} | ${p.requests.toLocaleString()} | ${formatTokenCount(p.tokens || 0)} | ${formatCostCny(p.cost_cny)} |`)
+    }
+    lines.push('')
+  }
+  if (st.by_department?.length) {
+    lines.push(
+      '## 四、部门 FinOps 成本分摊',
+      '',
+      '| 部门 | 请求数 | Token 消耗 | 费用 (CNY) | 占比 |',
+      '| --- | ---: | ---: | ---: | ---: |'
+    )
+    for (const d of st.by_department) {
+      lines.push(`| ${d.department || '默认部门'} | ${d.requests.toLocaleString()} | ${formatTokenCount(d.tokens || 0)} | ${formatCostCny(d.cost_cny)} | ${deptSharePct(d).toFixed(1)}% |`)
+    }
+    lines.push('')
+  }
+  if (nearBudgetApps.value.length || openCircuitKeys.value.length) {
+    lines.push('## 五、风险预警摘要', '')
+    for (const a of nearBudgetApps.value) {
+      const pct = a.budget_cny > 0 ? Math.round((a.used_cny / a.budget_cny) * 100) : 0
+      lines.push(`- 预算预警：应用 **${a.name}**（${a.department || '默认部门'}）已消耗 ¥${a.used_cny.toFixed(4)} / ¥${a.budget_cny}（${pct}%）`)
+    }
+    for (const ck of openCircuitKeys.value) {
+      lines.push(`- 熔断告警：供应商 **${ck.providerName}** Key \`${ck.keyLabel}\` 处于熔断 (OPEN) 状态`)
+    }
+    lines.push('')
+  }
+  return lines.join('\n')
+}
+
+async function copyOverviewMarkdownReport() {
+  await copyInlineWithToast('overview-md', buildOverviewMarkdownReport(), 'FinOps Markdown 周报')
+}
+
+function downloadOverviewMarkdownReport() {
+  const md = buildOverviewMarkdownReport()
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+  triggerBlobDownload(blob, `omnigate_finops_report_${statsTimeRange.value}_${new Date().toISOString().slice(0, 10)}.md`)
+  showToast('已下载 FinOps Markdown 周报')
 }
 
 // Playground state (Apifox-style Debugger)
@@ -5506,6 +5937,13 @@ function freeQuotaRemainPct(m: ManagedModelItem): number {
   return Math.max(0, Math.min(100, Math.round(((m.free_quota_tokens - m.used_free_tokens) / m.free_quota_tokens) * 100)))
 }
 
+function freeQuotaTone(m: ManagedModelItem): { textStyle: string; barClass: string } {
+  const pct = freeQuotaRemainPct(m)
+  if (pct <= 10) return { textStyle: 'color: var(--og-danger-text)', barClass: 'bg-rose-500' }
+  if (pct <= 30) return { textStyle: 'color: var(--og-warn-text)', barClass: 'bg-amber-500' }
+  return { textStyle: 'color: var(--og-success-text)', barClass: 'bg-emerald-500' }
+}
+
 function toggleArrayItem(arr: string[], val: string) {
   const idx = arr.indexOf(val)
   if (idx >= 0) {
@@ -5917,7 +6355,118 @@ function simulateToolReturnAndContinue() {
   showToast(`已组装 ${tcs.length} 条 role: "tool" 模拟返回消息并切换到 Body JSON`, 'info')
 }
 
+const PLAYGROUND_DRAFT_KEY = 'omnigate_playground_draft_v1'
+const PLAYGROUND_DRAFT_MAX_BYTES = 120 * 1024
+let playgroundDraftTimer: ReturnType<typeof setTimeout> | null = null
+
+function loadPlaygroundDraftFromStorage() {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = window.localStorage.getItem(PLAYGROUND_DRAFT_KEY)
+    if (!raw || raw.length > PLAYGROUND_DRAFT_MAX_BYTES) return
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+      const valid = parsed.messages
+        .filter((m): m is { role: string; content: string } => Boolean(m && typeof m === 'object' && typeof (m as Record<string, unknown>).content === 'string'))
+        .map((m) => ({
+          role: (m.role === 'system' || m.role === 'assistant' ? m.role : 'user') as PlaygroundMessage['role'],
+          content: m.content,
+        }))
+      if (valid.length) testerMessages.value = valid
+    }
+    if (typeof parsed.model === 'string' && parsed.model.trim()) testerModel.value = parsed.model
+    if (typeof parsed.stream === 'boolean') testerStream.value = parsed.stream
+    if (parsed.temperature === null || typeof parsed.temperature === 'number') testerTemperature.value = parsed.temperature
+    if (parsed.max_tokens === null || typeof parsed.max_tokens === 'number') testerMaxTokens.value = parsed.max_tokens
+    if (typeof parsed.enable_thinking === 'boolean') testerEnableThinking.value = parsed.enable_thinking
+    if (typeof parsed.sim_429 === 'boolean') testerSim429.value = parsed.sim_429
+    if (typeof parsed.caller_user === 'string') testerCallerUser.value = parsed.caller_user
+    if (typeof parsed.cost_tags === 'string') testerCostTags.value = parsed.cost_tags
+  } catch {
+    // ignore malformed draft
+  }
+}
+loadPlaygroundDraftFromStorage()
+
+function scheduleSavePlaygroundDraft() {
+  if (typeof window === 'undefined') return
+  if (playgroundDraftTimer) clearTimeout(playgroundDraftTimer)
+  playgroundDraftTimer = setTimeout(() => {
+    playgroundDraftTimer = null
+    try {
+      const payload = JSON.stringify({
+        messages: testerMessages.value,
+        model: testerModel.value,
+        stream: testerStream.value,
+        temperature: testerTemperature.value,
+        max_tokens: testerMaxTokens.value,
+        enable_thinking: testerEnableThinking.value,
+        sim_429: testerSim429.value,
+        caller_user: testerCallerUser.value,
+        cost_tags: testerCostTags.value,
+      })
+      const byteLen = typeof Blob !== 'undefined' ? new Blob([payload]).size : payload.length
+      if (byteLen <= PLAYGROUND_DRAFT_MAX_BYTES) {
+        window.localStorage.setItem(PLAYGROUND_DRAFT_KEY, payload)
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, 500)
+}
+
+watch(
+  [
+    testerMessages,
+    testerModel,
+    testerStream,
+    testerTemperature,
+    testerMaxTokens,
+    testerEnableThinking,
+    testerSim429,
+    testerCallerUser,
+    testerCostTags,
+  ],
+  () => {
+    scheduleSavePlaygroundDraft()
+  },
+  { deep: true }
+)
+
+const lastClearedTesterSnapshot = ref<{
+  messages: PlaygroundMessage[]
+  extraBody: Record<string, unknown>
+  rawDraft: string
+  bodySource: 'form' | 'json'
+} | null>(null)
+let clearTesterUndoTimer: ReturnType<typeof setTimeout> | null = null
+
+function dismissClearTesterUndo() {
+  lastClearedTesterSnapshot.value = null
+  if (clearTesterUndoTimer) {
+    clearTimeout(clearTesterUndoTimer)
+    clearTesterUndoTimer = null
+  }
+}
+
 function clearTesterConversation() {
+  const hasContent =
+    testerMessages.value.length > 1 ||
+    Boolean(testerMessages.value[0]?.content?.trim()) ||
+    Object.keys(testerExtraBody.value).length > 0
+  if (hasContent) {
+    dismissClearTesterUndo()
+    lastClearedTesterSnapshot.value = {
+      messages: testerMessages.value.map((m) => ({ ...m })),
+      extraBody: JSON.parse(JSON.stringify(testerExtraBody.value || {})),
+      rawDraft: testerRawBodyDraft.value,
+      bodySource: testerBodySource.value,
+    }
+    clearTesterUndoTimer = setTimeout(() => {
+      lastClearedTesterSnapshot.value = null
+      clearTesterUndoTimer = null
+    }, 8000)
+  }
   testerMessages.value = [{ role: 'user', content: '' }]
   testerExtraBody.value = {}
   testerBodySource.value = 'form'
@@ -5926,6 +6475,87 @@ function clearTesterConversation() {
     const ta = testerMsgListRef.value?.querySelector('textarea')
     if (ta instanceof HTMLTextAreaElement) ta.focus()
   })
+}
+
+function undoClearTesterConversation() {
+  const snap = lastClearedTesterSnapshot.value
+  if (!snap) return
+  testerMessages.value = snap.messages.map((m) => ({ ...m }))
+  testerExtraBody.value = snap.extraBody
+  testerRawBodyDraft.value = snap.rawDraft
+  testerBodySource.value = snap.bodySource
+  dismissClearTesterUndo()
+  showToast('已恢复清空前的对话草稿', 'info')
+}
+
+function buildTesterConversationMarkdown(): string {
+  const lines: string[] = [
+    `# OmniGate 在线调试会话记录`,
+    '',
+    `- **目标模型**：\`${testerModel.value || '-'}\``,
+    `- **导出时间**：${new Date().toLocaleString()}`,
+    `- **流式 SSE**：${testerStream.value ? '开启' : '关闭'}`,
+    `- **参数**：temperature=${testerTemperature.value ?? '默认'}, max_tokens=${testerMaxTokens.value ?? '默认'}`,
+    '',
+    '## 请求消息',
+    '',
+  ]
+  for (const m of testerMessages.value) {
+    lines.push(`### ${m.role}`, '', m.content || '（空）', '')
+  }
+  const replyText = testerStreamText.value || testerResult.value?.content || ''
+  const reasoning = testerStreamReasoning.value || testerResult.value?.reasoning_content || ''
+  const tcs = testerStreamToolCalls.value.length ? testerStreamToolCalls.value : testerResult.value?.tool_calls || []
+  if (testerResult.value || replyText || reasoning || tcs.length) {
+    lines.push('## 响应结果', '')
+    if (testerResult.value) {
+      const r = testerResult.value
+      lines.push(
+        `> HTTP ${r.status_code} · 路由：${r.provider_name}${r.provider_key_label ? ` [${r.provider_key_label}]` : ''} · TTFT ${r.ttft_ms}ms / 总 ${r.total_ms}ms · ${r.prompt_tokens + r.completion_tokens} tok · ¥${r.cost_cny.toFixed(6)}`,
+        ''
+      )
+    }
+    if (reasoning) {
+      lines.push('### 深度思考过程', '', '```text', reasoning, '```', '')
+    }
+    if (tcs.length) {
+      lines.push('### Tool Calls', '', '```json', JSON.stringify(tcs, null, 2), '```', '')
+    }
+    if (replyText) {
+      lines.push('### 模型回复', '', replyText, '')
+    } else if (testerResult.value && !testerResult.value.ok) {
+      lines.push(`> 错误 (${testerResult.value.error_code || 'error'})：${testerResult.value.error_message || ''}`, '')
+    }
+  }
+  return lines.join('\n')
+}
+
+function exportTesterConversation(format: 'md' | 'json') {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  if (format === 'md') {
+    const blob = new Blob([buildTesterConversationMarkdown()], { type: 'text/markdown;charset=utf-8' })
+    triggerBlobDownload(blob, `omnigate_playground_${stamp}.md`)
+    showToast('已导出调试会话 Markdown')
+    return
+  }
+  const jsonObj = {
+    exported_at: new Date().toISOString(),
+    model: testerModel.value,
+    stream: testerStream.value,
+    request: testerEffectivePayload.value,
+    response: testerResult.value
+      ? {
+          ...testerResult.value,
+          content: testerStreamText.value || testerResult.value.content || '',
+          reasoning_content: testerStreamReasoning.value || testerResult.value.reasoning_content || null,
+        }
+      : testerStreamText.value
+        ? { content: testerStreamText.value, reasoning_content: testerStreamReasoning.value || null }
+        : null,
+  }
+  const blob = new Blob([JSON.stringify(jsonObj, null, 2)], { type: 'application/json;charset=utf-8' })
+  triggerBlobDownload(blob, `omnigate_playground_${stamp}.json`)
+  showToast('已导出调试会话 JSON')
 }
 
 function continueTesterConversation() {
@@ -6134,8 +6764,14 @@ const filteredModels = computed(() => {
     sorted.sort((a, b) => Number(b.routable) - Number(a.routable) || Number(b.enabled) - Number(a.enabled) || b.id - a.id)
   } else if (modelSortBy.value === 'name_asc') {
     sorted.sort((a, b) => a.model_name.localeCompare(b.model_name) || a.priority - b.priority || b.id - a.id)
+  } else if (modelSortBy.value === 'name_desc') {
+    sorted.sort((a, b) => b.model_name.localeCompare(a.model_name) || a.priority - b.priority || b.id - a.id)
   } else if (modelSortBy.value === 'price_asc') {
     sorted.sort((a, b) => a.price_in_per_1m - b.price_in_per_1m || a.price_out_per_1m - b.price_out_per_1m || b.id - a.id)
+  } else if (modelSortBy.value === 'price_desc') {
+    sorted.sort((a, b) => b.price_in_per_1m - a.price_in_per_1m || b.price_out_per_1m - a.price_out_per_1m || b.id - a.id)
+  } else if (modelSortBy.value === 'context_desc') {
+    sorted.sort((a, b) => (b.context_length || 0) - (a.context_length || 0) || b.id - a.id)
   } else if (modelSortBy.value === 'priority_asc') {
     sorted.sort((a, b) => a.priority - b.priority || b.id - a.id)
   }
@@ -6217,6 +6853,25 @@ function budgetBarColor(used: number, budget: number): string {
   return 'bg-indigo-500'
 }
 
+function concurrencyTone(cur: number, max: number): { pct: number; badgeCls: string; barCls: string } {
+  const pct = max > 0 ? Math.min(100, Math.round((cur / max) * 100)) : 0
+  if (pct >= 85) return { pct, badgeCls: 'og-badge-danger', barCls: 'bg-rose-500' }
+  if (pct >= 60) return { pct, badgeCls: 'og-badge-warn', barCls: 'bg-amber-500' }
+  return { pct, badgeCls: 'og-badge-info', barCls: 'bg-cyan-500' }
+}
+
+function budgetPeriodBadgeClass(period?: string): string {
+  if (period === 'daily') return 'og-badge-info'
+  if (period === 'monthly') return 'og-badge-violet'
+  return 'og-surface og-muted border'
+}
+
+function isAppExpired(k: VirtualKeyItem): boolean {
+  if (!k.expires_at) return false
+  const ms = new Date(k.expires_at).getTime()
+  return !Number.isNaN(ms) && ms <= Date.now()
+}
+
 function jumpToTestApp(appId: number) {
   testerAppId.value = appId
   testerMode.value = 'single'
@@ -6253,6 +6908,7 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
   }
   items.push(
     { id: 'act-theme', group: '快捷操作', label: themeTooltip.value, hint: '外观', run: () => { toggleTheme() } },
+    { id: 'act-shortcuts', group: '快捷操作', label: '键盘快捷键速查表', hint: '快捷键 · ?', run: () => { showShortcutsModal.value = true } },
   )
   if (can('models:write')) {
     items.push({ id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } })
@@ -6406,48 +7062,95 @@ async function executeCommandItem(item: CommandPaletteItem) {
   item.run()
 }
 
+async function navigateByChord(target: BuiltinTabId) {
+  const permMap: Record<BuiltinTabId, boolean> = {
+    overview: can('overview:read'),
+    providers: can('providers:read'),
+    models: can('models:read'),
+    plugins: can('plugins:read'),
+    prompts: can('prompts:read'),
+    keys: can('apps:read'),
+    tester: can('tester:use'),
+    logs: can('logs:read'),
+    rbac: can('rbac:manage') || can('admin_audit:read'),
+  }
+  if (!permMap[target]) {
+    showToast(`当前角色没有访问「${TAB_TITLE_MAP[target]}」的权限`, 'warn')
+    return
+  }
+  const leavingModelEditor = target === 'models' && modelPageMode.value === 'editor'
+  if (target !== activeTab.value || leavingModelEditor) {
+    const ok = await confirmLeaveDirtyContext(TAB_TITLE_MAP[target])
+    if (!ok) return
+  }
+  activeTab.value = target
+  if (target === 'models') modelPageMode.value = 'list'
+  if (target === 'overview' && can('overview:read')) fetchOverviewStats().catch(() => {})
+  if (target === 'logs' && can('logs:read')) fetchPaginatedLogs(false).catch(() => {})
+  if (target === 'rbac') {
+    if (!can('rbac:manage') && can('admin_audit:read')) rbacSubTab.value = 'audit'
+    loadRbacData()
+  }
+}
+
+const CHORD_G_MAP: Record<string, BuiltinTabId> = {
+  d: 'overview',
+  o: 'overview',
+  l: 'logs',
+  p: 'providers',
+  m: 'models',
+  s: 'plugins',
+  h: 'prompts',
+  k: 'keys',
+  t: 'tester',
+  r: 'rbac',
+}
+
 function handleGlobalKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     if (authEnabled.value && !isAuthenticated.value) return
     e.preventDefault()
+    clearPendingChord()
     showCommandPalette.value = !showCommandPalette.value
     commandQuery.value = ''
     return
   }
   if (e.key === 'Escape') {
+    if (pendingChord.value) { clearPendingChord(); return }
     if (confirmModalState.value) { resolveConfirmModal(false); return }
     if (showCommandPalette.value) { showCommandPalette.value = false; return }
+    if (showShortcutsModal.value) { showShortcutsModal.value = false; return }
     if (showDryRunModal.value) { showDryRunModal.value = false; return }
     if (batchImportProvider.value) {
-      if (batchImportModalRef.value) batchImportModalRef.value.requestClose()
+      if (batchImportModalRef.value?.requestClose) batchImportModalRef.value.requestClose()
       else batchImportProvider.value = null
       return
     }
     if (showBatchSkuModal.value) {
-      if (batchSkuModalRef.value) batchSkuModalRef.value.requestClose()
+      if (batchSkuModalRef.value?.requestClose) batchSkuModalRef.value.requestClose()
       else showBatchSkuModal.value = false
       return
     }
     if (showConfigTransferModal.value) {
-      if (configTransferModalRef.value) configTransferModalRef.value.requestClose()
+      if (configTransferModalRef.value?.requestClose) configTransferModalRef.value.requestClose()
       else showConfigTransferModal.value = false
       return
     }
     if (showErrorCatalogModal.value) { showErrorCatalogModal.value = false; return }
     if (showMicrokernelModal.value) { showMicrokernelModal.value = false; return }
     if (showLogMaintenanceModal.value) {
-      if (logMaintenanceModalRef.value) logMaintenanceModalRef.value.requestClose()
+      if (logMaintenanceModalRef.value?.requestClose) logMaintenanceModalRef.value.requestClose()
       else showLogMaintenanceModal.value = false
       return
     }
     if (sdkGuideApp.value) { sdkGuideApp.value = null; return }
     if (showEnterpriseHub.value) {
-      if (enterpriseHubModalRef.value) enterpriseHubModalRef.value.requestClose()
+      if (enterpriseHubModalRef.value?.requestClose) enterpriseHubModalRef.value.requestClose()
       else showEnterpriseHub.value = false
       return
     }
     if (showNotificationDrawer.value) {
-      if (notificationDrawerRef.value) notificationDrawerRef.value.requestClose()
+      if (notificationDrawerRef.value?.requestClose) notificationDrawerRef.value.requestClose()
       else showNotificationDrawer.value = false
       return
     }
@@ -6459,12 +7162,12 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showKeyModal.value) { closeKeyModal(); return }
     if (showAlertModal.value) { closeAlertModal(); return }
     if (showPromptModal.value) { closePromptModal(); return }
-    if (showMenuDrawer.value) { if (!crudSaving.value) showMenuDrawer.value = false; return }
-    if (showUserDrawer.value) { if (!crudSaving.value) showUserDrawer.value = false; return }
+    if (showMenuDrawer.value) { closeMenuDrawer(); return }
+    if (showUserDrawer.value) { closeUserDrawer(); return }
     if (showChangePwdModal.value) { closeChangePwdModal(); return }
     if (showPluginIdeModal.value) { closePluginIdeModal(); return }
     if (showProvKeyModal.value) { closeProvKeyModal(); return }
-    if (showProviderModal.value) { if (!crudSaving.value) showProviderModal.value = false; return }
+    if (showProviderModal.value) { closeProviderModal(); return }
     if (showPolicyToolsMenu.value) { showPolicyToolsMenu.value = false; return }
     if (openAppActionMenuId.value !== null) { openAppActionMenuId.value = null; return }
     if (topupPopoverAppId.value !== null) { closeTopupPopover(); return }
@@ -6484,6 +7187,64 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     } else if (testerMode.value === 'arena' && !arenaRunning.value) {
       e.preventDefault()
       runModelArena()
+    }
+    return
+  }
+  // Allow `?` to toggle ShortcutCheatsheetModal closed when it's the active overlay
+  if (
+    showShortcutsModal.value &&
+    e.key === '?' &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !isEditableTarget(e.target)
+  ) {
+    e.preventDefault()
+    showShortcutsModal.value = false
+    return
+  }
+  // Safe single-key / chord shortcuts (?, /, g + <key>) when not typing in inputs & no overlay open
+  if (
+    (!authEnabled.value || isAuthenticated.value) &&
+    !hasOpenOverlay.value &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !isEditableTarget(e.target)
+  ) {
+    if (pendingChord.value === 'g') {
+      const k = e.key.toLowerCase()
+      clearPendingChord()
+      if (k === 'e') {
+        e.preventDefault()
+        openEnterpriseHub('routing')
+        return
+      }
+      const dest = CHORD_G_MAP[k]
+      if (dest) {
+        e.preventDefault()
+        navigateByChord(dest)
+      }
+      return
+    }
+    if (e.key === '?') {
+      e.preventDefault()
+      showShortcutsModal.value = true
+      return
+    }
+    if (e.key === '/') {
+      const searchEl = document.querySelector<HTMLInputElement>('[data-og-page-search]')
+      if (searchEl) {
+        e.preventDefault()
+        searchEl.focus()
+        searchEl.select()
+      }
+      return
+    }
+    if (e.key.toLowerCase() === 'g' && !e.shiftKey) {
+      e.preventDefault()
+      armGChord()
+      return
     }
   }
 }
@@ -7370,6 +8131,7 @@ function openCreateProvider(presetType = 'aliyun_dashscope') {
     enabled: true,
     api_keys: [{ label: '主Key', api_key: '', priority: 1, weight: 1 }],
   }
+  providerFormSnapshot.value = JSON.stringify(providerForm.value)
   showProviderModal.value = true
 }
 
@@ -7412,7 +8174,46 @@ function openEditProvider(p: ProviderItem) {
     enabled: p.enabled,
     api_keys: [],
   }
+  providerFormSnapshot.value = JSON.stringify(providerForm.value)
   showProviderModal.value = true
+}
+
+function openCloneProvider(p: ProviderItem) {
+  editingProviderId.value = null
+  const hasEndpointOverrides = providerOverrideCount(p) > 0
+  showAdvancedProvider.value =
+    Object.keys(p.extra_headers || {}).length > 0 || Boolean(p.region_tag) || hasEndpointOverrides
+  showEndpointOverrides.value = hasEndpointOverrides
+  showDraftProvKeys.value = false
+  providerForm.value = {
+    name: `${p.name}（副本）`,
+    adapter_type: p.adapter_type,
+    base_url: p.base_url,
+    extra_headers_text: JSON.stringify(p.extra_headers || {}, null, 2),
+    endpoint_overrides: { ...emptyEndpointOverrides(), ...(p.endpoint_overrides || {}) },
+    timeout_sec: p.timeout_sec,
+    region_tag: p.region_tag || '',
+    description: p.description || '',
+    enabled: true,
+    api_keys: [{ label: '主Key', api_key: '', priority: 1, weight: 1 }],
+  }
+  providerFormSnapshot.value = JSON.stringify(providerForm.value)
+  showProviderModal.value = true
+}
+
+async function closeProviderModal() {
+  if (crudSaving.value) return
+  if (isProviderFormDirty.value) {
+    const ok = await askConfirm({
+      title: '放弃未保存的供应商配置？',
+      message: `供应商「${providerForm.value.name || '新供应商'}」存在未保存修改，关闭后更改将丢失。`,
+      confirmText: '放弃修改',
+      tone: 'warn',
+    })
+    if (!ok) return
+  }
+  providerFormSnapshot.value = ''
+  showProviderModal.value = false
 }
 
 async function saveProvider() {
@@ -7485,6 +8286,7 @@ async function saveProvider() {
       })
       showToast(`已更新供应商：${providerForm.value.name}`)
     }
+    providerFormSnapshot.value = ''
     showProviderModal.value = false
     await loadProvidersAndModels()
   } catch (e: unknown) {
@@ -7540,6 +8342,48 @@ async function testProviderConn(p: ProviderItem, keyId?: number) {
 }
 
 // ==================== PROVIDER MULTI-KEY CRUD ====================
+
+const movingProvKeyId = ref<number | null>(null)
+
+function providerKeyTrafficShare(p: ProviderItem, k: ProviderApiKeyItem): { pct: number; show: boolean } {
+  if (!k.enabled) return { pct: 0, show: false }
+  const peers = (p.api_keys || []).filter((x) => x.enabled && x.priority === k.priority)
+  const myWeight = Math.max(1, Number(k.weight ?? 1))
+  if (peers.length <= 1 && myWeight <= 1) return { pct: 100, show: false }
+  const totalWeight = peers.reduce((acc, x) => acc + Math.max(1, Number(x.weight ?? 1)), 0)
+  return {
+    pct: totalWeight > 0 ? Math.round((myWeight / totalWeight) * 100) : 0,
+    show: true,
+  }
+}
+
+async function moveProvKeyPriority(k: ProviderApiKeyItem, delta: -1 | 1) {
+  const prov = selectedProvider.value
+  if (!prov || movingProvKeyId.value !== null) return
+  const sorted = [...prov.api_keys].sort((a, b) => a.priority - b.priority || a.id - b.id)
+  const idx = sorted.findIndex((x) => x.id === k.id)
+  const neighbor = idx >= 0 ? sorted[idx + delta] : undefined
+  if (delta === -1 && k.priority <= 1 && (!neighbor || neighbor.priority <= 1)) return
+  if (delta === 1 && k.priority >= 999) return
+  movingProvKeyId.value = k.id
+  try {
+    if (neighbor && neighbor.priority !== k.priority) {
+      await Promise.all([
+        api.updateProviderKey(prov.id, k.id, { priority: neighbor.priority }),
+        api.updateProviderKey(prov.id, neighbor.id, { priority: k.priority }),
+      ])
+    } else {
+      const nextPrio = Math.max(1, Math.min(999, k.priority + delta))
+      if (nextPrio === k.priority) return
+      await api.updateProviderKey(prov.id, k.id, { priority: nextPrio })
+    }
+    await loadProvidersAndModels()
+  } catch (e: unknown) {
+    showToast(`调整优先级失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    movingProvKeyId.value = null
+  }
+}
 
 function openAddProvKey() {
   if (!selectedProvider.value) return
@@ -9219,11 +10063,18 @@ function resetSessionState() {
   replaySeq++
   extIdeLoadSeq++
   stopOverviewAutoRefresh()
+  stopLogsAutoRefresh()
   stopPlaygroundStream()
   stopArenaRun()
+  clearPendingChord()
+  dismissClearTesterUndo()
   if (logSearchDebounceTimer) {
     clearTimeout(logSearchDebounceTimer)
     logSearchDebounceTimer = null
+  }
+  if (adminAuditSearchTimer) {
+    clearTimeout(adminAuditSearchTimer)
+    adminAuditSearchTimer = null
   }
   isAuthenticated.value = false
   initialLoaded.value = false
@@ -9246,6 +10097,7 @@ function resetSessionState() {
   showEnterpriseHub.value = false
   showNotificationDrawer.value = false
   showCommandPalette.value = false
+  showShortcutsModal.value = false
   selectedAuditLog.value = null
   showAppGrantsDrawer.value = false
   showPluginDrawer.value = false
@@ -9326,6 +10178,9 @@ function resetSessionState() {
   promptFormSnapshot.value = ''
   alertFormSnapshot.value = ''
   keyFormSnapshot.value = ''
+  providerFormSnapshot.value = ''
+  menuFormSnapshot.value = ''
+  userFormSnapshot.value = ''
   roleDraftSnapshot.value = ''
   selectedRoleId.value = null
   roleDraft.value = { code: '', name: '', description: '', data_scope: 'all', permissions: [] }
@@ -9337,6 +10192,11 @@ function resetSessionState() {
   rbacMenuItems.value = []
   rbacMenuTree.value = []
   adminAuditLogs.value = []
+  adminAuditSearchQuery.value = ''
+  adminAuditHours.value = 0
+  adminAuditPage.value = 1
+  adminAuditTotal.value = 0
+  lastFetchedAdminAuditQuery = ''
   notifications.value = []
   unreadNotificationCount.value = 0
   upcomingSunsets.value = []
@@ -9351,6 +10211,7 @@ function resetSessionState() {
 
 async function logoutAdmin() {
   stopOverviewAutoRefresh()
+  stopLogsAutoRefresh()
   sessionExpiredNotice.value = ''
   returnTabAfterLogin.value = null
   try {
@@ -9368,6 +10229,7 @@ const hasOpenOverlay = computed(() =>
       showEnterpriseHub.value ||
       showNotificationDrawer.value ||
       showCommandPalette.value ||
+      showShortcutsModal.value ||
       selectedAuditLog.value ||
       showAppGrantsDrawer.value ||
       showPluginDrawer.value ||
@@ -9443,12 +10305,17 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopOverviewAutoRefresh()
+  stopLogsAutoRefresh()
   stopPlaygroundStream()
   stopTesterTelemetry()
   stopArenaRun()
+  clearPendingChord()
+  dismissClearTesterUndo()
   dismissToast()
   if (copiedInlineTimer) clearTimeout(copiedInlineTimer)
   if (logSearchDebounceTimer) clearTimeout(logSearchDebounceTimer)
+  if (adminAuditSearchTimer) clearTimeout(adminAuditSearchTimer)
+  if (playgroundDraftTimer) clearTimeout(playgroundDraftTimer)
   systemThemeMql?.removeEventListener?.('change', onSystemThemeChange)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('hashchange', handleHashChange)
@@ -9676,6 +10543,16 @@ onUnmounted(() => {
           <button
             type="button"
             :class="sidebarCollapsed ? 'lg:hidden' : ''"
+            @click="showShortcutsModal = true"
+            class="hidden lg:inline-flex og-icon-btn border og-border font-mono font-semibold text-xs"
+            title="键盘快捷键速查 (?)"
+            aria-label="打开键盘快捷键速查"
+          >
+            ?
+          </button>
+          <button
+            type="button"
+            :class="sidebarCollapsed ? 'lg:hidden' : ''"
             @click="toggleTheme"
             class="hidden lg:inline-flex og-icon-btn border og-border"
             :title="themeTooltip"
@@ -9710,11 +10587,14 @@ onUnmounted(() => {
             <div
               v-if="showMobileMoreMenu"
               role="menu"
-              class="og-card og-modal-panel border rounded-xl p-1.5 w-48 absolute right-0 top-9 z-50 shadow-xl space-y-0.5 text-xs"
+              class="og-card og-modal-panel border rounded-xl p-1.5 w-48 absolute right-0 top-9 z-50 space-y-0.5 text-xs"
             >
               <button type="button" role="menuitem" @click="showMobileMoreMenu = false; openEnterpriseHub('routing')" class="og-row-hover w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between cursor-pointer">
                 <span>企业治理中心</span>
                 <span v-if="pendingApprovalCount > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]">{{ pendingApprovalCount }}</span>
+              </button>
+              <button type="button" role="menuitem" @click="showMobileMoreMenu = false; showShortcutsModal = true" class="og-row-hover w-full px-2.5 py-2 rounded-lg text-left cursor-pointer">
+                键盘快捷键 (?)
               </button>
               <button type="button" role="menuitem" @click="showMobileMoreMenu = false; loadAll()" :disabled="loading" class="og-row-hover w-full px-2.5 py-2 rounded-lg text-left cursor-pointer disabled:opacity-50">
                 刷新全部数据
@@ -9768,7 +10648,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <nav ref="sidebarNavRef" class="hidden lg:flex p-2.5 flex-col gap-1 whitespace-nowrap text-xs flex-1 overflow-y-auto">
+      <nav ref="sidebarNavRef" class="hidden lg:flex p-2.5 flex-col gap-1 whitespace-nowrap text-xs flex-1 overflow-y-auto og-scrollbar">
         <template v-for="(grp, gIdx) in dynamicMenuTree" :key="grp.code">
           <div
             v-show="!sidebarCollapsed"
@@ -9839,6 +10719,16 @@ onUnmounted(() => {
           @mouseenter="showRailTip($event, gatewayHealth.online ? '网关在线' : '连接异常')"
           @mouseleave="hideRailTip"
         />
+        <button
+          type="button"
+          @click="showShortcutsModal = true"
+          @mouseenter="showRailTip($event, '键盘快捷键 (?)')"
+          @mouseleave="hideRailTip"
+          class="og-icon-btn font-mono font-semibold text-xs"
+          aria-label="打开键盘快捷键速查"
+        >
+          ?
+        </button>
         <button
           type="button"
           @click="toggleTheme"
@@ -10037,15 +10927,63 @@ onUnmounted(() => {
         </div>
       </TransitionGroup>
 
-      <!-- Initial Loading Skeleton -->
+      <!-- Tab-Aware Initial Loading Skeleton (R5-UI-08) -->
       <div v-if="!initialLoaded && loading" class="space-y-4">
-        <div class="og-skeleton h-7 w-40 rounded-lg" />
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div class="og-skeleton h-28 rounded-xl" />
-          <div class="og-skeleton h-28 rounded-xl" />
-          <div class="og-skeleton h-28 rounded-xl" />
+        <div class="flex items-center justify-between gap-3">
+          <div class="og-skeleton h-7 w-44 rounded-lg" />
+          <div class="flex items-center gap-2">
+            <div class="og-skeleton h-8 w-24 rounded-lg" />
+            <div class="og-skeleton h-8 w-28 rounded-lg" />
+          </div>
         </div>
-        <div class="og-skeleton h-64 rounded-xl" />
+        <template v-if="activeTab === 'overview'">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div v-for="i in 4" :key="'sk-ov-kpi-' + i" class="og-skeleton h-28 rounded-xl" />
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="og-skeleton h-60 rounded-xl" />
+            <div class="og-skeleton h-60 rounded-xl" />
+          </div>
+          <div class="og-skeleton h-52 rounded-xl" />
+        </template>
+        <template v-else-if="activeTab === 'providers'">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div class="lg:col-span-4 space-y-2.5">
+              <div class="og-skeleton h-10 rounded-lg" />
+              <div v-for="i in 4" :key="'sk-pv-' + i" class="og-skeleton h-24 rounded-xl" />
+            </div>
+            <div class="lg:col-span-8 space-y-4">
+              <div class="og-skeleton h-32 rounded-xl" />
+              <div class="og-skeleton h-64 rounded-xl" />
+            </div>
+          </div>
+        </template>
+        <template v-else-if="activeTab === 'models'">
+          <div class="og-skeleton h-14 rounded-xl" />
+          <div v-for="i in 3" :key="'sk-md-' + i" class="og-skeleton h-40 rounded-xl" />
+        </template>
+        <template v-else-if="activeTab === 'tester'">
+          <div class="og-skeleton h-14 rounded-xl" />
+          <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            <div class="xl:col-span-6 og-skeleton h-[460px] rounded-xl" />
+            <div class="xl:col-span-6 og-skeleton h-[460px] rounded-xl" />
+          </div>
+        </template>
+        <template v-else-if="activeTab === 'logs' || activeTab === 'keys' || activeTab === 'rbac'">
+          <div class="og-skeleton h-14 rounded-xl" />
+          <div class="og-card border rounded-xl p-4 space-y-3">
+            <div class="og-skeleton h-8 w-full rounded-lg" />
+            <div v-for="i in 6" :key="'sk-row-' + i" class="og-skeleton h-11 w-full rounded-lg" />
+          </div>
+        </template>
+        <template v-else>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div class="og-skeleton h-28 rounded-xl" />
+            <div class="og-skeleton h-28 rounded-xl" />
+            <div class="og-skeleton h-28 rounded-xl" />
+          </div>
+          <div class="og-skeleton h-64 rounded-xl" />
+        </template>
       </div>
 
       <!-- ==================== TAB 1: PROVIDERS (ONLY PROVIDERS + FAILOVER KEYS) ==================== -->
@@ -10063,12 +11001,13 @@ onUnmounted(() => {
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           <!-- Left: Provider List with Sticky Search & Status Filter (R3-UI-01 / R3-UE-01) -->
-          <div class="lg:col-span-5 xl:col-span-4 space-y-2.5 text-xs lg:max-h-[calc(100vh-11rem)] lg:overflow-y-auto lg:p-1.5 lg:-m-1.5">
+          <div class="lg:col-span-5 xl:col-span-4 space-y-2.5 text-xs lg:max-h-[calc(100vh-11rem)] lg:overflow-y-auto og-scrollbar lg:p-1.5 lg:-m-1.5">
             <div class="sticky top-0 z-10 pb-2 bg-[var(--og-bg)] space-y-2">
               <div class="og-search-box">
                 <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                 <input
                   v-model="providerSearchQuery"
+                  data-og-page-search
                   placeholder="搜索供应商名称 / 协议 / 区域..."
                   class="og-input w-full border rounded-lg py-2"
                 />
@@ -10099,7 +11038,10 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
-            <div v-if="!filteredProviders.length" class="og-card border rounded-xl py-8 text-center og-muted space-y-2">
+            <div v-if="!filteredProviders.length" class="og-card border rounded-xl py-8 px-4 text-center og-muted flex flex-col items-center justify-center gap-2">
+              <div class="og-empty-icon">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+              </div>
               <div>未找到匹配的供应商</div>
               <button
                 v-if="hasProviderFilter"
@@ -10256,8 +11198,11 @@ onUnmounted(() => {
                 </div>
 
                 <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button v-if="can('providers:write')" @click="openEditProvider(selectedProvider)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+                  <button v-if="can('providers:write')" type="button" @click="openEditProvider(selectedProvider)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
                     编辑
+                  </button>
+                  <button v-if="can('providers:write')" type="button" @click="openCloneProvider(selectedProvider)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer" title="克隆当前供应商配置（出于安全会清空 API Key）">
+                    克隆
                   </button>
                   <button
                     v-if="can('providers:write')"
@@ -10380,9 +11325,45 @@ onUnmounted(() => {
                       ]"
                       class="og-row-hover"
                     >
-                      <td class="px-3 xl:px-4 py-2.5 font-mono font-semibold og-tabular">
-                        <span>#{{ k.priority }}</span>
-                        <span v-if="(k.weight ?? 1) > 1" class="og-badge-accent px-1 py-0.5 rounded text-[10px] ml-1" title="同优先级加权负载均衡权重">W{{ k.weight }}</span>
+                      <td class="px-3 xl:px-4 py-2.5 font-mono font-semibold og-tabular whitespace-nowrap">
+                        <div class="inline-flex items-center gap-1">
+                          <span>#{{ k.priority }}</span>
+                          <span v-if="(k.weight ?? 1) > 1" class="og-badge-accent px-1 py-0.5 rounded text-[10px]" title="同优先级加权负载均衡权重">W{{ k.weight }}</span>
+                          <template v-if="can('providers:write')">
+                            <button
+                              type="button"
+                              :disabled="k.priority <= 1 || movingProvKeyId !== null"
+                              @click="moveProvKeyPriority(k, -1)"
+                              class="og-btn-ghost border w-4 h-4 rounded inline-flex items-center justify-center text-[10px] leading-none cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                              title="提高优先级（数字减小）"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              :disabled="k.priority >= 999 || movingProvKeyId !== null"
+                              @click="moveProvKeyPriority(k, 1)"
+                              class="og-btn-ghost border w-4 h-4 rounded inline-flex items-center justify-center text-[10px] leading-none cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                              title="降低优先级（数字增大）"
+                            >
+                              ↓
+                            </button>
+                          </template>
+                        </div>
+                        <div
+                          v-if="providerKeyTrafficShare(selectedProvider, k).show"
+                          class="mt-1 flex items-center gap-1.5 text-[10px] font-normal og-muted"
+                          :title="`同优先级 #${k.priority} 启用 Key 加权流量占比 ${providerKeyTrafficShare(selectedProvider, k).pct}%`"
+                        >
+                          <div class="w-12 h-1 rounded-full og-surface border og-border overflow-hidden">
+                            <div
+                              class="h-full rounded-full transition-all"
+                              style="background-color: var(--og-accent)"
+                              :style="{ width: `${providerKeyTrafficShare(selectedProvider, k).pct}%` }"
+                            />
+                          </div>
+                          <span>{{ providerKeyTrafficShare(selectedProvider, k).pct }}%</span>
+                        </div>
                       </td>
                       <td class="px-3 xl:px-4 py-2.5 font-medium whitespace-nowrap">{{ k.label }}</td>
                       <td class="px-3 xl:px-4 py-2.5 font-mono og-muted whitespace-nowrap">
@@ -10498,6 +11479,9 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-else class="lg:col-span-7 xl:col-span-8 og-card border rounded-xl p-10 text-center text-xs flex flex-col items-center justify-center gap-3 min-h-[260px]">
+            <div class="og-empty-icon">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+            </div>
             <div class="text-sm font-semibold">
               {{ hasProviderFilter ? '当前筛选没有匹配的供应商' : '尚未选择供应商' }}
             </div>
@@ -10597,6 +11581,7 @@ onUnmounted(() => {
             <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input
               v-model="modelSearchQuery"
+              data-og-page-search
               placeholder="搜索模型名 / 供应商 / 预设 / 路径..."
               class="og-input border rounded-lg py-1.5 w-full"
             />
@@ -10624,7 +11609,10 @@ onUnmounted(() => {
             <option value="newest">最新创建优先</option>
             <option value="routable_first">就绪状态优先</option>
             <option value="name_asc">模型名 A → Z</option>
+            <option value="name_desc">模型名 Z → A</option>
+            <option value="context_desc">上下文窗口从大到小</option>
             <option value="price_asc">输入单价从低到高</option>
+            <option value="price_desc">输入单价从高到低</option>
             <option value="priority_asc">路由优先级优先</option>
           </select>
           <button
@@ -10638,6 +11626,9 @@ onUnmounted(() => {
         </div>
 
         <div v-if="!filteredModels.length" class="og-card border rounded-xl py-14 px-6 text-center text-xs flex flex-col items-center justify-center gap-3">
+          <div class="og-empty-icon">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 18 9 5 9-5"/></svg>
+          </div>
           <div class="text-sm font-semibold">
             {{ managedModels.length === 0 ? '尚未配置任何模型' : '当前筛选条件下暂无匹配的模型' }}
           </div>
@@ -10692,11 +11683,51 @@ onUnmounted(() => {
                       class="cursor-pointer"
                     />
                   </th>
-                  <th class="px-4 py-2.5 font-medium">对外模型 / 上游 ID</th>
+                  <th class="px-4 py-2.5 font-medium" :aria-sort="modelColumnAriaSort('name')">
+                    <button
+                      type="button"
+                      @click="toggleModelColumnSort('name')"
+                      class="inline-flex items-center gap-1 hover:text-[var(--og-text)] cursor-pointer transition"
+                      :style="modelSortBy === 'name_asc' || modelSortBy === 'name_desc' ? 'color: var(--og-accent-text)' : ''"
+                    >
+                      <span>对外模型 / 上游 ID</span>
+                      <span class="font-mono text-[10px]">{{ modelSortBy === 'name_asc' ? '↑' : modelSortBy === 'name_desc' ? '↓' : '⇅' }}</span>
+                    </button>
+                  </th>
                   <th class="px-4 py-2.5 font-medium">供应商 / 绑定 Key</th>
-                  <th class="px-4 py-2.5 font-medium">上下文</th>
-                  <th class="px-4 py-2.5 font-medium">计费 (¥/1M In/Out/Cache)</th>
-                  <th class="px-4 py-2.5 font-medium">状态</th>
+                  <th class="px-4 py-2.5 font-medium" :aria-sort="modelColumnAriaSort('context')">
+                    <button
+                      type="button"
+                      @click="toggleModelColumnSort('context')"
+                      class="inline-flex items-center gap-1 hover:text-[var(--og-text)] cursor-pointer transition"
+                      :style="modelSortBy === 'context_desc' ? 'color: var(--og-accent-text)' : ''"
+                    >
+                      <span>上下文</span>
+                      <span class="font-mono text-[10px]">{{ modelSortBy === 'context_desc' ? '↓' : '⇅' }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium" :aria-sort="modelColumnAriaSort('price')">
+                    <button
+                      type="button"
+                      @click="toggleModelColumnSort('price')"
+                      class="inline-flex items-center gap-1 hover:text-[var(--og-text)] cursor-pointer transition"
+                      :style="modelSortBy === 'price_asc' || modelSortBy === 'price_desc' ? 'color: var(--og-accent-text)' : ''"
+                    >
+                      <span>计费 (¥/1M In/Out/Cache)</span>
+                      <span class="font-mono text-[10px]">{{ modelSortBy === 'price_asc' ? '↑' : modelSortBy === 'price_desc' ? '↓' : '⇅' }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium" :aria-sort="modelColumnAriaSort('status')">
+                    <button
+                      type="button"
+                      @click="toggleModelColumnSort('status')"
+                      class="inline-flex items-center gap-1 hover:text-[var(--og-text)] cursor-pointer transition"
+                      :style="modelSortBy === 'routable_first' ? 'color: var(--og-accent-text)' : ''"
+                    >
+                      <span>状态</span>
+                      <span class="font-mono text-[10px]">{{ modelSortBy === 'routable_first' ? '↓' : '⇅' }}</span>
+                    </button>
+                  </th>
                   <th class="px-4 py-2.5 font-medium text-right">操作</th>
                 </tr>
               </thead>
@@ -11084,9 +12115,11 @@ onUnmounted(() => {
                   <div v-if="m.off_peak_enabled" class="flex flex-wrap items-center gap-1.5">
                     <span
                       :class="m.currently_off_peak ? 'og-badge-success' : 'og-surface og-muted border'"
-                      class="px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
+                      class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
                     >
-                      {{ m.currently_off_peak ? '● 当前低峰' : '● 当前高峰' }}
+                      <span v-if="m.currently_off_peak" class="og-pulse-dot" />
+                      <span v-else class="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                      <span>{{ m.currently_off_peak ? '当前低峰' : '当前高峰' }}</span>
                     </span>
                     <span class="og-badge-accent px-2 py-0.5 rounded-md font-mono">
                       {{ formatScheduleSummary(m) }}
@@ -11127,9 +12160,11 @@ onUnmounted(() => {
                 <div v-if="m.off_peak_enabled" class="flex flex-wrap items-center gap-1.5">
                   <span
                     :class="m.currently_off_peak ? 'og-badge-success' : 'og-surface og-muted border'"
-                    class="px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
+                    class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
                   >
-                    {{ m.currently_off_peak ? '● 当前低峰' : '● 当前高峰' }}
+                    <span v-if="m.currently_off_peak" class="og-pulse-dot" />
+                    <span v-else class="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                    <span>{{ m.currently_off_peak ? '当前低峰' : '当前高峰' }}</span>
                   </span>
                   <span class="og-badge-accent px-2 py-0.5 rounded-md font-mono">
                     {{ formatScheduleSummary(m) }}
@@ -11138,14 +12173,15 @@ onUnmounted(() => {
 
                 <div v-if="m.free_quota_tokens > 0" class="space-y-1 pt-0.5">
                   <div class="flex items-center justify-between font-mono">
-                    <span style="color: var(--og-success-text)">
+                    <span :style="freeQuotaTone(m).textStyle">
                       免费剩余 {{ freeQuotaRemainPct(m) }}% ({{ formatTokens(Math.max(0, m.free_quota_tokens - m.used_free_tokens)) }}/{{ formatTokens(m.free_quota_tokens) }})
                     </span>
                     <span v-if="m.stop_on_free_exhausted" class="og-badge-warn px-1.5 py-0.5 rounded">用完即停</span>
                   </div>
-                  <div class="og-surface w-full h-1.5 rounded-full overflow-hidden">
+                  <div class="og-surface border og-border w-full h-1.5 rounded-full overflow-hidden">
                     <div
-                      class="h-full bg-emerald-500 transition-all"
+                      :class="freeQuotaTone(m).barClass"
+                      class="h-full transition-all"
                       :style="{ width: freeQuotaRemainPct(m) + '%' }"
                     />
                   </div>
@@ -12801,7 +13837,7 @@ onUnmounted(() => {
               <div
                 v-if="showPolicyToolsMenu"
                 role="menu"
-                class="og-card og-modal-panel border rounded-xl p-1.5 w-44 absolute right-0 top-9 z-50 shadow-xl space-y-0.5 text-xs"
+                class="og-card og-modal-panel border rounded-xl p-1.5 w-44 absolute right-0 top-9 z-50 space-y-0.5 text-xs"
               >
                 <button
                   v-if="can('plugins:write') && isGlobalScope"
@@ -12852,6 +13888,7 @@ onUnmounted(() => {
               <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
               <input
                 v-model="pluginSearchQuery"
+                data-og-page-search
                 placeholder="搜索策略名称 / 描述..."
                 class="og-input border rounded-lg py-1.5 w-full"
               />
@@ -13201,9 +14238,9 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-label="策略配置"
-        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+        class="og-backdrop fixed inset-0 z-50 flex justify-end text-xs"
       >
-        <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
+        <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l flex flex-col">
           <!-- Drawer Header -->
           <div class="p-5 border-b og-border space-y-2.5 shrink-0">
             <div class="flex items-start justify-between gap-3">
@@ -13658,6 +14695,7 @@ onUnmounted(() => {
             <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input
               v-model="promptSearchQuery"
+              data-og-page-search
               placeholder="搜索名称 / 作用域 / 内容..."
               class="og-input border rounded-lg py-1.5 w-full"
             />
@@ -13680,6 +14718,9 @@ onUnmounted(() => {
         </div>
 
         <div v-if="!filteredPromptTemplates.length" class="og-card border rounded-xl py-16 px-6 text-center flex flex-col items-center justify-center gap-3">
+          <div class="og-empty-icon">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+          </div>
           <div class="text-sm font-semibold">
             {{ promptTemplates.length === 0 ? '尚未配置系统提示词模板' : '没有匹配的 Prompt 模板' }}
           </div>
@@ -13715,6 +14756,7 @@ onUnmounted(() => {
             v-for="pt in filteredPromptTemplates"
             :key="pt.id"
             :class="pt.enabled ? '' : 'opacity-65'"
+            :style="promptScopeBorderStyle(pt.target_scope)"
             class="og-model-card border rounded-2xl p-5 flex flex-col justify-between gap-4"
           >
             <div class="space-y-3">
@@ -13770,6 +14812,7 @@ onUnmounted(() => {
                   ▶ 试跑
                 </button>
                 <button type="button" @click="copyTextWithToast(pt.content, '模板内容')" class="og-action-link og-muted hover:text-[var(--og-text)]">复制</button>
+                <button v-if="can('prompts:write')" type="button" @click="openClonePromptModal(pt)" class="og-action-link og-muted hover:text-[var(--og-text)]" title="基于当前模板快速复制创建新模板">克隆</button>
                 <button v-if="canEditPrompt(pt)" type="button" @click="openEditPromptModal(pt)" class="og-action-link" style="color: var(--og-accent-text)">编辑</button>
                 <button v-if="canEditPrompt(pt)" type="button" @click="removePromptTemplate(pt)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
               </div>
@@ -14184,10 +15227,27 @@ onUnmounted(() => {
             </label>
 
             <button
+              type="button"
               @click="copyTextWithToast(curlSnippet, 'cURL 命令')"
               class="og-btn-ghost px-3 py-2 rounded-lg border font-medium cursor-pointer"
             >
               复制 cURL
+            </button>
+            <button
+              type="button"
+              @click="exportTesterConversation('md')"
+              class="og-btn-ghost px-2.5 py-2 rounded-lg border font-medium cursor-pointer"
+              title="将当前调试会话导出为 Markdown"
+            >
+              导出 MD
+            </button>
+            <button
+              type="button"
+              @click="exportTesterConversation('json')"
+              class="og-btn-ghost px-2.5 py-2 rounded-lg border font-medium cursor-pointer"
+              title="将当前调试会话导出为 JSON"
+            >
+              导出 JSON
             </button>
 
             <button
@@ -14274,7 +15334,30 @@ onUnmounted(() => {
 
             <!-- Tab 1: Visual Body -->
             <div v-if="testerReqTab === 'body_form'" class="p-4 space-y-3.5">
-              <div ref="testerMsgListRef" class="space-y-2.5 max-h-[46vh] overflow-y-auto pr-0.5">
+              <div
+                v-if="lastClearedTesterSnapshot"
+                class="og-badge-warn rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+              >
+                <span>已清空 {{ lastClearedTesterSnapshot.messages.length }} 条对话消息（8 秒内可恢复）</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    @click="undoClearTesterConversation"
+                    class="og-btn-primary px-2.5 py-0.5 rounded-md font-medium cursor-pointer"
+                  >
+                    撤销清空
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭撤销提示"
+                    @click="dismissClearTesterUndo"
+                    class="og-icon-btn w-5 h-5"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div ref="testerMsgListRef" class="space-y-2.5 max-h-[46vh] overflow-y-auto og-scrollbar pr-0.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-medium og-muted">消息列表 (messages · {{ testerMessages.length }} 条)</span>
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -14688,7 +15771,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div ref="testerPreviewBoxRef" class="og-surface border rounded-xl p-3.5 min-h-[220px] max-h-[420px] overflow-y-auto space-y-3 leading-relaxed">
+              <div ref="testerPreviewBoxRef" class="og-surface border rounded-xl p-3.5 min-h-[220px] max-h-[420px] overflow-y-auto og-scrollbar space-y-3 leading-relaxed">
                 <!-- Reasoning / CoT collapsible block with violet styling & rotating chevron (R2-UI-03) -->
                 <details
                   v-if="testerStreamReasoning || testerResult?.reasoning_content"
@@ -14997,6 +16080,22 @@ onUnmounted(() => {
                 :class="overviewAutoRefresh ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'"
               />
               <span class="og-tabular">{{ overviewAutoRefresh ? `自动刷新 (${overviewCountdownSec}s)` : '自动刷新' }}</span>
+            </button>
+            <button
+              type="button"
+              @click="copyOverviewMarkdownReport"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer"
+              title="复制当前时间窗口 FinOps Markdown 周报到剪贴板"
+            >
+              {{ copiedInlineId === 'overview-md' ? '✓ 已复制 MD' : '复制周报 MD' }}
+            </button>
+            <button
+              type="button"
+              @click="downloadOverviewMarkdownReport"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer"
+              title="下载当前时间窗口 FinOps Markdown 周报 (.md)"
+            >
+              下载 .md
             </button>
             <button
               v-if="can('billing:export')"
@@ -16053,6 +17152,7 @@ onUnmounted(() => {
             <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input
               v-model="appSearchQuery"
+              data-og-page-search
               placeholder="搜索名称 / 部门 / Key / 邮箱..."
               class="og-input border rounded-lg py-1.5 w-full"
             />
@@ -16099,18 +17199,25 @@ onUnmounted(() => {
               </thead>
               <tbody class="divide-y og-border">
                 <tr v-if="!filteredKeys.length">
-                  <td colspan="5" class="px-4 py-8 text-center og-muted">未找到匹配的应用</td>
+                  <td colspan="5" class="px-4 py-10 text-center og-muted">
+                    <div class="flex flex-col items-center justify-center gap-2">
+                      <div class="og-empty-icon">
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2m-3 0h3v3m-5 2 2 2"/></svg>
+                      </div>
+                      <div>未找到匹配的应用</div>
+                    </div>
+                  </td>
                 </tr>
                 <tr
                   v-for="(k, kIdx) in filteredKeys"
                   :key="k.id"
-                  :class="k.active ? '' : 'opacity-55'"
+                  :class="isAppExpired(k) ? 'border-l-[3px] border-l-[var(--og-danger-text)] bg-[var(--og-danger-soft)]/30' : ''"
                   class="og-row-hover"
                 >
-                  <td class="px-4 py-3 space-y-1">
-                    <!-- Row 1: Identity + Dept + Expiry (R2-UI-05) -->
+                  <td :class="k.active ? '' : 'opacity-60'" class="px-4 py-3 space-y-1">
+                    <!-- Row 1: Identity + Dept + Expiry (R2-UI-05 / R5-UI-04) -->
                     <div class="flex items-center gap-1.5 flex-wrap">
-                      <span class="font-medium">{{ k.name }}</span>
+                      <span :class="isAppExpired(k) ? 'line-through og-muted' : ''" class="font-medium">{{ k.name }}</span>
                       <span v-if="k.department" class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">
                         {{ k.department }}
                       </span>
@@ -16173,10 +17280,18 @@ onUnmounted(() => {
                     >
                       <span
                         v-if="k.max_concurrency && k.max_concurrency > 0"
-                        class="og-surface border px-1.5 py-0 rounded font-mono og-muted og-tabular"
-                        title="应用在途最大并发连接保护"
+                        :class="concurrencyTone(k.current_concurrency || 0, k.max_concurrency).badgeCls"
+                        class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded font-mono og-tabular"
+                        :title="`应用在途并发 ${k.current_concurrency || 0} / ${k.max_concurrency} (${concurrencyTone(k.current_concurrency || 0, k.max_concurrency).pct}%)`"
                       >
-                        并发 {{ k.current_concurrency || 0 }}/{{ k.max_concurrency }}
+                        <span>并发 {{ k.current_concurrency || 0 }}/{{ k.max_concurrency }}</span>
+                        <span class="w-9 h-1 rounded-full bg-black/10 dark:bg-white/15 overflow-hidden inline-block align-middle">
+                          <span
+                            :class="concurrencyTone(k.current_concurrency || 0, k.max_concurrency).barCls"
+                            class="block h-full rounded-full transition-all"
+                            :style="{ width: `${concurrencyTone(k.current_concurrency || 0, k.max_concurrency).pct}%` }"
+                          />
+                        </span>
                       </span>
                       <span
                         v-if="k.rpm_limit && k.rpm_limit > 0"
@@ -16215,7 +17330,7 @@ onUnmounted(() => {
                       </span>
                     </div>
                   </td>
-                  <td class="px-4 py-3 whitespace-nowrap">
+                  <td :class="k.active ? '' : 'opacity-60'" class="px-4 py-3 whitespace-nowrap">
                     <button
                       :disabled="!(can('apps:grant') && isGlobalScope)"
                       @click="can('apps:grant') && isGlobalScope && openAppGrantsDrawer(k)"
@@ -16234,11 +17349,23 @@ onUnmounted(() => {
                       </span>
                     </button>
                   </td>
-                  <td class="px-4 py-3 whitespace-nowrap min-w-[210px]">
+                  <td :class="k.active ? '' : 'opacity-60'" class="px-4 py-3 whitespace-nowrap min-w-[210px]">
                     <div class="flex items-center justify-between gap-2 font-mono text-[11px] og-tabular mb-1">
                       <span class="inline-flex items-center gap-1.5 flex-wrap">
                         <span>¥{{ k.used_cny.toFixed(4) }} / ¥{{ k.budget_cny }}</span>
-                        <span class="og-surface border px-1 py-0.5 rounded text-[10px] og-muted">
+                        <span
+                          :class="budgetPeriodBadgeClass(k.budget_period)"
+                          class="px-1.5 py-0.5 rounded text-[10px] font-sans font-medium"
+                          :title="
+                            k.budget_reset_at
+                              ? `下次重置时间：${formatLogTime(k.budget_reset_at)}`
+                              : k.budget_period === 'daily'
+                                ? '日预算（每日 00:00 UTC 自动重置）'
+                                : k.budget_period === 'monthly'
+                                  ? '月预算（每月 1 日 00:00 UTC 自动重置）'
+                                  : '总计限额（不自动重置）'
+                          "
+                        >
                           {{ k.budget_period === 'daily' ? '按日' : k.budget_period === 'monthly' ? '按月' : '总计' }}
                         </span>
                         <span
@@ -16342,9 +17469,9 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-label="应用模型授权与限流"
-        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+        class="og-backdrop fixed inset-0 z-50 flex justify-end text-xs"
       >
-        <div class="og-drawer-panel og-card w-full max-w-lg h-full border-l shadow-2xl flex flex-col">
+        <div class="og-drawer-panel og-card w-full max-w-lg h-full border-l flex flex-col">
           <!-- Header -->
           <div class="p-5 border-b og-border space-y-3 shrink-0">
             <div class="flex items-start justify-between gap-3">
@@ -16665,6 +17792,55 @@ onUnmounted(() => {
             </span>
           </div>
           <div v-if="logsSubTab === 'requests'" class="flex flex-wrap items-center gap-2 text-xs">
+            <div class="flex p-0.5 rounded-lg og-surface border" role="group" aria-label="日志行密度">
+              <button
+                type="button"
+                @click="setLogRowDensity('standard')"
+                :class="logRowDensity === 'standard' ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-1 rounded-md cursor-pointer font-medium transition"
+                title="标准密度（展示 Prompt 摘要）"
+              >
+                标准
+              </button>
+              <button
+                type="button"
+                @click="setLogRowDensity('compact')"
+                :class="logRowDensity === 'compact' ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-1 rounded-md cursor-pointer font-medium transition"
+                title="紧凑密度（隐藏 Prompt 摘要以展示更多行）"
+              >
+                紧凑
+              </button>
+            </div>
+            <button
+              type="button"
+              @click="toggleLogsAutoRefresh"
+              :class="logsAutoRefresh ? 'og-badge-success' : 'og-btn-ghost border'"
+              class="px-2.5 py-1.5 rounded-lg font-medium cursor-pointer inline-flex items-center gap-1.5"
+              title="开启后每 5 秒自动拉取第 1 页最新日志（查看详情或切页时自动暂停）"
+            >
+              <span v-if="logsAutoRefresh" class="og-pulse-dot" />
+              <span v-else class="w-1.5 h-1.5 rounded-full bg-slate-400" />
+              <span class="og-tabular">{{ logsAutoRefresh ? `实时 (${logsCountdownSec}s)` : '自动刷新' }}</span>
+            </button>
+            <button
+              type="button"
+              :disabled="exportingLogsFormat !== null"
+              @click="exportFilteredAuditLogs('csv')"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer disabled:opacity-50"
+              title="按当前全部筛选条件导出 CSV"
+            >
+              {{ exportingLogsFormat === 'csv' ? '导出中...' : '导出 CSV' }}
+            </button>
+            <button
+              type="button"
+              :disabled="exportingLogsFormat !== null"
+              @click="exportFilteredAuditLogs('json')"
+              class="og-btn-ghost px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer disabled:opacity-50"
+              title="按当前全部筛选条件导出 JSON"
+            >
+              {{ exportingLogsFormat === 'json' ? '导出中...' : '导出 JSON' }}
+            </button>
             <button
               v-if="can('billing:export')"
               type="button"
@@ -16704,6 +17880,7 @@ onUnmounted(() => {
               <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
               <input
                 v-model="logSearchQuery"
+                data-og-page-search
                 @keydown.enter="fetchPaginatedLogs(true)"
                 placeholder="实时搜索 Request ID / Key / 用户..."
                 class="og-input border rounded-lg py-1.5 w-full"
@@ -16882,8 +18059,8 @@ onUnmounted(() => {
           </button>
         </div>
         <div class="og-card border rounded-xl overflow-hidden text-xs">
-          <div class="overflow-auto max-h-[68vh] og-table-sticky">
-            <table class="w-full text-left">
+          <div class="overflow-auto max-h-[68vh] og-table-sticky og-scrollbar">
+            <table :class="logRowDensity === 'compact' ? 'og-table-compact' : ''" class="w-full text-left">
               <thead class="og-surface og-muted border-b og-border">
                 <tr>
                   <th class="px-4 py-2.5 font-medium">时间 / Request ID</th>
@@ -16927,6 +18104,7 @@ onUnmounted(() => {
                   tabindex="0"
                   @click="selectedAuditLog = row"
                   @keydown.enter.prevent="selectedAuditLog = row"
+                  :class="auditLogRowClass(row)"
                   class="og-row-hover cursor-pointer"
                 >
                   <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">
@@ -16954,7 +18132,7 @@ onUnmounted(() => {
                       </span>
                     </div>
                     <div
-                      v-if="row.prompt_preview"
+                      v-if="row.prompt_preview && logRowDensity !== 'compact'"
                       class="og-muted text-[11px] truncate max-w-[320px] mt-0.5"
                       :title="row.prompt_preview"
                     >
@@ -16987,8 +18165,48 @@ onUnmounted(() => {
                       </span>
                     </div>
                   </td>
-                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.ttft_ms }}ms / {{ row.total_ms }}ms</td>
-                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.prompt_tokens + row.completion_tokens }} tok · ¥{{ row.cost_cny.toFixed(6) }}</td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">
+                    <div>
+                      <span :style="{ color: latencyColorVar(row.ttft_ms, 'ttft') }" class="font-medium">{{ row.ttft_ms }}ms</span>
+                      <span class="og-muted mx-0.5">/</span>
+                      <span :style="{ color: latencyColorVar(row.total_ms, 'total') }">{{ row.total_ms }}ms</span>
+                    </div>
+                    <div
+                      v-if="row.total_ms > 0 && row.ttft_ms > 0"
+                      class="w-20 h-1 rounded-full og-surface overflow-hidden mt-1"
+                      :title="`首字耗时占总耗时 ${ttftRatioPct(row.ttft_ms, row.total_ms)}%`"
+                    >
+                      <div
+                        class="h-full rounded-full transition-all"
+                        :style="{
+                          width: `${ttftRatioPct(row.ttft_ms, row.total_ms)}%`,
+                          backgroundColor: latencyColorVar(row.ttft_ms, 'ttft'),
+                        }"
+                      />
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">
+                    <div>{{ row.prompt_tokens + row.completion_tokens }} tok · ¥{{ row.cost_cny.toFixed(6) }}</div>
+                    <div
+                      v-if="(row.cached_tokens ?? 0) > 0 || (row.free_tokens_consumed ?? 0) > 0"
+                      class="flex items-center gap-1 mt-0.5 font-sans"
+                    >
+                      <span
+                        v-if="(row.cached_tokens ?? 0) > 0"
+                        class="og-badge-info px-1.5 py-0 rounded text-[10px] font-medium"
+                        :title="`缓存命中读取 ${formatTokenCount(row.cached_tokens || 0)} tokens`"
+                      >
+                        缓存 {{ formatTokens(row.cached_tokens || 0) }}
+                      </span>
+                      <span
+                        v-if="(row.free_tokens_consumed ?? 0) > 0"
+                        class="og-badge-success px-1.5 py-0 rounded text-[10px] font-medium"
+                        :title="`免费额度抵扣 ${formatTokenCount(row.free_tokens_consumed || 0)} tokens`"
+                      >
+                        免额 {{ formatTokens(row.free_tokens_consumed || 0) }}
+                      </span>
+                    </div>
+                  </td>
                   <td class="px-4 py-2.5 whitespace-nowrap text-right">
                     <button
                       @click.stop="selectedAuditLog = row"
@@ -17190,9 +18408,9 @@ onUnmounted(() => {
           >
             <div class="flex items-center justify-between gap-2">
               <span class="font-medium" :style="rbacSubTab === 'audit' ? 'color: var(--og-accent-text)' : ''">管理操作审计</span>
-              <span class="font-mono font-semibold text-base og-tabular">{{ adminAuditLogs.length }}</span>
+              <span class="font-mono font-semibold text-base og-tabular">{{ adminAuditTotal }}</span>
             </div>
-            <div class="og-muted text-[11px] mt-0.5 truncate">已加载最近变更记录</div>
+            <div class="og-muted text-[11px] mt-0.5 truncate">服务端分页变更记录</div>
           </button>
         </div>
 
@@ -17205,6 +18423,7 @@ onUnmounted(() => {
                 <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                 <input
                   v-model="memberSearchQuery"
+                  data-og-page-search
                   placeholder="搜索姓名 / 账号 / 邮箱 / 角色..."
                   class="og-input border rounded-lg py-1.5 w-full"
                 />
@@ -17348,7 +18567,10 @@ onUnmounted(() => {
                 </tr>
                 <tr v-if="!adminUsers.length">
                   <td colspan="6" class="px-4 py-12 text-center">
-                    <div class="max-w-md mx-auto space-y-2.5">
+                    <div class="max-w-md mx-auto flex flex-col items-center space-y-2.5">
+                      <div class="og-empty-icon">
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                      </div>
                       <div class="font-semibold text-sm">尚未创建其他团队成员</div>
                       <div class="og-muted leading-relaxed">
                         为研发、财务、安全运维成员分配不同岗位角色（如开发者、财务只读、模型运维），并按应用维度精确隔离数据权限。
@@ -17454,8 +18676,8 @@ onUnmounted(() => {
 
         <!-- SUB-TAB 2: ROLES & COMPACT SCROLLABLE PERMISSION MATRIX -->
         <div v-else-if="rbacSubTab === 'roles' && can('rbac:manage')" class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-          <!-- Left Sticky Role List (R2-UI-08) -->
-          <div class="xl:col-span-3 xl:sticky xl:top-6 xl:max-h-[calc(100vh-8.5rem)] xl:overflow-y-auto xl:pr-1 space-y-2">
+          <!-- Left Sticky Role List (R2-UI-08 / R5-UI-05) -->
+          <div class="xl:col-span-3 xl:sticky xl:top-6 xl:max-h-[calc(100vh-8.5rem)] xl:overflow-y-auto og-scrollbar xl:pr-1 space-y-2">
             <div
               v-for="r in rolesList"
               :key="r.id"
@@ -17477,6 +18699,19 @@ onUnmounted(() => {
                 </span>
               </div>
               <div class="og-muted text-[11px] line-clamp-2 leading-relaxed">{{ r.description }}</div>
+              <div class="space-y-1 pt-1">
+                <div class="flex items-center justify-between font-mono text-[10px] og-muted og-tabular">
+                  <span>权限覆盖率</span>
+                  <span>{{ roleCoveragePct(r) }}%</span>
+                </div>
+                <div class="og-surface w-full h-1 rounded-full overflow-hidden">
+                  <div
+                    class="h-full rounded-full transition-all"
+                    style="background-color: var(--og-accent)"
+                    :style="{ width: `${roleCoveragePct(r)}%` }"
+                  />
+                </div>
+              </div>
               <div class="flex items-center justify-between font-mono text-[11px] og-muted pt-1.5 border-t og-border og-tabular">
                 <span>{{ r.data_scope === 'all' ? '全平台' : '个人/指定应用' }}</span>
                 <span>{{ r.permissions.length }} 项 · {{ r.member_count }} 人</span>
@@ -17578,6 +18813,7 @@ onUnmounted(() => {
                   <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                   <input
                     v-model="rolePermSearch"
+                    data-og-page-search
                     placeholder="搜索菜单 / 按钮 / 权限码..."
                     class="og-input border rounded-lg py-1 w-full"
                   />
@@ -17636,13 +18872,16 @@ onUnmounted(() => {
             </div>
 
             <!-- Independently Scrollable Compact Matrix Body (Scales cleanly to 100+ menus!) -->
-            <div class="max-h-[calc(100vh-20.5rem)] min-h-[280px] overflow-y-auto divide-y og-border">
-              <div v-if="!filteredPermissionTree.length" class="py-12 text-center og-muted">
-                未找到匹配的菜单或按钮权限
+            <div class="max-h-[calc(100vh-20.5rem)] min-h-[280px] overflow-y-auto og-scrollbar divide-y og-border">
+              <div v-if="!filteredPermissionTree.length" class="py-12 text-center og-muted flex flex-col items-center justify-center gap-2">
+                <div class="og-empty-icon">
+                  <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 4 7v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V7l-8-4Z"/></svg>
+                </div>
+                <div>未找到匹配的菜单或按钮权限</div>
               </div>
 
               <div v-for="entry in filteredPermissionTree" :key="entry.dir.id">
-                <!-- Sticky Directory Collapsible Row (R2-UI-08) -->
+                <!-- Sticky Directory Collapsible Row (R2-UI-08 / R5-UI-05) -->
                 <div
                   class="px-4 py-2 sticky top-0 z-10 border-b og-border flex items-center justify-between gap-2 select-none"
                   style="background-color: var(--og-surface)"
@@ -17678,9 +18917,18 @@ onUnmounted(() => {
                     </label>
                     <span v-if="!entry.dir.enabled" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">已停用</span>
                   </div>
-                  <span class="font-mono text-[11px] og-muted og-tabular">
-                    {{ countDirPerms(entry.dir).selected }} / {{ countDirPerms(entry.dir).total }}
-                  </span>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <div class="w-16 h-1.5 rounded-full og-card border og-border overflow-hidden hidden sm:block" :title="`本分组已选 ${dirCoveragePct(entry.dir)}%`">
+                      <div
+                        class="h-full rounded-full transition-all"
+                        style="background-color: var(--og-accent)"
+                        :style="{ width: `${dirCoveragePct(entry.dir)}%` }"
+                      />
+                    </div>
+                    <span class="font-mono text-[11px] og-muted og-tabular">
+                      {{ countDirPerms(entry.dir).selected }} / {{ countDirPerms(entry.dir).total }}
+                    </span>
+                  </div>
                 </div>
 
                 <!-- Compact Single-Line Menu Rows + Inline Horizontal Button Pills -->
@@ -17764,6 +19012,7 @@ onUnmounted(() => {
                   <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                   <input
                     v-model="menuTreeSearchQuery"
+                    data-og-page-search
                     placeholder="搜索菜单名 / code / 权限标识..."
                     class="og-input border rounded-lg py-1.5 w-full"
                   />
@@ -18054,54 +19303,75 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- SUB-TAB 4: ADMIN OPERATION AUDIT LOGS (R2-UI-08) -->
+        <!-- SUB-TAB 4: ADMIN OPERATION AUDIT LOGS (R2-UI-08 / R5-UE-10) -->
         <div v-else-if="rbacSubTab === 'audit' && can('admin_audit:read')" class="space-y-3">
-          <div class="og-card border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button
-                v-for="rt in [
-                  { id: 'all', label: '全部操作' },
-                  { id: 'user', label: '成员管理' },
-                  { id: 'role', label: '角色权限' },
-                  { id: 'menu', label: '菜单与按钮' },
-                  { id: 'provider', label: '供应商' },
-                  { id: 'model', label: '模型配置' },
-                  { id: 'plugin', label: '策略插件' },
-                  { id: 'app', label: '应用授权' },
-                  { id: 'config', label: '配置迁移' },
-                  { id: 'auth', label: '登录认证' },
-                ]"
-                :key="rt.id"
-                type="button"
-                @click="adminAuditFilter = rt.id; loadAdminAuditLogs()"
-                :class="adminAuditFilter === rt.id ? 'og-seg-active' : 'og-btn-ghost'"
-                class="px-2.5 py-1 rounded-lg border cursor-pointer"
-              >
-                {{ rt.label }}
-              </button>
-            </div>
-            <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <div class="og-search-box w-52">
-                <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                <input
-                  v-model="adminAuditSearchQuery"
-                  placeholder="搜索操作人 / 对象 / 明细 / IP..."
-                  class="og-input border rounded-lg py-1.5 w-full"
-                />
-                <button v-if="adminAuditSearchQuery" type="button" aria-label="清空搜索" @click="adminAuditSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+          <div class="og-card border rounded-xl p-3 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-for="rt in [
+                    { id: 'all', label: '全部操作' },
+                    { id: 'user', label: '成员管理' },
+                    { id: 'role', label: '角色权限' },
+                    { id: 'menu', label: '菜单与按钮' },
+                    { id: 'provider', label: '供应商' },
+                    { id: 'model', label: '模型配置' },
+                    { id: 'plugin', label: '策略插件' },
+                    { id: 'app', label: '应用授权' },
+                    { id: 'config', label: '配置迁移' },
+                    { id: 'auth', label: '登录认证' },
+                  ]"
+                  :key="rt.id"
+                  type="button"
+                  @click="adminAuditFilter = rt.id; loadAdminAuditLogs(true)"
+                  :class="adminAuditFilter === rt.id ? 'og-seg-active' : 'og-btn-ghost'"
+                  class="px-2.5 py-1 rounded-lg border cursor-pointer"
+                >
+                  {{ rt.label }}
+                </button>
               </div>
-              <span class="og-surface border px-2 py-1 rounded-lg font-mono og-muted og-tabular">{{ filteredAdminAuditLogs.length }} 条</span>
-              <button
-                type="button"
-                @click="downloadAdminAuditCsv"
-                class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer shrink-0"
-              >
-                导出操作审计 CSV
-              </button>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <div class="flex p-0.5 rounded-lg og-surface border" role="group" aria-label="按时间范围筛选管理审计日志">
+                  <button
+                    v-for="tw in [
+                      { h: 0, label: '不限' },
+                      { h: 24, label: '24h' },
+                      { h: 168, label: '7天' },
+                      { h: 720, label: '30天' },
+                    ]"
+                    :key="'aa-tw-' + tw.h"
+                    type="button"
+                    @click="adminAuditHours = tw.h; loadAdminAuditLogs(true)"
+                    :class="adminAuditHours === tw.h ? 'og-seg-active' : 'og-muted'"
+                    class="px-2 py-1 rounded-md cursor-pointer font-mono transition"
+                  >
+                    {{ tw.label }}
+                  </button>
+                </div>
+                <div class="og-search-box w-52">
+                  <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <input
+                    v-model="adminAuditSearchQuery"
+                    data-og-page-search
+                    @keydown.enter="loadAdminAuditLogs(true)"
+                    placeholder="搜索操作人 / 对象 / 明细 / IP..."
+                    class="og-input border rounded-lg py-1.5 w-full"
+                  />
+                  <button v-if="adminAuditSearchQuery" type="button" aria-label="清空搜索" @click="adminAuditSearchQuery = ''; loadAdminAuditLogs(true)" class="og-search-clear" title="清空">✕</button>
+                </div>
+                <span class="og-surface border px-2 py-1 rounded-lg font-mono og-muted og-tabular">共 {{ adminAuditTotal }} 条</span>
+                <button
+                  type="button"
+                  @click="downloadAdminAuditCsv"
+                  class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer shrink-0"
+                >
+                  导出操作审计 CSV
+                </button>
+              </div>
             </div>
           </div>
           <div class="og-card border rounded-xl overflow-hidden">
-            <div class="overflow-auto max-h-[68vh] og-table-sticky">
+            <div class="overflow-auto max-h-[68vh] og-table-sticky og-scrollbar">
               <table class="w-full text-left">
                 <thead class="og-surface og-muted border-b og-border">
                   <tr>
@@ -18124,20 +19394,25 @@ onUnmounted(() => {
                       <td class="px-4 py-3"><div class="og-skeleton h-4 w-20 rounded" /></td>
                     </tr>
                   </template>
-                  <tr v-else-if="!filteredAdminAuditLogs.length">
-                    <td colspan="6" class="px-4 py-8 text-center og-muted space-y-2">
-                      <div>{{ adminAuditSearchQuery ? '未找到匹配的管理操作审计记录' : '暂无管理操作审计记录' }}</div>
-                      <button
-                        v-if="adminAuditSearchQuery"
-                        type="button"
-                        @click="adminAuditSearchQuery = ''"
-                        class="og-btn-ghost px-3 py-1 rounded-lg border cursor-pointer"
-                      >
-                        清除搜索
-                      </button>
+                  <tr v-else-if="!adminAuditLogs.length">
+                    <td colspan="6" class="px-4 py-10 text-center og-muted">
+                      <div class="flex flex-col items-center justify-center gap-2">
+                        <div class="og-empty-icon">
+                          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+                        </div>
+                        <div>{{ adminAuditSearchQuery || adminAuditHours > 0 || adminAuditFilter !== 'all' ? '未找到匹配的管理操作审计记录' : '暂无管理操作审计记录' }}</div>
+                        <button
+                          v-if="adminAuditSearchQuery || adminAuditHours > 0 || adminAuditFilter !== 'all'"
+                          type="button"
+                          @click="adminAuditSearchQuery = ''; adminAuditHours = 0; adminAuditFilter = 'all'; loadAdminAuditLogs(true)"
+                          class="og-btn-ghost px-3 py-1 rounded-lg border cursor-pointer"
+                        >
+                          重置筛选
+                        </button>
+                      </div>
                     </td>
                   </tr>
-                  <tr v-else v-for="al in filteredAdminAuditLogs" :key="al.id" class="og-row-hover">
+                  <tr v-else v-for="al in adminAuditLogs" :key="al.id" class="og-row-hover">
                     <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ formatLogTime(al.created_at) }}</td>
                     <td class="px-4 py-2.5 whitespace-nowrap">
                       <span class="font-mono font-medium">{{ al.actor_username }}</span>
@@ -18152,6 +19427,42 @@ onUnmounted(() => {
                   </tr>
                 </tbody>
               </table>
+            </div>
+            <!-- Server-Side Pagination Footer (R5-UE-10) -->
+            <div class="px-4 py-2.5 border-t og-border flex flex-wrap items-center justify-between gap-2 og-muted">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <span class="font-mono og-tabular">
+                  第 {{ adminAuditPage }} / {{ adminAuditTotalPages }} 页 · 共 {{ adminAuditTotal }} 条
+                </span>
+                <select
+                  :value="adminAuditPageSize"
+                  @change="changeAdminAuditPageSize(Number(($event.target as HTMLSelectElement).value))"
+                  aria-label="管理审计每页显示条数"
+                  class="og-input border rounded-lg px-2 py-1 text-xs font-mono cursor-pointer"
+                >
+                  <option :value="25">25 条/页</option>
+                  <option :value="50">50 条/页</option>
+                  <option :value="100">100 条/页</option>
+                </select>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  @click="goAdminAuditPage(adminAuditPage - 1)"
+                  :disabled="adminAuditPage <= 1 || adminAuditLoading"
+                  class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-45"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  @click="goAdminAuditPage(adminAuditPage + 1)"
+                  :disabled="adminAuditPage >= adminAuditTotalPages || adminAuditLoading"
+                  class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-45"
+                >
+                  下一页
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -18200,26 +19511,29 @@ onUnmounted(() => {
       <Transition name="og-drawer">
       <div
         v-if="showMenuDrawer"
-        @click.self="!crudSaving && (showMenuDrawer = false)"
+        @click.self="closeMenuDrawer"
         role="dialog"
         aria-modal="true"
         aria-label="菜单与按钮资源配置"
-        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+        class="og-backdrop fixed inset-0 z-50 flex justify-end text-xs"
       >
-        <form @submit.prevent="saveMenuNode" class="og-drawer-panel og-card w-full max-w-lg h-full border-l shadow-2xl flex flex-col">
+        <form @submit.prevent="saveMenuNode" class="og-drawer-panel og-card w-full max-w-lg h-full border-l flex flex-col">
           <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
-            <h3 class="font-semibold text-sm">
-              {{
-                editingMenuId
-                  ? `编辑资源 · ${menuForm.name}`
-                  : menuForm.node_type === 'directory'
-                    ? '新增导航目录'
-                    : menuForm.node_type === 'button'
-                      ? '新增按钮权限'
-                      : '新增动态菜单'
-              }}
-            </h3>
-            <button type="button" aria-label="关闭" @click="showMenuDrawer = false" class="og-icon-btn">✕</button>
+            <div class="flex items-center gap-2 min-w-0">
+              <h3 class="font-semibold text-sm truncate">
+                {{
+                  editingMenuId
+                    ? `编辑资源 · ${menuForm.name}`
+                    : menuForm.node_type === 'directory'
+                      ? '新增导航目录'
+                      : menuForm.node_type === 'button'
+                        ? '新增按钮权限'
+                        : '新增动态菜单'
+                }}
+              </h3>
+              <span v-if="isMenuFormDirty" class="og-badge-warn px-1.5 py-0.5 rounded-full text-[10px] shrink-0">未保存</span>
+            </div>
+            <button type="button" aria-label="关闭" @click="closeMenuDrawer" class="og-icon-btn">✕</button>
           </div>
           <div class="p-5 overflow-y-auto flex-1 space-y-4">
             <!-- Quick Presets for New Menu -->
@@ -18356,7 +19670,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
-            <button type="button" @click="showMenuDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
+            <button type="button" @click="closeMenuDrawer" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
             <button type="submit" :disabled="crudSaving" class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50">
               {{ crudSaving ? '保存中...' : '保存并实时生效' }}
             </button>
@@ -18369,16 +19683,19 @@ onUnmounted(() => {
       <Transition name="og-drawer">
       <div
         v-if="showUserDrawer"
-        @click.self="!crudSaving && (showUserDrawer = false)"
+        @click.self="closeUserDrawer"
         role="dialog"
         aria-modal="true"
         aria-label="控制台成员编辑"
-        class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+        class="og-backdrop fixed inset-0 z-50 flex justify-end text-xs"
       >
-        <form @submit.prevent="saveRbacUser" class="og-drawer-panel og-card w-full max-w-md h-full border-l shadow-2xl flex flex-col">
+        <form @submit.prevent="saveRbacUser" class="og-drawer-panel og-card w-full max-w-md h-full border-l flex flex-col">
           <div class="p-5 border-b og-border flex items-center justify-between shrink-0">
-            <h3 class="font-semibold text-sm">{{ editingUserId ? `编辑成员 · ${userForm.username}` : '新增控制台成员' }}</h3>
-            <button type="button" aria-label="关闭" @click="showUserDrawer = false" class="og-icon-btn">✕</button>
+            <div class="flex items-center gap-2 min-w-0">
+              <h3 class="font-semibold text-sm truncate">{{ editingUserId ? `编辑成员 · ${userForm.username}` : '新增控制台成员' }}</h3>
+              <span v-if="isUserFormDirty" class="og-badge-warn px-1.5 py-0.5 rounded-full text-[10px] shrink-0">未保存</span>
+            </div>
+            <button type="button" aria-label="关闭" @click="closeUserDrawer" class="og-icon-btn">✕</button>
           </div>
           <div class="p-5 overflow-y-auto flex-1 space-y-4">
             <div class="grid grid-cols-2 gap-3">
@@ -18532,7 +19849,7 @@ onUnmounted(() => {
             </label>
           </div>
           <div class="p-4 border-t og-border flex justify-end gap-2 shrink-0">
-            <button type="button" @click="showUserDrawer = false" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
+            <button type="button" @click="closeUserDrawer" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">取消</button>
             <button type="submit" :disabled="crudSaving" class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50">
               {{ crudSaving ? '保存中...' : '保存成员' }}
             </button>
@@ -18549,9 +19866,9 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-labelledby="change-pwd-title"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto"
+        class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs overflow-y-auto"
       >
-        <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-5 shadow-xl my-auto">
+        <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-5 space-y-5 my-auto">
           <div class="flex items-center justify-between">
             <h3 id="change-pwd-title" class="font-semibold text-sm">账号安全：密码 & 双因素认证 (MFA)</h3>
             <button type="button" :disabled="pwdSaving || totpBusy" aria-label="关闭" @click="closeChangePwdModal" class="og-icon-btn disabled:opacity-40">✕</button>
@@ -18714,15 +20031,18 @@ onUnmounted(() => {
 
     <!-- ==================== MODAL: PROVIDER ==================== -->
     <Transition name="og-modal">
-    <div v-if="showProviderModal" @click.self="!crudSaving && (showProviderModal = false)" role="dialog" aria-modal="true" aria-label="供应商配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
+    <div v-if="showProviderModal" @click.self="closeProviderModal" role="dialog" aria-modal="true" aria-label="供应商配置" class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs">
       <form
         @submit.prevent="saveProvider"
         :class="showEndpointOverrides ? 'max-w-2xl' : 'max-w-xl'"
-        class="og-card og-modal-panel border rounded-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl transition-[max-width] duration-150"
+        class="og-card og-modal-panel border rounded-2xl w-full max-h-[88vh] flex flex-col overflow-hidden transition-[max-width] duration-150"
       >
         <div class="px-5 py-4 border-b og-border flex items-center justify-between shrink-0">
-          <h3 class="font-semibold text-sm">{{ editingProviderId ? '编辑供应商' : '新增供应商' }}</h3>
-          <button type="button" aria-label="关闭" @click="showProviderModal = false" class="og-icon-btn">✕</button>
+          <div class="flex items-center gap-2">
+            <h3 class="font-semibold text-sm">{{ editingProviderId ? '编辑供应商' : '新增供应商' }}</h3>
+            <span v-if="isProviderFormDirty" class="og-badge-warn px-1.5 py-0.5 rounded-full text-[10px]">未保存</span>
+          </div>
+          <button type="button" aria-label="关闭" @click="closeProviderModal" class="og-icon-btn">✕</button>
         </div>
 
         <div class="p-5 overflow-y-auto flex-1 space-y-4">
@@ -18932,7 +20252,7 @@ onUnmounted(() => {
         </div>
 
         <div class="px-5 py-3.5 border-t og-border flex justify-end gap-2 shrink-0">
-          <button type="button" @click="showProviderModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
+          <button type="button" @click="closeProviderModal" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
           <button type="submit" :disabled="crudSaving" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">{{ crudSaving ? '保存中...' : '保存' }}</button>
         </div>
       </form>
@@ -18941,8 +20261,8 @@ onUnmounted(() => {
 
     <!-- ==================== MODAL: PROVIDER API KEY (R3-UI-02) ==================== -->
     <Transition name="og-modal">
-    <div v-if="showProvKeyModal" @click.self="closeProvKeyModal" role="dialog" aria-modal="true" aria-label="供应商 API Key 配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="saveProvKey" class="og-card og-modal-panel border rounded-xl max-w-md w-full p-0 overflow-hidden shadow-xl">
+    <div v-if="showProvKeyModal" @click.self="closeProvKeyModal" role="dialog" aria-modal="true" aria-label="供应商 API Key 配置" class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs">
+      <form @submit.prevent="saveProvKey" class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-0 overflow-hidden">
         <div class="px-5 py-4 border-b og-border flex items-center justify-between">
           <div>
             <h3 class="font-semibold text-sm">{{ editingProvKeyId ? '编辑 API Key' : '添加 API Key' }}</h3>
@@ -19014,9 +20334,9 @@ onUnmounted(() => {
       role="dialog"
       aria-modal="true"
       aria-label="应用配置"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+      class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs"
     >
-      <form @submit.prevent="saveApplicationKey" class="og-card og-modal-panel border rounded-xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl">
+      <form @submit.prevent="saveApplicationKey" class="og-card og-modal-panel border rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden">
         <div class="px-5 py-4 border-b og-border flex items-center justify-between shrink-0">
           <div class="flex items-center gap-2">
             <h3 class="font-semibold text-sm">{{ editingKeyId ? '编辑应用' : '新增应用' }}</h3>
@@ -19242,8 +20562,8 @@ onUnmounted(() => {
 
     <!-- ==================== MODAL: SMOOTH DUAL-KEY ROTATION (R4-UI-10) ==================== -->
     <Transition name="og-modal">
-    <div v-if="rotateKeyModalTarget" @click.self="!crudSaving && (rotateKeyModalTarget = null)" role="dialog" aria-modal="true" aria-label="轮换应用 App Key" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="submitRotateAppKey" class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+    <div v-if="rotateKeyModalTarget" @click.self="!crudSaving && (rotateKeyModalTarget = null)" role="dialog" aria-modal="true" aria-label="轮换应用 App Key" class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs">
+      <form @submit.prevent="submitRotateAppKey" class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden">
         <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-2">
           <div class="flex items-center gap-2 min-w-0">
             <h3 class="font-semibold text-sm truncate">轮换应用 App Key · {{ rotateKeyModalTarget.name }}</h3>
@@ -19332,9 +20652,9 @@ onUnmounted(() => {
       role="dialog"
       aria-modal="true"
       aria-label="在线扩展插件编辑器"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+      class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs"
     >
-      <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full h-[80vh] flex flex-col overflow-hidden shadow-2xl">
+      <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full h-[80vh] flex flex-col overflow-hidden">
         <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-2 shrink-0">
           <div>
             <div class="flex items-center gap-2">
@@ -19483,9 +20803,9 @@ onUnmounted(() => {
       role="dialog"
       aria-modal="true"
       aria-label="Prompt 模板编辑"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+      class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs"
     >
-      <form @submit.prevent="savePromptTemplate" class="og-card og-modal-panel border rounded-xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl">
+      <form @submit.prevent="savePromptTemplate" class="og-card og-modal-panel border rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden">
         <div class="px-5 py-4 border-b og-border flex items-center justify-between shrink-0">
           <div class="flex items-center gap-2">
             <h3 class="font-semibold text-sm">{{ editingPromptId ? '编辑 Prompt 模板（保存将自动升级版本号）' : '新增 Prompt 模板' }}</h3>
@@ -19541,25 +20861,26 @@ onUnmounted(() => {
               <input v-model="promptForm.description" placeholder="说明该模板的用途..." class="og-input w-full border rounded-lg px-3 py-2" />
             </div>
           </div>
-          <div class="space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <label class="og-muted">System Prompt 内容 <span class="og-required">*</span></label>
-              <div class="flex items-center gap-1">
-                <span class="og-muted">插入变量：</span>
-                <button type="button" @click="insertPromptVar('{{app_name}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;app_name&#125;&#125;</button>
-                <button type="button" @click="insertPromptVar('{{model}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;model&#125;&#125;</button>
-                <button type="button" @click="insertPromptVar('{{date}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono cursor-pointer">&#123;&#123;date&#125;&#125;</button>
+          <div class="space-y-2">
+            <div class="og-code-frame">
+              <div class="og-code-frame-bar flex-wrap">
+                <div class="flex items-center gap-2">
+                  <span class="font-medium">System Prompt <span class="og-required">*</span></span>
+                  <span class="font-mono text-[10px] og-muted og-tabular">{{ promptForm.content.length }} 字 · ~{{ Math.ceil(promptForm.content.length / 2) }} tok</span>
+                </div>
+                <div class="flex items-center gap-1 flex-wrap">
+                  <span class="og-muted text-[10px]">插入变量：</span>
+                  <button type="button" @click="insertPromptVar('{{app_name}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer">&#123;&#123;app_name&#125;&#125;</button>
+                  <button type="button" @click="insertPromptVar('{{model}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer">&#123;&#123;model&#125;&#125;</button>
+                  <button type="button" @click="insertPromptVar('{{date}}')" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer">&#123;&#123;date&#125;&#125;</button>
+                </div>
               </div>
-            </div>
-            <textarea
-              ref="promptContentTextareaRef"
-              v-model="promptForm.content"
-              rows="5"
-              class="og-code w-full border rounded-xl p-3 font-mono leading-relaxed"
-            />
-            <div class="flex items-center justify-between text-[11px] og-muted font-mono og-tabular">
-              <span>支持动态插值变量，点击上方胶囊可在光标处插入</span>
-              <span>{{ promptForm.content.length }} 字符 · 约 {{ Math.ceil(promptForm.content.length / 2) }} tokens</span>
+              <textarea
+                ref="promptContentTextareaRef"
+                v-model="promptForm.content"
+                rows="6"
+                class="og-code w-full p-3 font-mono leading-relaxed focus:outline-none block"
+              />
             </div>
             <!-- Variable Validation Chips & Unknown Var Warning (R2-UE-05) -->
             <div v-if="extractedPromptVars.known.length || extractedPromptVars.unknown.length" class="flex flex-wrap items-center gap-1.5 pt-0.5">
@@ -19585,13 +20906,22 @@ onUnmounted(() => {
             >
               检测到未识别占位符：<span class="font-mono">{{ extractedPromptVars.unknownFormatted }}</span>。网关仅自动替换 <code class="font-mono">app_name</code>、<code class="font-mono">model</code>、<code class="font-mono">date</code>，其余占位符将原样透传。
             </div>
-            <!-- Live WYSIWYG Rendered Preview (R2-UE-05) -->
-            <div v-if="promptForm.content.trim()" class="og-surface border rounded-xl p-3 space-y-1.5">
-              <div class="flex items-center justify-between gap-2 text-[11px]">
-                <span class="font-semibold">实时渲染预览</span>
-                <span class="og-muted">按当前作用域样例值解析后的最终 System Prompt</span>
+            <!-- Live WYSIWYG Rendered Preview (.og-code-frame R5-UI-06) -->
+            <div v-if="promptForm.content.trim()" class="og-code-frame">
+              <div class="og-code-frame-bar">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="font-semibold">实时渲染预览</span>
+                  <span class="og-muted text-[10px] truncate">按当前作用域样例值解析</span>
+                </div>
+                <button
+                  type="button"
+                  @click="copyInlineWithToast('prompt-preview', renderedPromptPreview, '渲染预览内容')"
+                  class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer shrink-0"
+                >
+                  {{ copiedInlineId === 'prompt-preview' ? '✓ 已复制' : '复制预览' }}
+                </button>
               </div>
-              <pre class="og-code border rounded-lg p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words leading-relaxed max-h-32 overflow-y-auto">{{ renderedPromptPreview }}</pre>
+              <pre class="og-code p-3 font-mono text-[11px] whitespace-pre-wrap break-words leading-relaxed max-h-36 overflow-y-auto og-scrollbar">{{ renderedPromptPreview }}</pre>
             </div>
           </div>
           <label class="flex items-center gap-2 cursor-pointer">
@@ -19609,8 +20939,8 @@ onUnmounted(() => {
 
     <!-- ==================== MODAL: ALERT WEBHOOK (R2-UE-02) ==================== -->
     <Transition name="og-modal">
-    <div v-if="showAlertModal" @click.self="closeAlertModal" role="dialog" aria-modal="true" aria-label="告警通道配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="saveAlertWebhook" class="og-card og-modal-panel border rounded-xl max-w-md w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl">
+    <div v-if="showAlertModal" @click.self="closeAlertModal" role="dialog" aria-modal="true" aria-label="告警通道配置" class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs">
+      <form @submit.prevent="saveAlertWebhook" class="og-card og-modal-panel border rounded-2xl max-w-md w-full max-h-[88vh] flex flex-col overflow-hidden">
         <div class="px-5 py-4 border-b og-border flex items-center justify-between shrink-0">
           <div class="flex items-center gap-2">
             <h3 class="font-semibold text-sm">{{ editingAlertId ? '编辑告警通道' : '新增告警通道' }}</h3>
@@ -19681,8 +21011,8 @@ onUnmounted(() => {
 
     <!-- ==================== MODAL: ONE-TIME APP KEY VAULT (R4-UI-10) ==================== -->
     <Transition name="og-modal">
-      <div v-if="oneTimeSecretModal" role="dialog" aria-modal="true" aria-label="保存一次性应用 App Key" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-        <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+      <div v-if="oneTimeSecretModal" role="dialog" aria-modal="true" aria-label="保存一次性应用 App Key" class="og-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 text-xs">
+        <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden">
           <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3">
             <div class="flex items-center gap-3 min-w-0">
               <div
@@ -19932,6 +21262,27 @@ onUnmounted(() => {
       <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
     </button>
 
+    <!-- ==================== MODAL: KEYBOARD SHORTCUTS CHEATSHEET (?) ==================== -->
+    <ShortcutCheatsheetModal
+      v-if="showShortcutsModal"
+      :visible="showShortcutsModal"
+      @close="showShortcutsModal = false"
+    />
+
+    <!-- Chord Shortcut Indicator Badge (g + <key>) -->
+    <Transition name="og-modal">
+      <div
+        v-if="pendingChord"
+        role="status"
+        aria-live="polite"
+        class="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 og-card og-modal-panel border rounded-full px-3.5 py-1.5 text-xs flex items-center gap-2 whitespace-nowrap"
+      >
+        <kbd class="og-kbd font-semibold">{{ pendingChord }}</kbd>
+        <span class="font-medium">跳转：</span>
+        <span class="font-mono text-[11px] og-muted">d 大盘 · l 日志 · p 供应商 · m 模型 · s 策略 · h 模板 · k 应用 · t 调试 · r 权限 · e 企业治理</span>
+      </div>
+    </Transition>
+
     <!-- ==================== MODAL: COMMAND PALETTE (Ctrl+K) ==================== -->
     <Transition name="og-modal">
       <CommandPalette
@@ -19958,7 +21309,7 @@ onUnmounted(() => {
             left: `${openAppActionMenuPos.left}px`,
             transform: openAppActionMenuPos.openUp ? 'translateY(-100%)' : 'none',
           }"
-          class="og-card og-modal-panel border rounded-xl p-1.5 w-36 fixed z-50 shadow-xl space-y-0.5 text-left text-xs"
+          class="og-card og-modal-panel border rounded-xl p-1.5 w-36 fixed z-50 space-y-0.5 text-left text-xs"
         >
           <button
             v-if="can('tester:use')"
@@ -20019,7 +21370,7 @@ onUnmounted(() => {
             left: `${topupPopoverPos.left}px`,
             transform: topupPopoverPos.openUp ? 'translateY(-100%)' : 'none',
           }"
-          class="og-card og-modal-panel border rounded-xl p-3 w-64 fixed z-50 shadow-xl space-y-2.5 text-left text-xs"
+          class="og-card og-modal-panel border rounded-xl p-3 w-64 fixed z-50 space-y-2.5 text-left text-xs"
         >
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold truncate">追加预算 · {{ topupPopoverTarget.name }}</span>
@@ -20105,7 +21456,7 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         aria-label="移动导航菜单"
-        class="fixed inset-0 z-50 flex lg:hidden bg-slate-950/50 backdrop-blur-[3px] text-xs"
+        class="og-backdrop fixed inset-0 z-50 flex lg:hidden text-xs"
       >
         <div class="og-sidebar og-drawer-panel w-72 max-w-[82vw] h-full border-r flex flex-col">
           <div class="px-4 py-3.5 border-b og-border flex items-center justify-between gap-2 shrink-0">
@@ -20120,7 +21471,7 @@ onUnmounted(() => {
             </div>
             <button type="button" aria-label="关闭导航菜单" @click="showMobileNav = false" class="og-icon-btn">✕</button>
           </div>
-          <nav class="p-3 flex flex-col gap-1 overflow-y-auto flex-1">
+          <nav class="p-3 flex flex-col gap-1 overflow-y-auto og-scrollbar flex-1">
             <template v-for="(grp, gIdx) in dynamicMenuTree" :key="'mob-' + grp.code">
               <div
                 :class="gIdx === 0 ? 'pt-1' : 'pt-3'"

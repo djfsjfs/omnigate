@@ -118,7 +118,7 @@ onMounted(async () => {
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-errcat-title"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs overflow-y-auto"
+    class="fixed inset-0 z-50 flex items-center justify-center og-backdrop p-4 text-xs overflow-y-auto"
   >
     <div class="og-card og-modal-panel border rounded-2xl max-w-4xl w-full max-h-[86vh] flex flex-col overflow-hidden my-auto">
       <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3 shrink-0">

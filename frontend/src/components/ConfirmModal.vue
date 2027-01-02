@@ -52,7 +52,7 @@ function handleDialogKeydown(e: KeyboardEvent) {
     aria-modal="true"
     aria-labelledby="og-confirm-title"
     aria-describedby="og-confirm-desc"
-    class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 backdrop-blur-[3px] p-4 text-xs"
+    class="fixed inset-0 z-[60] flex items-center justify-center og-backdrop p-4 text-xs"
   >
     <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-0 overflow-hidden">
       <div

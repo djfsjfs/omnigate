@@ -707,6 +707,13 @@ export interface PaginatedLogsResponse {
   offset: number
 }
 
+export interface PaginatedAdminAuditLogsResponse {
+  items: AdminAuditLogItem[]
+  total: number
+  limit: number
+  offset: number
+}
+
 export interface DryRunResult {
   blocked: boolean
   status_code: number
@@ -970,6 +977,23 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   a.click()
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function parseContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\r\n]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, '')) || fallback
+    } catch {
+      // fall through
+    }
+  }
+  const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i)
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim() || fallback
+  }
+  return fallback
 }
 
 export async function parseErrorResponse(res: Response): Promise<string> {
@@ -1447,6 +1471,44 @@ export const api = {
     qs.set('offset', String(params.offset ?? 0))
     return req<PaginatedLogsResponse>(`/api/logs?${qs.toString()}`)
   },
+  exportFilteredLogs: async (
+    params: {
+      format?: 'csv' | 'json'
+      q?: string
+      tag?: string
+      status?: string
+      status_code?: number | null
+      task_phase?: string
+      model?: string
+      plugin?: string
+      hours?: number
+      max_rows?: number
+    } = {}
+  ): Promise<{ blob: Blob; filename: string; truncated: boolean }> => {
+    const fmt = params.format === 'json' ? 'json' : 'csv'
+    const qs = new URLSearchParams({ format: fmt })
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.tag && params.tag !== 'all') qs.set('tag', params.tag)
+    if (params.status && params.status !== 'all') qs.set('status', params.status)
+    if (typeof params.status_code === 'number' && params.status_code >= 100) {
+      qs.set('status_code', String(Math.trunc(params.status_code)))
+    }
+    if (params.task_phase && params.task_phase !== 'all') qs.set('task_phase', params.task_phase)
+    if (params.model && params.model.trim()) qs.set('model', params.model.trim())
+    if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
+    if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
+    if (params.max_rows && params.max_rows > 0) qs.set('max_rows', String(Math.trunc(params.max_rows)))
+    const res = await authFetch(`/api/logs/export?${qs.toString()}`, undefined, 120_000)
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res))
+    }
+    const blob = await res.blob()
+    const ext = fmt === 'json' ? 'json' : 'csv'
+    const fallbackName = `omnigate_audit_logs_${new Date().toISOString().slice(0, 10)}.${ext}`
+    const filename = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackName)
+    const truncated = (res.headers.get('X-OmniGate-Truncated') || '').toLowerCase() === 'true'
+    return { blob, filename, truncated }
+  },
   getStats: (params?: { hours?: number; days?: number }) => {
     const qs = new URLSearchParams()
     if (params?.hours) qs.set('hours', String(params.hours))
@@ -1528,6 +1590,48 @@ export const api = {
 
   getAdminAuditLogs: (resourceType = 'all') =>
     req<AdminAuditLogItem[]>(`/api/admin-audit-logs?resource_type=${encodeURIComponent(resourceType)}`),
+  getAdminAuditLogsPaginated: (
+    params: {
+      resource_type?: string
+      q?: string
+      hours?: number
+      limit?: number
+      offset?: number
+    } = {}
+  ) => {
+    const qs = new URLSearchParams({ paginated: 'true' })
+    if (params.resource_type && params.resource_type !== 'all') qs.set('resource_type', params.resource_type)
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
+    qs.set('limit', String(params.limit ?? 30))
+    qs.set('offset', String(params.offset ?? 0))
+    return req<PaginatedAdminAuditLogsResponse>(`/api/admin-audit-logs?${qs.toString()}`)
+  },
+  exportAdminAuditLogsCsv: async (
+    resourceTypeOrParams:
+      | string
+      | { resource_type?: string; q?: string; hours?: number } = 'all',
+    extra?: { q?: string; hours?: number }
+  ): Promise<{ blob: Blob; filename: string; truncated: boolean }> => {
+    const params =
+      typeof resourceTypeOrParams === 'string'
+        ? { resource_type: resourceTypeOrParams, ...extra }
+        : resourceTypeOrParams || {}
+    const qs = new URLSearchParams({
+      resource_type: params.resource_type && params.resource_type !== 'all' ? params.resource_type : 'all',
+    })
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
+    if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
+    const res = await authFetch(`/api/admin-audit-logs/export?${qs.toString()}`, undefined, 120_000)
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res))
+    }
+    const blob = await res.blob()
+    const fallbackName = `omnigate_admin_audit_${new Date().toISOString().slice(0, 10)}.csv`
+    const filename = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackName)
+    const truncated = (res.headers.get('X-OmniGate-Truncated') || '').toLowerCase() === 'true'
+    return { blob, filename, truncated }
+  },
   exportConfigBundle: (modules?: string[]) => {
     const qs = modules?.length ? `?modules=${encodeURIComponent(modules.join(','))}` : ''
     return req<Record<string, unknown>>(`/api/config/export${qs}`)

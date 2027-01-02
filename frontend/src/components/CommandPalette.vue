@@ -115,9 +115,9 @@ function executeSelected(ev?: KeyboardEvent) {
     role="dialog"
     aria-modal="true"
     aria-label="快捷命令面板"
-    class="fixed inset-0 z-[55] flex items-start justify-center pt-[12vh] bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+    class="fixed inset-0 z-[55] flex items-start justify-center pt-[12vh] og-backdrop p-4 text-xs"
   >
-    <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+    <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden">
       <div class="p-3 border-b og-border flex items-center gap-2">
         <svg class="w-4 h-4 og-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="11" cy="11" r="7" />
@@ -150,7 +150,7 @@ function executeSelected(ev?: KeyboardEvent) {
         </button>
         <kbd class="og-kbd shrink-0">ESC</kbd>
       </div>
-      <div id="og-cmd-listbox" role="listbox" class="max-h-80 overflow-y-auto p-2 space-y-2">
+      <div id="og-cmd-listbox" role="listbox" class="max-h-80 overflow-y-auto og-scrollbar p-2 space-y-2">
         <div v-if="!items.length" class="og-muted py-8 text-center">无匹配项，请尝试其他关键词</div>
         <div v-for="grp in groupedItems" :key="grp.group" class="space-y-0.5">
           <div
@@ -175,7 +175,7 @@ function executeSelected(ev?: KeyboardEvent) {
             <div class="flex items-center gap-2 min-w-0">
               <span class="font-medium truncate">
                 <template v-for="(seg, si) in highlightParts(entry.item.label)" :key="si">
-                  <mark v-if="seg.hit" class="rounded px-0.5 bg-indigo-500/25 text-inherit font-semibold">{{ seg.text }}</mark>
+                  <mark v-if="seg.hit" class="rounded px-0.5 font-semibold" style="background-color: var(--og-accent-soft); color: var(--og-accent-text)">{{ seg.text }}</mark>
                   <template v-else>{{ seg.text }}</template>
                 </template>
               </span>

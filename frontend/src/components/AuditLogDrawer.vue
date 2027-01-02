@@ -242,7 +242,7 @@ function copyLocal(key: string, text: string, label: string) {
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-audit-drawer-title"
-    class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+    class="fixed inset-0 z-50 flex justify-end og-backdrop text-xs"
   >
     <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l flex flex-col">
       <!-- Header -->
