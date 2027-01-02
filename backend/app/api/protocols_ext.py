@@ -114,6 +114,30 @@ def _translate_responses_input(req: OpenAIResponsesRequest) -> tuple[list[dict[s
         for item in req.input:
             if not isinstance(item, dict):
                 continue
+            item_type = str(item.get("type") or "").strip()
+            # B-09: Preserve Responses API multi-turn function_call & function_call_output history
+            if item_type == "function_call":
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+                fn_name = str(item.get("name") or "")
+                raw_args = item.get("arguments")
+                args_str = raw_args if isinstance(raw_args, str) else fast_dumps(raw_args or {})
+                tc_obj = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": args_str},
+                }
+                if messages and messages[-1].get("role") == "assistant" and isinstance(messages[-1].get("tool_calls"), list):
+                    messages[-1]["tool_calls"].append(tc_obj)
+                else:
+                    messages.append({"role": "assistant", "content": None, "tool_calls": [tc_obj]})
+                continue
+            if item_type == "function_call_output":
+                call_id = str(item.get("call_id") or item.get("id") or "")
+                raw_out = item.get("output")
+                out_str = raw_out if isinstance(raw_out, str) else fast_dumps(raw_out if raw_out is not None else "")
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": out_str})
+                continue
+
             role = str(item.get("role") or "user")
             content = item.get("content")
             if isinstance(content, str):
@@ -127,7 +151,15 @@ def _translate_responses_input(req: OpenAIResponsesRequest) -> tuple[list[dict[s
                     if ptype in {"input_text", "text", "output_text"} and p.get("text") is not None:
                         oai_parts.append({"type": "text", "text": str(p["text"])})
                     elif ptype == "input_image" and p.get("image_url"):
-                        oai_parts.append({"type": "image_url", "image_url": {"url": str(p["image_url"])}})
+                        raw_img = p["image_url"]
+                        img_url = raw_img.get("url") if isinstance(raw_img, dict) else raw_img
+                        if img_url:
+                            img_payload: dict[str, Any] = {"url": str(img_url)}
+                            if isinstance(raw_img, dict) and raw_img.get("detail"):
+                                img_payload["detail"] = str(raw_img["detail"])
+                            elif p.get("detail"):
+                                img_payload["detail"] = str(p["detail"])
+                            oai_parts.append({"type": "image_url", "image_url": img_payload})
                 if oai_parts:
                     messages.append({"role": role, "content": oai_parts})
     extra: dict[str, Any] = {}
@@ -217,12 +249,89 @@ async def openai_responses_endpoint(
                     "response": {"id": resp_id, "object": "response", "created_at": created_ts, "status": "in_progress", "model": body.model},
                 }
                 yield f"event: response.created\ndata: {fast_dumps(created_evt)}\n\n"
+                # B-09: Track & emit streaming function_call items alongside text deltas
+                stream_tool_calls: dict[int, dict[str, str]] = {}
+                emitted_tc_added: set[int] = set()
                 async for delta in execute_stream_with_fallback(ctx):
                     if delta.content:
                         ev = {"type": "response.output_text.delta", "item_id": msg_id, "delta": delta.content}
                         yield f"event: response.output_text.delta\ndata: {fast_dumps(ev)}\n\n"
+                    if delta.tool_calls:
+                        for pos, tc_delta in enumerate(delta.tool_calls):
+                            if not isinstance(tc_delta, dict):
+                                continue
+                            idx = int(tc_delta.get("index", pos) or 0)
+                            entry = stream_tool_calls.setdefault(
+                                idx,
+                                {
+                                    "id": f"fc_{uuid.uuid4().hex[:10]}",
+                                    "call_id": f"call_{uuid.uuid4().hex[:10]}",
+                                    "name": "",
+                                    "arguments": "",
+                                },
+                            )
+                            if tc_delta.get("id"):
+                                entry["id"] = str(tc_delta["id"])
+                                entry["call_id"] = str(tc_delta["id"])
+                            fn_d = tc_delta.get("function") if isinstance(tc_delta.get("function"), dict) else {}
+                            if fn_d.get("name"):
+                                entry["name"] = str(fn_d["name"])
+                            if idx not in emitted_tc_added and (entry["name"] or tc_delta.get("id")):
+                                emitted_tc_added.add(idx)
+                                added_evt = {
+                                    "type": "response.output_item.added",
+                                    "output_index": idx + 1,
+                                    "item": {
+                                        "id": entry["id"],
+                                        "type": "function_call",
+                                        "status": "in_progress",
+                                        "call_id": entry["call_id"],
+                                        "name": entry["name"],
+                                        "arguments": "",
+                                    },
+                                }
+                                yield f"event: response.output_item.added\ndata: {fast_dumps(added_evt)}\n\n"
+                            arg_chunk = fn_d.get("arguments")
+                            if isinstance(arg_chunk, str) and arg_chunk:
+                                entry["arguments"] += arg_chunk
+                                arg_evt = {
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": entry["id"],
+                                    "output_index": idx + 1,
+                                    "delta": arg_chunk,
+                                }
+                                yield f"event: response.function_call_arguments.delta\ndata: {fast_dumps(arg_evt)}\n\n"
+
                 done_evt = {"type": "response.output_text.done", "item_id": msg_id, "text": ctx.response_text}
                 yield f"event: response.output_text.done\ndata: {fast_dumps(done_evt)}\n\n"
+
+                stream_output_items: list[dict[str, Any]] = [
+                    {
+                        "id": msg_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": ctx.response_text, "annotations": []}],
+                    }
+                ]
+                for idx in sorted(stream_tool_calls.keys()):
+                    entry = stream_tool_calls[idx]
+                    fc_item = {
+                        "id": entry["id"],
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": entry["call_id"],
+                        "name": entry["name"],
+                        "arguments": entry["arguments"] or "{}",
+                    }
+                    stream_output_items.append(fc_item)
+                    item_done_evt = {
+                        "type": "response.output_item.done",
+                        "output_index": idx + 1,
+                        "item": fc_item,
+                    }
+                    yield f"event: response.output_item.done\ndata: {fast_dumps(item_done_evt)}\n\n"
+
                 finalized = True
                 fin_t = _schedule_detached_ext_finalize(ctx)
                 await asyncio.shield(fin_t)
@@ -234,6 +343,7 @@ async def openai_responses_endpoint(
                         "created_at": created_ts,
                         "status": "completed",
                         "model": body.model,
+                        "output": stream_output_items,
                         "output_text": ctx.response_text,
                         "usage": {
                             "input_tokens": ctx.prompt_tokens,
@@ -1221,6 +1331,12 @@ async def custom_inbound_protocol_dispatch(
             except (PluginBlockError, UpstreamError) as exc:
                 ctx.status_code = exc.status_code
                 yield f"data: {fast_dumps({'error': {'code': getattr(exc, 'error_code', 'protocol_stream_error'), 'message': exc.message}})}\n\n"
+                yield "data: [DONE]\n\n"
+            except Exception as exc:
+                # B-10: Never record false HTTP 200 / bill / cache on unexpected protocol plugin stream crashes
+                ctx.status_code = 500
+                ctx.add_tag("internal_error")
+                yield f"data: {fast_dumps({'error': {'code': 'protocol_stream_internal_error', 'message': str(exc)[:300]}})}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
                 if not finalized:

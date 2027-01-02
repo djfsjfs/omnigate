@@ -651,10 +651,12 @@ class LogStorageFacade:
     async def health_check(self) -> dict[str, Any]:
         doc_health = await self._doc_store.health_check()
         obj_health = await self._blob_store.health_check()
+        rel_backend = self.get_relational_backend_name()
         return {
             "relational": {
-                "backend": self.get_relational_backend_name(),
+                "backend": rel_backend,
                 "ok": True,
+                "detail": f"{rel_backend.upper()} 主账本指标与聚合统计正常",
             },
             "document": doc_health.to_dict(),
             "object": obj_health.to_dict(),

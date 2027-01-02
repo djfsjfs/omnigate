@@ -662,8 +662,8 @@ class GatewayTask(Base):
     caller_user: Mapped[str] = mapped_column(String(120), default="")
     cost_tags: Mapped[str] = mapped_column(String(255), default="")
     logical_model: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
-    provider_id: Mapped[int] = mapped_column(
-        ForeignKey("providers.id", ondelete="CASCADE"), nullable=False
+    provider_id: Mapped[int | None] = mapped_column(
+        ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, default=None
     )
     provider_model_id: Mapped[int | None] = mapped_column(
         ForeignKey("provider_models.id", ondelete="SET NULL"), nullable=True, default=None

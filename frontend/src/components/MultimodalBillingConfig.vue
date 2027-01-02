@@ -496,11 +496,19 @@ function patchConfig(patch: Record<string, unknown>) {
   emitBuiltConfig({ ...(props.billingConfig || {}), ...patch })
 }
 
-function parseSmartValue(raw: string): string | number | boolean {
+function parseSmartValue(raw: string): unknown {
   const t = raw.trim()
   if (t === '') return ''
   if (t === 'true') return true
   if (t === 'false') return false
+  if (t === 'null') return null
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try {
+      return JSON.parse(t)
+    } catch {
+      return t
+    }
+  }
   const n = Number(t)
   if (!Number.isNaN(n) && Number.isFinite(n)) return n
   return t
@@ -569,8 +577,25 @@ function syncFormToConfig() {
     next.tiers = tMap
     delete next.rates
   } else if (props.billingMode === 'plugin') {
+    // F-02: Preserve reserved structured keys (tiers/rates/extractors/min_charge_cny/etc.)
+    // alongside user-edited custom pluginParamRows, and parse JSON objects/arrays safely.
+    const reservedKeys = [
+      'formula',
+      'extractors',
+      'rates',
+      'tiers',
+      'tier_fields',
+      'tier_field',
+      'tier_separator',
+      'default_tier',
+      'min_charge_cny',
+    ]
     const clean: Record<string, unknown> = { plugin: String(next.plugin || '') }
-    if (next.formula) clean.formula = next.formula
+    for (const rk of reservedKeys) {
+      if (next[rk] !== undefined && next[rk] !== '') {
+        clean[rk] = next[rk]
+      }
+    }
     for (const p of pluginParamRows.value) {
       const k = p.key.trim()
       if (!k) continue
@@ -1113,8 +1138,8 @@ function applyPresetTemplate(preset: BillingRulePresetItem) {
 }
 
 const _FORMULA_BUILTINS = new Set([
-  'min', 'max', 'round', 'abs', 'ceil', 'floor', 'int', 'float',
-  'if', 'else', 'and', 'or', 'not', 'in', 'True', 'False', 'true', 'false',
+  'min', 'max', 'round', 'abs', 'ceil', 'floor',
+  'if', 'else', 'and', 'or', 'not', 'in', 'True', 'False',
   'price_in_per_1m', 'price_out_per_1m', 'price_cache_hit_per_1m', 'price_cache_write_per_1m',
   'matched_tier', 'prompt_tokens', 'completion_tokens', 'total_tokens', 'cached_tokens',
   'duration_sec', 'image_count', 'char_count', 'request_count',
@@ -1147,8 +1172,18 @@ const ruleValidationWarnings = computed<string[]>(() => {
     ])
     // Strip string literals before scanning identifiers
     const stripped = formula.replace(/'[^']*'|"[^"]*"/g, ' ')
+    // F-04: Warn explicitly on unsupported calls int()/float() and JS-style lowercase true/false
+    const disallowedCalls = stripped.match(/\b(int|float)\s*\(/g)
+    if (disallowedCalls) {
+      warnings.push('后端安全公式引擎禁止调用 int() / float()，请改用 floor() / ceil() / round() 或在步骤 2 设置类型转换')
+    }
+    if (/\b(true|false)\b/.test(stripped)) {
+      warnings.push('计费公式采用 Python 布尔字面量，请将小写的 true / false 改为大写的 True / False')
+    }
     const ids = stripped.match(/\b[a-zA-Z_][a-zA-Z0-9_]*\b/g) || []
-    const unknown = Array.from(new Set(ids.filter((id) => !knownVars.has(id))))
+    const unknown = Array.from(
+      new Set(ids.filter((id) => !knownVars.has(id) && !['int', 'float', 'true', 'false'].includes(id)))
+    )
     if (unknown.length) {
       warnings.push(`公式中包含未声明的变量：${unknown.join(', ')}（运行时将默认按 0 计算）`)
     }

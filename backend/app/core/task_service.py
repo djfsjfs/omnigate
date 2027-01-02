@@ -154,6 +154,51 @@ async def _atomic_refund_app_reserve(db: AsyncSession, app_key_id: int, amount: 
     await db.commit()
 
 
+async def _shielded_refund_app_reserve(app_key_id: int, amount: float) -> None:
+    """Refund reserved_cny in a fresh shielded DB session so CancelledError or broken txn cannot leak budget."""
+    if amount <= 0.0:
+        return
+
+    async def _do_refund() -> None:
+        async with AsyncSessionLocal() as refund_db:
+            await _atomic_refund_app_reserve(refund_db, app_key_id, amount)
+
+    try:
+        await asyncio.shield(asyncio.create_task(_do_refund()))
+    except Exception as exc:
+        logger.error(
+            "[OmniGate AsyncTask] Failed shielded refund app_key_id=%s amount=%.6f: %s",
+            app_key_id,
+            amount,
+            exc,
+        )
+
+
+async def _update_nonterminal_task_poll(
+    db: AsyncSession,
+    task: GatewayTask,
+    **values: Any,
+) -> bool:
+    """
+    Guarded SQL UPDATE for non-terminal poll progress (B-04).
+    Only updates rows where `finished_at IS NULL AND status IN ('queued', 'running')`,
+    so a concurrent cancel/settle can NEVER be overwritten back to 'running'.
+    """
+    res = await db.execute(
+        update(GatewayTask)
+        .where(
+            GatewayTask.id == task.id,
+            GatewayTask.finished_at.is_(None),
+            GatewayTask.status.in_(["queued", "running"]),
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    await db.refresh(task)
+    return (res.rowcount or 0) == 1
+
+
 def _extract_exec_cfg_from_task(task: GatewayTask) -> dict[str, Any]:
     snap = _safe_json_loads(task.request_snapshot_json, {})
     if isinstance(snap, dict) and isinstance(snap.get("_exec_cfg"), dict):
@@ -298,6 +343,8 @@ async def settle_gateway_task_once(
     terminal_status: str,
     upstream_json: dict[str, Any] | None = None,
     error_msg: str = "",
+    *,
+    increment_poll: bool = False,
 ) -> bool:
     """
     Exactly-once CAS terminal settlement for an async GatewayTask.
@@ -344,7 +391,7 @@ async def settle_gateway_task_once(
         if v_tok_int > 0:
             merged_metrics["video_tokens"] = v_tok_int
         prompt_text = str(req_body.get("prompt") or "")
-        prompt_tokens = int(usage.get("prompt_tokens") or max(1, len(prompt_text) // 2) if prompt_text else 0)
+        prompt_tokens = int(usage.get("prompt_tokens") or (max(1, len(prompt_text) // 2) if prompt_text else 0))
         completion_tokens = int(usage.get("completion_tokens") or v_tok_int or 0)
 
         pm = await db.get(ProviderModel, task.provider_model_id) if task.provider_model_id is not None else None
@@ -396,6 +443,25 @@ async def settle_gateway_task_once(
     )
     final_error = (error_msg or extracted.get("error_message") or "")[:512]
 
+    cas_values: dict[str, Any] = {
+        "status": terminal_status,
+        "upstream_status": next_upstream_status,
+        "progress": next_progress,
+        "billing_status": new_billing_status,
+        "final_cost_cny": final_cost_cny,
+        "billing_breakdown_json": json.dumps(billing_breakdown_dict, ensure_ascii=False),
+        "result_payload_json": next_result_json,
+        "error_message": final_error,
+        "finished_at": now,
+        "updated_at": now,
+        "lease_owner": "",
+        "lease_until": None,
+        "next_poll_at": None,
+    }
+    if increment_poll:
+        cas_values["poll_attempts"] = func.coalesce(GatewayTask.poll_attempts, 0) + 1
+        cas_values["last_polled_at"] = now
+
     cas_res = await db.execute(
         update(GatewayTask)
         .where(
@@ -403,21 +469,7 @@ async def settle_gateway_task_once(
             GatewayTask.billing_status.in_(["reserved", "unbilled"]),
             GatewayTask.finished_at.is_(None),
         )
-        .values(
-            status=terminal_status,
-            upstream_status=next_upstream_status,
-            progress=next_progress,
-            billing_status=new_billing_status,
-            final_cost_cny=final_cost_cny,
-            billing_breakdown_json=json.dumps(billing_breakdown_dict, ensure_ascii=False),
-            result_payload_json=next_result_json,
-            error_message=final_error,
-            finished_at=now,
-            updated_at=now,
-            lease_owner="",
-            lease_until=None,
-            next_poll_at=None,
-        )
+        .values(**cas_values)
         .execution_options(synchronize_session=False)
     )
     if (cas_res.rowcount or 0) != 1:
@@ -553,7 +605,32 @@ async def submit_async_video_task(
         is_mock = adapter.is_mock_mode(provider)
         bk = breaker_key_for_api_key(provider_name, key_label)
 
-        # 1. Estimate & atomically reserve pre-auth budget
+        # 1. Build & validate submit URL BEFORE reserving pre-auth budget (B-03)
+        submit_cfg = exec_cfg.get("submit") if isinstance(exec_cfg.get("submit"), dict) else {}
+        submit_method = str(submit_cfg.get("method") or "POST").strip().upper()
+        submit_url_tpl = str(submit_cfg.get("url") or "").strip() or pm_ep_override
+        try:
+            if submit_url_tpl:
+                submit_url = resolve_lifecycle_url(
+                    adapter,
+                    provider,
+                    submit_url_tpl,
+                    "videos",
+                    upstream_model=upstream_model,
+                    allow_task_placeholders=False,
+                )
+            else:
+                submit_url = adapter.resolve_endpoint(provider, "videos", upstream_model, model_override=pm_ep_override)
+        except ValueError as exc:
+            raise UpstreamError(400, f"异步任务提交地址模板无效：{exc}", cand.display_target, non_retryable=True) from exc
+
+        if not is_mock:
+            try:
+                await validate_upstream_base_url_async(submit_url, provider_adapter_type)
+            except HTTPException as exc:
+                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
+
+        # 2. Estimate & atomically reserve pre-auth budget
         reserve_cny = estimate_async_reserve_cny(pm, req_dump, ctx.billing_metrics, exec_cfg)
         reserved_ok = await _atomic_reserve_app_budget(db, app_key_id, reserve_cny)
         if not reserved_ok:
@@ -564,22 +641,8 @@ async def submit_async_video_task(
                 "auth_quota",
             )
 
-        # 2. Build upstream submit payload & headers
-        submit_cfg = exec_cfg.get("submit") if isinstance(exec_cfg.get("submit"), dict) else {}
-        submit_method = str(submit_cfg.get("method") or "POST").strip().upper()
-        submit_url_tpl = str(submit_cfg.get("url") or "").strip() or pm_ep_override
-        if submit_url_tpl:
-            submit_url = resolve_lifecycle_url(
-                adapter,
-                provider,
-                submit_url_tpl,
-                "videos",
-                upstream_model=upstream_model,
-                allow_task_placeholders=False,
-            )
-        else:
-            submit_url = adapter.resolve_endpoint(provider, "videos", upstream_model, model_override=pm_ep_override)
-
+        # Guarantee atomic refund on ANY post-reserve failure/CancelledError/commit error before GatewayTask persists
+        reserved_active = reserve_cny > 0.0
         upstream_payload = {k: v for k, v in req_dump.items() if k not in _GATEWAY_CONTROL_KEYS}
         if exec_cfg.get("omit_model_field"):
             upstream_payload.pop("model", None)
@@ -588,257 +651,263 @@ async def submit_async_video_task(
 
         t0 = time.monotonic()
         submit_resp_json: dict[str, Any] = {}
-        if is_mock:
-            mock_up_id = f"mock_up_{uuid.uuid4().hex[:16]}"
-            submit_resp_json = {
-                "task_id": mock_up_id,
-                "id": mock_up_id,
-                "status": "queued",
-                "model": upstream_model,
-                "created": int(time.time()),
-            }
-        else:
-            try:
-                await validate_upstream_base_url_async(submit_url, provider_adapter_type)
-            except HTTPException as exc:
-                await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
-
-            headers = _merge_stage_headers(
-                adapter.build_headers(provider, api_key_secret),
-                submit_cfg.get("headers"),
-            )
-            try:
-                resp = await get_http_client().request(
-                    submit_method,
-                    submit_url,
-                    headers=headers,
-                    json=upstream_payload,
-                    timeout=httpx.Timeout(provider_timeout),
-                    follow_redirects=False,
+        try:
+            if is_mock:
+                mock_up_id = f"mock_up_{uuid.uuid4().hex[:16]}"
+                submit_resp_json = {
+                    "task_id": mock_up_id,
+                    "id": mock_up_id,
+                    "status": "queued",
+                    "model": upstream_model,
+                    "created": int(time.time()),
+                }
+            else:
+                headers = _merge_stage_headers(
+                    adapter.build_headers(provider, api_key_secret),
+                    submit_cfg.get("headers"),
                 )
-                if resp.status_code >= 400:
+                try:
+                    resp = await get_http_client().request(
+                        submit_method,
+                        submit_url,
+                        headers=headers,
+                        json=upstream_payload,
+                        timeout=httpx.Timeout(provider_timeout),
+                        follow_redirects=False,
+                    )
+                    if resp.status_code >= 400:
+                        await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
+                        reserved_active = False
+                        if resp.status_code >= 500 or resp.status_code == 429:
+                            circuit_breakers.record_failure(bk)
+                            adaptive_router.record_outcome(pm_id, (time.monotonic() - t0) * 1000, False)
+                        last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                        continue
+                    parsed_json = resp.json()
+                    if not isinstance(parsed_json, dict):
+                        raise ValueError("上游提交接口未返回 JSON 对象")
+                    submit_resp_json = parsed_json
+                except (httpx.HTTPError, ValueError) as exc:
                     await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-                    if resp.status_code >= 500 or resp.status_code == 429:
-                        circuit_breakers.record_failure(bk)
-                        adaptive_router.record_outcome(pm_id, (time.monotonic() - t0) * 1000, False)
-                    last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                    reserved_active = False
+                    circuit_breakers.record_failure(bk)
+                    adaptive_router.record_outcome(pm_id, (time.monotonic() - t0) * 1000, False)
+                    last_err = UpstreamError(502, f"上游异步任务提交异常: {exc}", cand.display_target)
                     continue
-                parsed_json = resp.json()
-                if not isinstance(parsed_json, dict):
-                    raise ValueError("上游提交接口未返回 JSON 对象")
-                submit_resp_json = parsed_json
-            except (httpx.HTTPError, ValueError) as exc:
+
+            # 3. Extract upstream task_id & resolve pinned lifecycle URLs
+            extracted = extract_async_fields(submit_resp_json, exec_cfg, request_json=req_dump)
+            upstream_task_id = extracted.get("task_id") or ""
+            if not upstream_task_id:
                 await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-                circuit_breakers.record_failure(bk)
-                adaptive_router.record_outcome(pm_id, (time.monotonic() - t0) * 1000, False)
-                last_err = UpstreamError(502, f"上游异步任务提交异常: {exc}", cand.display_target)
+                reserved_active = False
+                last_err = UpstreamError(502, "上游异步提交响应中未能提取 task_id", cand.display_target)
                 continue
 
-        # 3. Extract upstream task_id & resolve pinned lifecycle URLs
-        extracted = extract_async_fields(submit_resp_json, exec_cfg, request_json=req_dump)
-        upstream_task_id = extracted.get("task_id") or ""
-        if not upstream_task_id:
-            await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-            last_err = UpstreamError(502, "上游异步提交响应中未能提取 task_id", cand.display_target)
-            continue
-
-        try:
-            safe_encode_task_id(upstream_task_id)
-        except ValueError as exc:
-            await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-            raise UpstreamError(502, f"上游返回了不安全的 task_id：{exc}", cand.display_target, non_retryable=True) from exc
-
-        poll_cfg = exec_cfg.get("poll") if isinstance(exec_cfg.get("poll"), dict) else {}
-        cancel_cfg = exec_cfg.get("cancel") if isinstance(exec_cfg.get("cancel"), dict) else {}
-        content_cfg = exec_cfg.get("content") if isinstance(exec_cfg.get("content"), dict) else {}
-
-        poll_method = str(poll_cfg.get("method") or "GET").strip().upper()
-        poll_url_resolved = ""
-        dynamic_poll_raw = extracted.get("poll_url") or ""
-        if dynamic_poll_raw:
             try:
-                dyn_safe = resolve_safe_dynamic_poll_url(dynamic_poll_raw, provider)
-                if dyn_safe:
+                safe_encode_task_id(upstream_task_id)
+            except ValueError as exc:
+                raise UpstreamError(502, f"上游返回了不安全的 task_id：{exc}", cand.display_target, non_retryable=True) from exc
+
+            poll_cfg = exec_cfg.get("poll") if isinstance(exec_cfg.get("poll"), dict) else {}
+            cancel_cfg = exec_cfg.get("cancel") if isinstance(exec_cfg.get("cancel"), dict) else {}
+            content_cfg = exec_cfg.get("content") if isinstance(exec_cfg.get("content"), dict) else {}
+
+            poll_method = str(poll_cfg.get("method") or "GET").strip().upper()
+            poll_url_resolved = ""
+            dynamic_poll_raw = extracted.get("poll_url") or ""
+            if dynamic_poll_raw:
+                try:
+                    dyn_safe = resolve_safe_dynamic_poll_url(dynamic_poll_raw, provider)
+                    if dyn_safe:
+                        if not is_mock:
+                            await validate_upstream_base_url_async(dyn_safe, provider_adapter_type)
+                        poll_url_resolved = dyn_safe
+                except (ValueError, HTTPException) as exc:
+                    logger.warning(
+                        "[OmniGate AsyncTask] Rejected unsafe dynamic poll_url from %s: %s",
+                        provider_name,
+                        exc,
+                    )
+            if not poll_url_resolved:
+                poll_tpl = str(poll_cfg.get("url") or "").strip()
+                if poll_tpl:
+                    poll_url_resolved = resolve_lifecycle_url(
+                        adapter,
+                        provider,
+                        poll_tpl,
+                        "videos",
+                        upstream_model=upstream_model,
+                        task_id=upstream_task_id,
+                        allow_task_placeholders=True,
+                    )
                     if not is_mock:
-                        await validate_upstream_base_url_async(dyn_safe, provider_adapter_type)
-                    poll_url_resolved = dyn_safe
-            except (ValueError, HTTPException) as exc:
-                logger.warning(
-                    "[OmniGate AsyncTask] Rejected unsafe dynamic poll_url from %s: %s",
-                    provider_name,
-                    exc,
-                )
-        if not poll_url_resolved:
-            poll_tpl = str(poll_cfg.get("url") or "").strip()
-            if poll_tpl:
-                poll_url_resolved = resolve_lifecycle_url(
-                    adapter,
-                    provider,
-                    poll_tpl,
-                    "videos",
-                    upstream_model=upstream_model,
-                    task_id=upstream_task_id,
-                    allow_task_placeholders=True,
-                )
-                if not is_mock:
-                    try:
-                        await validate_upstream_base_url_async(poll_url_resolved, provider_adapter_type)
-                    except HTTPException as exc:
-                        await _atomic_refund_app_reserve(db, app_key_id, reserve_cny)
-                        raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
+                        try:
+                            await validate_upstream_base_url_async(poll_url_resolved, provider_adapter_type)
+                        except HTTPException as exc:
+                            raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
 
-        poll_body_rendered = render_body_template(
-            poll_cfg.get("body_template"),
-            {"task_id": upstream_task_id, "model": upstream_model},
-        )
-        poll_body_json = json.dumps(poll_body_rendered, ensure_ascii=False) if poll_body_rendered is not None else ""
-
-        cancel_method = str(cancel_cfg.get("method") or "POST").strip().upper()
-        cancel_url_resolved = ""
-        cancel_tpl = str(cancel_cfg.get("url") or "").strip()
-        if cancel_tpl:
-            cancel_url_resolved = resolve_lifecycle_url(
-                adapter,
-                provider,
-                cancel_tpl,
-                "videos",
-                upstream_model=upstream_model,
-                task_id=upstream_task_id,
-                allow_task_placeholders=True,
+            poll_body_rendered = render_body_template(
+                poll_cfg.get("body_template"),
+                {"task_id": upstream_task_id, "model": upstream_model},
             )
+            poll_body_json = json.dumps(poll_body_rendered, ensure_ascii=False) if poll_body_rendered is not None else ""
 
-        content_url_resolved = ""
-        content_tpl = str(content_cfg.get("url") or "").strip()
-        if content_tpl:
-            if "{file_id}" in content_tpl:
-                # Keep {file_id} placeholder until poll returns file_id
-                content_url_resolved = content_tpl.replace("{task_id}", safe_encode_task_id(upstream_task_id))
-            else:
-                content_url_resolved = resolve_lifecycle_url(
+            cancel_method = str(cancel_cfg.get("method") or "POST").strip().upper()
+            cancel_url_resolved = ""
+            cancel_tpl = str(cancel_cfg.get("url") or "").strip()
+            if cancel_tpl:
+                cancel_url_resolved = resolve_lifecycle_url(
                     adapter,
                     provider,
-                    content_tpl,
+                    cancel_tpl,
                     "videos",
                     upstream_model=upstream_model,
                     task_id=upstream_task_id,
                     allow_task_placeholders=True,
                 )
 
-        # 4. Persist GatewayTask + pending AuditLog
-        now = _utc_now()
-        task_id = f"og_task_{uuid.uuid4().hex[:24]}"
-        task_ttl_sec = max(60, int(exec_cfg.get("task_ttl_sec", 86400) or 86400))
-        initial_status = extracted.get("status") if extracted.get("status") in {"queued", "running"} else "queued"
-        snapshot_obj = {
-            "request": {k: v for k, v in req_dump.items() if k not in _GATEWAY_CONTROL_KEYS},
-            "billing_metrics": dict(ctx.billing_metrics),
-            "_exec_cfg": exec_cfg,
-            "_upstream_model": upstream_model,
-        }
-        gw_task = GatewayTask(
-            task_id=task_id,
-            request_id=request_id,
-            capability="videos",
-            app_key_id=app_key_id,
-            department=key_department,
-            caller_user=caller_user,
-            cost_tags=cost_tags,
-            logical_model=logical_model[:120],
-            provider_id=provider_id,
-            provider_model_id=pm_id,
-            provider_key_id=provider_key_id,
-            provider_name=provider_name[:100],
-            provider_key_label=key_label[:80],
-            protocol_preset=str(exec_cfg.get("protocol_preset") or "")[:64],
-            upstream_task_id=upstream_task_id[:200],
-            upstream_poll_method=poll_method[:12],
-            upstream_poll_url=poll_url_resolved[:600],
-            upstream_poll_headers_json=json.dumps(poll_cfg.get("headers") or {}, ensure_ascii=False),
-            upstream_poll_body_json=poll_body_json,
-            upstream_cancel_method=cancel_method[:12],
-            upstream_cancel_url=cancel_url_resolved[:600],
-            upstream_content_url=content_url_resolved[:600],
-            status=initial_status,
-            upstream_status=(extracted.get("raw_status") or initial_status)[:64],
-            progress=int(extracted.get("progress") or 0),
-            billing_status="reserved" if reserve_cny > 0.0 else "unbilled",
-            reserved_cny=reserve_cny,
-            final_cost_cny=0.0,
-            billing_breakdown_json="{}",
-            request_snapshot_json=json.dumps(snapshot_obj, ensure_ascii=False),
-            result_payload_json=json.dumps(submit_resp_json, ensure_ascii=False),
-            error_message="",
-            poll_attempts=0,
-            last_polled_at=None,
-            next_poll_at=now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC),
-            expires_at=now + timedelta(seconds=task_ttl_sec),
-        )
-        db.add(gw_task)
+            content_url_resolved = ""
+            content_tpl = str(content_cfg.get("url") or "").strip()
+            if content_tpl:
+                if "{file_id}" in content_tpl:
+                    # Keep {file_id} placeholder until poll returns file_id
+                    content_url_resolved = content_tpl.replace("{task_id}", safe_encode_task_id(upstream_task_id))
+                else:
+                    content_url_resolved = resolve_lifecycle_url(
+                        adapter,
+                        provider,
+                        content_tpl,
+                        "videos",
+                        upstream_model=upstream_model,
+                        task_id=upstream_task_id,
+                        allow_task_placeholders=True,
+                    )
 
-        prompt_preview = replay_capture.sanitize_text(str(req_dump.get("prompt") or ""))[:220]
-        audit_tags = list(ctx.tags)
-        for t in ("videos", "async_task"):
-            if t not in audit_tags:
-                audit_tags.append(t)
-        trace_snapshot = [t.to_dict() for t in ctx.plugin_trace]
-        trace_snapshot.append(
-            {
-                "plugin": "async_task_submit",
-                "priority": 90,
-                "phase": "post",
-                "status": "ok",
-                "detail": f"异步任务已创建 {task_id}（预冻结 ¥{reserve_cny:.6f}）",
-                "duration_ms": round((time.monotonic() - t0) * 1000, 2),
+            # 4. Persist GatewayTask + pending AuditLog
+            now = _utc_now()
+            task_id = f"og_task_{uuid.uuid4().hex[:24]}"
+            task_ttl_sec = max(60, int(exec_cfg.get("task_ttl_sec", 86400) or 86400))
+            initial_status = extracted.get("status") if extracted.get("status") in {"queued", "running"} else "queued"
+            snapshot_obj = {
+                "request": {k: v for k, v in req_dump.items() if k not in _GATEWAY_CONTROL_KEYS},
+                "billing_metrics": dict(ctx.billing_metrics),
+                "_exec_cfg": exec_cfg,
+                "_upstream_model": upstream_model,
             }
-        )
-        submit_ms = max(1, int((time.monotonic() - ctx.started_at) * 1000))
-        artifacts = await log_storage.write_audit_artifacts(
-            request_id=request_id,
-            plugin_trace=trace_snapshot,
-            replay_payload_json=replay_capture.build_snapshot_json(ctx),
-            meta={
-                "logical_model": logical_model[:120],
-                "provider_name": provider_name[:100],
-                "status_code": 202,
-                "tags": audit_tags,
-                "department": key_department,
-                "caller_user": caller_user,
-                "prompt_preview": prompt_preview,
-                "async_task_id": task_id,
-                "task_phase": "async_pending",
-            },
-        )
-        db.add(
-            AuditLog(
+            gw_task = GatewayTask(
+                task_id=task_id,
                 request_id=request_id,
-                key_value=key_masked,
-                logical_model=logical_model[:120],
-                provider_name=provider_name[:100],
-                provider_key_label=key_label[:80],
-                status_code=202,
-                tags=",".join(audit_tags)[:255],
-                ttft_ms=submit_ms,
-                total_ms=submit_ms,
-                prompt_tokens=0,
-                completion_tokens=0,
-                cost_cny=0.0,
+                capability="videos",
+                app_key_id=app_key_id,
                 department=key_department,
                 caller_user=caller_user,
-                caller_trace_id=caller_trace_id,
                 cost_tags=cost_tags,
-                prompt_preview=prompt_preview,
-                request_payload_json=artifacts.inline_payload_json,
-                plugin_trace_json=artifacts.inline_trace_json,
-                payload_uri=artifacts.payload_uri,
-                trace_ref=artifacts.trace_ref,
-                async_task_id=task_id,
-                task_phase="async_pending",
+                logical_model=logical_model[:120],
+                provider_id=provider_id,
+                provider_model_id=pm_id,
+                provider_key_id=provider_key_id,
+                provider_name=provider_name[:100],
+                provider_key_label=key_label[:80],
+                protocol_preset=str(exec_cfg.get("protocol_preset") or "")[:64],
+                upstream_task_id=upstream_task_id[:200],
+                upstream_poll_method=poll_method[:12],
+                upstream_poll_url=poll_url_resolved[:600],
+                upstream_poll_headers_json=json.dumps(poll_cfg.get("headers") or {}, ensure_ascii=False),
+                upstream_poll_body_json=poll_body_json,
+                upstream_cancel_method=cancel_method[:12],
+                upstream_cancel_url=cancel_url_resolved[:600],
+                upstream_content_url=content_url_resolved[:600],
+                status=initial_status,
+                upstream_status=(extracted.get("raw_status") or initial_status)[:64],
+                progress=int(extracted.get("progress") or 0),
+                billing_status="reserved" if reserve_cny > 0.0 else "unbilled",
+                reserved_cny=reserve_cny,
+                final_cost_cny=0.0,
+                billing_breakdown_json="{}",
+                request_snapshot_json=json.dumps(snapshot_obj, ensure_ascii=False),
+                result_payload_json=json.dumps(submit_resp_json, ensure_ascii=False),
+                error_message="",
+                poll_attempts=0,
+                last_polled_at=None,
+                next_poll_at=now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC),
+                expires_at=now + timedelta(seconds=task_ttl_sec),
             )
-        )
-        await db.commit()
-        await db.refresh(gw_task)
-        circuit_breakers.record_success(bk)
+            db.add(gw_task)
+
+            prompt_preview = replay_capture.sanitize_text(str(req_dump.get("prompt") or ""))[:220]
+            audit_tags = list(ctx.tags)
+            for t in ("videos", "async_task"):
+                if t not in audit_tags:
+                    audit_tags.append(t)
+            trace_snapshot = [t.to_dict() for t in ctx.plugin_trace]
+            trace_snapshot.append(
+                {
+                    "plugin": "async_task_submit",
+                    "priority": 90,
+                    "phase": "post",
+                    "status": "ok",
+                    "detail": f"异步任务已创建 {task_id}（预冻结 ¥{reserve_cny:.6f}）",
+                    "duration_ms": round((time.monotonic() - t0) * 1000, 2),
+                }
+            )
+            submit_ms = max(1, int((time.monotonic() - ctx.started_at) * 1000))
+            artifacts = await log_storage.write_audit_artifacts(
+                request_id=request_id,
+                plugin_trace=trace_snapshot,
+                replay_payload_json=replay_capture.build_snapshot_json(ctx),
+                meta={
+                    "logical_model": logical_model[:120],
+                    "provider_name": provider_name[:100],
+                    "status_code": 202,
+                    "tags": audit_tags,
+                    "department": key_department,
+                    "caller_user": caller_user,
+                    "prompt_preview": prompt_preview,
+                    "async_task_id": task_id,
+                    "task_phase": "async_pending",
+                },
+            )
+            db.add(
+                AuditLog(
+                    request_id=request_id,
+                    key_value=key_masked,
+                    logical_model=logical_model[:120],
+                    provider_name=provider_name[:100],
+                    provider_key_label=key_label[:80],
+                    status_code=202,
+                    tags=",".join(audit_tags)[:255],
+                    ttft_ms=submit_ms,
+                    total_ms=submit_ms,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_cny=0.0,
+                    department=key_department,
+                    caller_user=caller_user,
+                    caller_trace_id=caller_trace_id,
+                    cost_tags=cost_tags,
+                    prompt_preview=prompt_preview,
+                    request_payload_json=artifacts.inline_payload_json,
+                    plugin_trace_json=artifacts.inline_trace_json,
+                    payload_uri=artifacts.payload_uri,
+                    trace_ref=artifacts.trace_ref,
+                    async_task_id=task_id,
+                    task_phase="async_pending",
+                )
+            )
+            await db.commit()
+            reserved_active = False
+            await db.refresh(gw_task)
+            circuit_breakers.record_success(bk)
+        except BaseException:
+            if reserved_active:
+                reserved_active = False
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                await _shielded_refund_app_reserve(app_key_id, reserve_cny)
+            raise
 
         # If upstream already returned a terminal status directly on submit, settle immediately
         if extracted.get("status") in TERMINAL_TASK_STATUSES:
@@ -990,7 +1059,7 @@ async def poll_gateway_task(
     ):
         return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
 
-    provider = await db.get(Provider, task.provider_id)
+    provider = await db.get(Provider, task.provider_id) if task.provider_id is not None else None
     if provider is None:
         await settle_gateway_task_once(db, task, "failed", {}, error_msg="关联供应商已被删除")
         return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
@@ -1040,11 +1109,14 @@ async def poll_gateway_task(
                 req_kwargs["json"] = poll_body
             resp = await get_http_client().request(poll_method, poll_url, **req_kwargs)
             if resp.status_code >= 500 or resp.status_code == 429:
-                task.poll_attempts = int(task.poll_attempts or 0) + 1
-                task.last_polled_at = now
-                task.next_poll_at = now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC)
-                task.updated_at = now
-                await db.commit()
+                await _update_nonterminal_task_poll(
+                    db,
+                    task,
+                    poll_attempts=func.coalesce(GatewayTask.poll_attempts, 0) + 1,
+                    last_polled_at=now,
+                    next_poll_at=now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC),
+                    updated_at=now,
+                )
                 return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
             if resp.status_code >= 400:
                 err_txt = resp.text[:300]
@@ -1061,28 +1133,25 @@ async def poll_gateway_task(
                     "failed",
                     err_obj if isinstance(err_obj, dict) else {},
                     error_msg=f"上游轮询返回 HTTP {resp.status_code}: {err_txt}",
+                    increment_poll=True,
                 )
                 return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
             parsed = resp.json()
             upstream_json = parsed if isinstance(parsed, dict) else {"raw": parsed}
         except (httpx.HTTPError, ValueError) as exc:
-            task.poll_attempts = int(task.poll_attempts or 0) + 1
-            task.last_polled_at = now
-            task.next_poll_at = now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC)
-            task.updated_at = now
-            await db.commit()
+            await _update_nonterminal_task_poll(
+                db,
+                task,
+                poll_attempts=func.coalesce(GatewayTask.poll_attempts, 0) + 1,
+                last_polled_at=now,
+                next_poll_at=now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC),
+                updated_at=now,
+            )
             logger.warning("[OmniGate AsyncTask] Transient poll error for %s: %s", task_id, exc)
             return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
 
     extracted = extract_async_fields(upstream_json, exec_cfg, request_json=req_body)
     canonical_status = extracted.get("status") or "running"
-
-    task.poll_attempts = int(task.poll_attempts or 0) + 1
-    task.last_polled_at = now
-    task.upstream_status = (extracted.get("raw_status") or canonical_status)[:64]
-    task.progress = int(extracted.get("progress") or task.progress or 0)
-    task.result_payload_json = json.dumps(upstream_json, ensure_ascii=False)
-    task.updated_at = now
 
     if canonical_status in TERMINAL_TASK_STATUSES:
         await settle_gateway_task_once(
@@ -1091,12 +1160,21 @@ async def poll_gateway_task(
             canonical_status,
             upstream_json,
             error_msg=extracted.get("error_message") or "",
+            increment_poll=True,
         )
     else:
-        task.status = canonical_status
-        task.next_poll_at = now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC)
-        await db.commit()
-        await db.refresh(task)
+        await _update_nonterminal_task_poll(
+            db,
+            task,
+            poll_attempts=func.coalesce(GatewayTask.poll_attempts, 0) + 1,
+            last_polled_at=now,
+            upstream_status=(extracted.get("raw_status") or canonical_status)[:64],
+            progress=int(extracted.get("progress") or task.progress or 0),
+            result_payload_json=json.dumps(upstream_json, ensure_ascii=False),
+            status=canonical_status,
+            next_poll_at=now + timedelta(seconds=_ACTIVE_CLIENT_RECONCILE_DEFER_SEC),
+            updated_at=now,
+        )
 
     return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
 
@@ -1127,7 +1205,7 @@ async def cancel_gateway_task(
         return format_gateway_task_response(task, exec_cfg=exec_cfg, force_normalized=is_admin)
 
     cancel_url = (task.upstream_cancel_url or "").strip()
-    if cancel_url:
+    if cancel_url and task.provider_id is not None:
         provider = await db.get(Provider, task.provider_id)
         if provider is not None and not provider_registry.get(provider.adapter_type).is_mock_mode(provider):
             try:

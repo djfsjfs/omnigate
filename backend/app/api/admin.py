@@ -1293,6 +1293,41 @@ async def delete_provider(
     if p is None:
         raise HTTPException(status_code=404, detail="供应商不存在")
     pname = p.name
+
+    # B-02: Settle & refund all unsettled async GatewayTasks for this provider BEFORE deleting it,
+    # preventing VirtualKey.reserved_cny from leaking permanently via cascade deletion.
+    from app.core.task_service import settle_gateway_task_once
+    from app.db.models import GatewayTask
+
+    unsettled_tasks = (
+        await db.execute(
+            select(GatewayTask).where(
+                GatewayTask.provider_id == provider_id,
+                GatewayTask.finished_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    for t_row in unsettled_tasks:
+        await settle_gateway_task_once(
+            db,
+            t_row,
+            "failed",
+            {},
+            error_msg=f"关联供应商「{pname}」已被删除，任务终止并退还预冻结额度",
+        )
+    # Detach provider_id on historical rows so FK never cascade-deletes settled task history.
+    # Wrap in a savepoint for legacy SQLite DBs whose gateway_tasks.provider_id may still be NOT NULL.
+    try:
+        async with db.begin_nested():
+            await db.execute(
+                update(GatewayTask)
+                .where(GatewayTask.provider_id == provider_id)
+                .values(provider_id=None)
+                .execution_options(synchronize_session=False)
+            )
+    except Exception:
+        pass
+
     await db.delete(p)
     await db.commit()
     circuit_breakers.remove_prefix(f"{pname}::")
@@ -5015,6 +5050,7 @@ class ExternalPluginSourceRequest(BaseModel):
     code: str
 
 
+# Backward-compatible export of explicitly prohibited modules (enforcement uses strict allowlist in plugin_loader)
 _FORBIDDEN_PLUGIN_IMPORTS = {
     "os",
     "subprocess",
@@ -5046,90 +5082,23 @@ _FORBIDDEN_PLUGIN_IMPORTS = {
     "runpy",
     "code",
     "importlib_metadata",
-}
-_FORBIDDEN_PLUGIN_CALLS = {
-    "eval",
-    "exec",
-    "compile",
-    "__import__",
-    "open",
-    "breakpoint",
-    "globals",
-    "locals",
-    "vars",
-    "getattr",
-    "setattr",
-    "delattr",
-}
-_FORBIDDEN_PLUGIN_ATTRS = {
-    "__subclasses__",
-    "__builtins__",
-    "__globals__",
-    "__code__",
-    "__import__",
-    "__loader__",
-    "__spec__",
-    "__bases__",
-    "__mro__",
-    "__dict__",
-}
-
-
-_ALLOWED_EXTERNAL_APP_MODULES = {
-    "app.core.plugin_engine",
-    "app.core.errors",
-    "app.core.billing_rules",
-    "app.core.protocol_plugins",
+    "asyncio",
+    "nt",
+    "posix",
+    "_io",
+    "linecache",
+    "platform",
 }
 
 
 def _validate_external_plugin_ast(code: str, filename: str) -> None:
-    """Static AST security guard for Plugin IDE preventing arbitrary OS/filesystem/network/sandbox escape."""
-    try:
-        tree = ast.parse(code, filename=filename, mode="exec")
-    except SyntaxError as exc:
-        raise HTTPException(status_code=400, detail=f"Python 语法检查未通过（第 {exc.lineno} 行）：{exc.msg}") from exc
+    """Static AST security guard for Plugin IDE delegating to shared strict allowlist validator."""
+    from app.core.plugin_loader import validate_external_plugin_ast
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                mod_name = (alias.name or "").strip()
-                root_mod = mod_name.split(".", 1)[0]
-                if root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"安全策略拦截：外部插件禁止导入高危模块「{mod_name}」",
-                    )
-                if root_mod == "app" and mod_name not in _ALLOWED_EXTERNAL_APP_MODULES:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"安全策略拦截：外部插件仅允许导入 app.core.plugin_engine / app.core.errors / app.core.billing_rules，禁止访问「{mod_name}」",
-                    )
-        elif isinstance(node, ast.ImportFrom):
-            mod_name = (node.module or "").strip()
-            root_mod = mod_name.split(".", 1)[0]
-            if node.level > 0 or root_mod in _FORBIDDEN_PLUGIN_IMPORTS:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"安全策略拦截：外部插件禁止从「{mod_name or '.'}」导入模块",
-                )
-            if root_mod == "app" and mod_name not in _ALLOWED_EXTERNAL_APP_MODULES:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"安全策略拦截：外部插件仅允许从 app.core.plugin_engine / app.core.errors / app.core.billing_rules 导入，禁止访问「{mod_name}」",
-                )
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PLUGIN_CALLS:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"安全策略拦截：外部插件禁止调用高危内置函数「{node.func.id}()」",
-                )
-        elif isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_PLUGIN_ATTRS:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"安全策略拦截：外部插件禁止访问受限反射属性「{node.attr}」",
-                )
+    try:
+        validate_external_plugin_ast(code, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/plugins/external-files", dependencies=[Depends(require_super_admin)])

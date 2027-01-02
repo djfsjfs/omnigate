@@ -27,13 +27,16 @@ from app.db.models import (
 DATAPLANE_CONTRACT_VERSION = "1.0.0"
 
 # Canonical Redis coordination contract shared between Phase 1 (Python) and Phase 2 (Go Data Plane).
+# Patterns match RedisClusterBackend._k() verbatim (`omnigate:cluster:{<name>}:<kind>`).
 REDIS_COORDINATION_CONTRACT: dict[str, Any] = {
     "pubsub_channel": "omnigate:cluster:events",
     "rate_limit_key_pattern": "omnigate:rl:{<tenant_tag>}:<rpm|tpm>:<bucket>",
     "rate_limit_noop_pattern": "omnigate:rl:{<tenant_tag>}:_noop_<rpm|tpm>",
-    "concurrency_key_pattern": "omnigate:conc:app:<app_id>",
-    "budget_inflight_key_pattern": "omnigate:budget:inflight:<scope>",
-    "jwt_revoked_flag_pattern": "jwt_revoked:<jti>",
+    "concurrency_key_pattern": "omnigate:cluster:{app:<app_id>}:conc",
+    "budget_inflight_zset_pattern": "omnigate:cluster:{<scope>}:budz",
+    "budget_inflight_hash_pattern": "omnigate:cluster:{<scope>}:budh",
+    "budget_inflight_scale": 1_000_000,
+    "jwt_revoked_flag_pattern": "omnigate:cluster:{jwt_revoked:<jti>}:flag",
     "reload_topics": [
         "plugins",
         "external_plugins",

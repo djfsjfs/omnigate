@@ -1704,10 +1704,16 @@ onMounted(() => {
                       <span v-if="a.review_note"> · 意见：{{ a.review_note }}</span>
                     </div>
                   </div>
-                  <div v-if="canReviewApprovals && a.status === 'pending'" class="flex items-center gap-1.5 shrink-0">
+                  <div v-if="a.status === 'pending' && (a.can_review_this ?? canReviewApprovals)" class="flex items-center gap-1.5 shrink-0">
                     <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="reviewApproval(a, 'approve')" class="og-badge-success px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">批准并生效</button>
                     <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="startRejectApproval(a)" class="og-badge-danger px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">驳回</button>
                   </div>
+                  <span
+                    v-else-if="a.status === 'pending' && canReviewApprovals && a.can_review_this === false"
+                    class="og-surface border og-muted px-2.5 py-1 rounded-lg text-[11px] shrink-0"
+                  >
+                    {{ a.cannot_review_reason || '待他人审批' }}
+                  </span>
                 </div>
                 <form
                   v-if="rejectingApprovalId === a.id"

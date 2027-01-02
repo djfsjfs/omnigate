@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+import builtins as _py_builtins
 import importlib.util
 import inspect
 import sys
@@ -12,6 +14,149 @@ from app.core.plugin_engine import BasePlugin, plugin_manager
 from app.core.protocol_plugins import BaseInboundProtocolPlugin, inbound_protocol_registry
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+# Strict allowlists for external plugins (B-01: prevent blocklist gaps & alias bypasses)
+ALLOWED_EXTERNAL_STDLIB_MODULES: frozenset[str] = frozenset(
+    {
+        "__future__",
+        "typing",
+        "re",
+        "json",
+        "math",
+        "time",
+        "datetime",
+        "hashlib",
+        "hmac",
+        "base64",
+        "dataclasses",
+        "collections",
+        "functools",
+        "itertools",
+        "decimal",
+        "statistics",
+        "string",
+        "enum",
+        "copy",
+        "unicodedata",
+        "bisect",
+        "heapq",
+        "uuid",
+    }
+)
+ALLOWED_EXTERNAL_APP_MODULES: frozenset[str] = frozenset(
+    {
+        "app.core.plugin_engine",
+        "app.core.errors",
+        "app.core.billing_rules",
+        "app.core.protocol_plugins",
+    }
+)
+FORBIDDEN_PLUGIN_NAMES: frozenset[str] = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "input",
+        "dir",
+        "help",
+        "memoryview",
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "__build_class__",
+    }
+)
+_ALLOWED_PLUGIN_DUNDER_NAMES: frozenset[str] = frozenset({"__name__", "__doc__", "__annotations__"})
+_ALLOWED_PLUGIN_DUNDER_ATTRS: frozenset[str] = frozenset({"__init__", "__str__", "__repr__", "__len__"})
+
+
+def _is_allowed_import(mod_name: str) -> bool:
+    clean = (mod_name or "").strip()
+    if not clean:
+        return False
+    if clean in ALLOWED_EXTERNAL_APP_MODULES:
+        return True
+    root = clean.split(".", 1)[0]
+    if root == "app":
+        return clean in ALLOWED_EXTERNAL_APP_MODULES
+    return root in ALLOWED_EXTERNAL_STDLIB_MODULES
+
+
+def validate_external_plugin_ast(code: str, filename: str) -> None:
+    """Strict allowlist AST security guard shared by Plugin IDE API and runtime loader."""
+    try:
+        tree = ast.parse(code, filename=filename, mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Python 语法检查未通过（第 {exc.lineno} 行）：{exc.msg}") from exc
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_name = (alias.name or "").strip()
+                if not _is_allowed_import(mod_name):
+                    raise ValueError(
+                        f"安全策略拦截：外部插件禁止导入未在白名单中的模块「{mod_name}」"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = (node.module or "").strip()
+            if node.level > 0 or not _is_allowed_import(mod_name):
+                raise ValueError(
+                    f"安全策略拦截：外部插件禁止从「{mod_name or '.'}」导入模块"
+                )
+            for alias in node.names:
+                if (alias.name or "").strip() == "*":
+                    raise ValueError(f"安全策略拦截：外部插件禁止通配符导入「from {mod_name} import *」")
+                if (alias.name or "").strip() in FORBIDDEN_PLUGIN_NAMES:
+                    raise ValueError(f"安全策略拦截：外部插件禁止导入受限符号「{alias.name}」")
+        elif isinstance(node, ast.Name):
+            name_id = node.id
+            if name_id in FORBIDDEN_PLUGIN_NAMES:
+                raise ValueError(
+                    f"安全策略拦截：外部插件禁止引用高危内置函数或符号「{name_id}」"
+                )
+            if name_id.startswith("__") and name_id not in _ALLOWED_PLUGIN_DUNDER_NAMES:
+                raise ValueError(
+                    f"安全策略拦截：外部插件禁止引用受限双下划线标识符「{name_id}」"
+                )
+        elif isinstance(node, ast.Attribute):
+            attr = node.attr
+            if attr in FORBIDDEN_PLUGIN_NAMES:
+                raise ValueError(
+                    f"安全策略拦截：外部插件禁止访问高危属性「{attr}」"
+                )
+            if attr.startswith("__") and attr not in _ALLOWED_PLUGIN_DUNDER_ATTRS:
+                raise ValueError(
+                    f"安全策略拦截：外部插件禁止访问受限反射属性「{attr}」"
+                )
+
+
+def _build_restricted_plugin_builtins() -> dict[str, Any]:
+    """Restricted __builtins__ namespace enforced at runtime during exec_module."""
+    safe_builtins: dict[str, Any] = {}
+    for key, val in vars(_py_builtins).items():
+        if key in FORBIDDEN_PLUGIN_NAMES and key != "__build_class__":
+            continue
+        safe_builtins[key] = val
+
+    orig_import = _py_builtins.__import__
+
+    def _safe_import(name: str, globals=None, locals=None, fromlist=(), level: int = 0):
+        if level != 0 or not _is_allowed_import(name):
+            raise ImportError(f"安全策略拦截：外部插件运行时禁止导入模块「{name}」")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    safe_builtins["__import__"] = _safe_import
+    safe_builtins["__build_class__"] = _py_builtins.__build_class__
+    return safe_builtins
 
 
 def resolve_plugins_dir(custom_dir: str | Path | None = None) -> Path:
@@ -58,12 +203,15 @@ def load_external_plugins(custom_dir: str | Path | None = None) -> dict[str, Any
             continue
         mod_name = f"omnigate_ext.{py_file.stem}"
         try:
+            source_code = py_file.read_text(encoding="utf-8")
+            validate_external_plugin_ast(source_code, py_file.name)
             sys.modules.pop(mod_name, None)
             spec = importlib.util.spec_from_file_location(mod_name, py_file)
             if spec is None or spec.loader is None:
                 errors.append({"file": py_file.name, "error": "无法创建模块加载器"})
                 continue
             module = importlib.util.module_from_spec(spec)
+            module.__dict__["__builtins__"] = _build_restricted_plugin_builtins()
             sys.modules[mod_name] = module
             before_billing_names = {p["name"] for p in billing_rule_registry.list_plugins()}
             before_proto_names = {p["name"] for p in inbound_protocol_registry.list_protocols()}

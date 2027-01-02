@@ -505,6 +505,8 @@ def _default_extractors_for_mode(billing_mode: str) -> dict[str, list[Any]]:
             "input_audio_tokens": ["ws.input_audio_tokens|int", 0],
             "output_audio_tokens": ["ws.output_audio_tokens|int", 0],
             "cached_tokens": ["ws.cached_tokens|int", "ctx.cached_tokens|int", 0],
+            "cached_text_tokens": ["ws.cached_text_tokens|int", 0],
+            "cached_audio_tokens": ["ws.cached_audio_tokens|int", 0],
             "duration_sec": ["ws.duration_sec|float", "ctx.duration_sec|float", 0.0],
             "audio_in_sec": ["ws.audio_in_sec|float", 0.0],
             "audio_out_sec": ["ws.audio_out_sec|float", 0.0],
@@ -862,6 +864,8 @@ class RealtimeWebSocketBillingPlugin(BaseBillingRulePlugin):
         in_audio = max(0.0, _num(metrics.get("input_audio_tokens", 0)))
         out_audio = max(0.0, _num(metrics.get("output_audio_tokens", 0)))
         cached = max(0.0, _num(metrics.get("cached_tokens", 0)))
+        explicit_cached_text = max(0.0, _num(metrics.get("cached_text_tokens", 0)))
+        explicit_cached_audio = max(0.0, _num(metrics.get("cached_audio_tokens", 0)))
         duration_sec = max(0.0, _num(metrics.get("duration_sec", 0.0)))
 
         p_tin = max(0.0, _num(config.get("price_text_in_per_1m", model_prices.get("price_in_per_1m", 0.0))))
@@ -869,7 +873,19 @@ class RealtimeWebSocketBillingPlugin(BaseBillingRulePlugin):
         p_ain = max(0.0, _num(config.get("price_audio_in_per_1m", p_tin)))
         p_aout = max(0.0, _num(config.get("price_audio_out_per_1m", p_tout)))
         p_cache = max(0.0, _num(config.get("price_cache_hit_per_1m", model_prices.get("price_cache_hit_per_1m", 0.0))))
+        p_audio_cache = max(0.0, _num(config.get("price_audio_cache_hit_per_1m", p_cache)))
         p_min = max(0.0, _num(config.get("price_per_minute", 0.0)))
+
+        # B-07: Split cached tokens cleanly across text & audio inputs so cached audio is never double-billed
+        if explicit_cached_text > 0.0 or explicit_cached_audio > 0.0:
+            cached_text = min(explicit_cached_text, in_text)
+            cached_audio = min(explicit_cached_audio, in_audio)
+        else:
+            total_cached = min(cached, in_text + in_audio)
+            cached_text = min(total_cached, in_text)
+            cached_audio = min(max(0.0, total_cached - cached_text), in_audio)
+        billable_text_in = max(0.0, in_text - cached_text)
+        billable_audio_in = max(0.0, in_audio - cached_audio)
 
         formula = str(config.get("formula") or "").strip()
         if formula:
@@ -877,22 +893,27 @@ class RealtimeWebSocketBillingPlugin(BaseBillingRulePlugin):
                 **model_prices,
                 **config,
                 **metrics,
+                "cached_text_tokens": cached_text,
+                "cached_audio_tokens": cached_audio,
+                "billable_text_in_tokens": billable_text_in,
+                "billable_audio_in_tokens": billable_audio_in,
                 "price_text_in_per_1m": p_tin,
                 "price_text_out_per_1m": p_tout,
                 "price_audio_in_per_1m": p_ain,
                 "price_audio_out_per_1m": p_aout,
                 "price_cache_hit_per_1m": p_cache,
+                "price_audio_cache_hit_per_1m": p_audio_cache,
                 "price_per_minute": p_min,
             }
             base = eval_billing_formula(formula, variables)
             formula_used = formula
         else:
-            billable_text_in = max(0.0, in_text - cached)
             base = (
                 (billable_text_in / 1_000_000.0) * p_tin
-                + (cached / 1_000_000.0) * p_cache
+                + (cached_text / 1_000_000.0) * p_cache
                 + (out_text / 1_000_000.0) * p_tout
-                + (in_audio / 1_000_000.0) * p_ain
+                + (billable_audio_in / 1_000_000.0) * p_ain
+                + (cached_audio / 1_000_000.0) * p_audio_cache
                 + (out_audio / 1_000_000.0) * p_aout
                 + (duration_sec / 60.0) * p_min
             )

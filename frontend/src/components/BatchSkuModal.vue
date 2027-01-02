@@ -229,6 +229,10 @@ async function submitBatchSku() {
 function handleBackdropClose() {
   if (!submitting.value) emit('close')
 }
+
+defineExpose({
+  requestClose: handleBackdropClose,
+})
 </script>
 
 <template>

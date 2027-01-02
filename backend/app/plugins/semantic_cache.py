@@ -251,9 +251,18 @@ class SemanticCachePlugin(BasePlugin):
                 if cand_pm.provider is None:
                     continue
                 if allowed_regions:
-                    prov_region = (getattr(cand_pm.provider, "region", "") or "global").strip().lower()
-                    if prov_region not in allowed_regions:
+                    prov_region = (getattr(cand_pm.provider, "region_tag", "") or "").strip().lower()
+                    if not prov_region or prov_region not in allowed_regions:
                         continue
+                # Respect model-level stop_on_free_exhausted (fields live on ProviderModel, not ProviderApiKey)
+                if (
+                    not bool(getattr(cand_pm, "is_always_free", False))
+                    and bool(getattr(cand_pm, "stop_on_free_exhausted", False))
+                    and int(getattr(cand_pm, "free_quota_tokens", 0) or 0) > 0
+                    and int(getattr(cand_pm, "used_free_tokens", 0) or 0)
+                    >= int(getattr(cand_pm, "free_quota_tokens", 0) or 0)
+                ):
+                    continue
                 pm = cand_pm
                 break
 
@@ -276,37 +285,8 @@ class SemanticCachePlugin(BasePlugin):
             if not bound_ready:
                 if getattr(pm, "bound_key_id", None) and not bool(getattr(pm, "fallback_to_backup_keys", True)):
                     return [], 0.0
-                key_rec = None
-                for k in (prov.api_keys or []):
-                    if not k.enabled or not decrypt_secret(k.api_key).strip():
-                        continue
-                    if (
-                        bool(getattr(pm, "stop_on_free_exhausted", False))
-                        and int(getattr(k, "free_quota_tokens", 0) or 0) > 0
-                        and int(getattr(k, "used_free_tokens", 0) or 0) >= int(getattr(k, "free_quota_tokens", 0) or 0)
-                    ):
-                        continue
-                    key_rec = k
-                    break
-            elif (
-                bool(getattr(pm, "stop_on_free_exhausted", False))
-                and int(getattr(key_rec, "free_quota_tokens", 0) or 0) > 0
-                and int(getattr(key_rec, "used_free_tokens", 0) or 0) >= int(getattr(key_rec, "free_quota_tokens", 0) or 0)
-            ):
-                if not bool(getattr(pm, "fallback_to_backup_keys", True)):
-                    return [], 0.0
                 key_rec = next(
-                    (
-                        k
-                        for k in (prov.api_keys or [])
-                        if k.id != key_rec.id
-                        and k.enabled
-                        and decrypt_secret(k.api_key).strip()
-                        and not (
-                            int(getattr(k, "free_quota_tokens", 0) or 0) > 0
-                            and int(getattr(k, "used_free_tokens", 0) or 0) >= int(getattr(k, "free_quota_tokens", 0) or 0)
-                        )
-                    ),
+                    (k for k in (prov.api_keys or []) if k.enabled and decrypt_secret(k.api_key).strip()),
                     None,
                 )
             api_secret = decrypt_secret(key_rec.api_key).strip() if key_rec else ""

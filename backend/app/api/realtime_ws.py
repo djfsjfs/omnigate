@@ -24,7 +24,7 @@ from app.core.pricing import calculate_model_cost
 from app.core.providers import provider_registry
 from app.core.security import extract_client_ip, mask_app_key, validate_upstream_base_url_async
 from app.db.database import AsyncSessionLocal
-from app.db.models import AuditLog, ProviderModel, VirtualKey
+from app.db.models import AuditLog, DepartmentBudget, EndUserQuota, ProviderModel, VirtualKey
 from app.plugins import auth_quota_plugin
 from app.plugins.end_user_quota import deduct_end_user_quota
 
@@ -153,6 +153,8 @@ class _RealtimeSessionMeter:
     delta_input_audio_tokens: int = 0
     delta_output_audio_tokens: int = 0
     delta_cached_tokens: int = 0
+    delta_cached_text_tokens: int = 0
+    delta_cached_audio_tokens: int = 0
     delta_audio_in_bytes: int = 0
     delta_audio_out_bytes: int = 0
 
@@ -194,10 +196,15 @@ class _RealtimeSessionMeter:
             return
         in_details = usage.get("input_token_details") or {}
         out_details = usage.get("output_token_details") or {}
+        cached_details = in_details.get("cached_tokens_details") or {}
 
         in_text = int(in_details.get("text_tokens") or 0)
         in_audio = int(in_details.get("audio_tokens") or 0)
         cached = int(in_details.get("cached_tokens") or 0)
+        cached_text = int(cached_details.get("text_tokens") or 0) if isinstance(cached_details, dict) else 0
+        cached_audio = int(cached_details.get("audio_tokens") or 0) if isinstance(cached_details, dict) else 0
+        if cached == 0 and (cached_text > 0 or cached_audio > 0):
+            cached = cached_text + cached_audio
         out_text = int(out_details.get("text_tokens") or 0)
         out_audio = int(out_details.get("audio_tokens") or 0)
 
@@ -216,6 +223,8 @@ class _RealtimeSessionMeter:
         self.delta_input_text_tokens += max(0, in_text)
         self.delta_input_audio_tokens += max(0, in_audio)
         self.delta_cached_tokens += max(0, cached)
+        self.delta_cached_text_tokens += max(0, cached_text)
+        self.delta_cached_audio_tokens += max(0, cached_audio)
         self.delta_output_text_tokens += max(0, out_text)
         self.delta_output_audio_tokens += max(0, out_audio)
         self.turns_completed += 1
@@ -235,6 +244,8 @@ class _RealtimeSessionMeter:
             "input_audio_tokens": self.delta_input_audio_tokens,
             "output_audio_tokens": self.delta_output_audio_tokens,
             "cached_tokens": self.delta_cached_tokens,
+            "cached_text_tokens": self.delta_cached_text_tokens,
+            "cached_audio_tokens": self.delta_cached_audio_tokens,
             "duration_sec": round(dur_sec, 4),
             "audio_in_sec": round(self.delta_audio_in_bytes / 48000.0, 4),
             "audio_out_sec": round(self.delta_audio_out_bytes / 48000.0, 4),
@@ -247,6 +258,8 @@ class _RealtimeSessionMeter:
         self.delta_input_audio_tokens = 0
         self.delta_output_audio_tokens = 0
         self.delta_cached_tokens = 0
+        self.delta_cached_text_tokens = 0
+        self.delta_cached_audio_tokens = 0
         self.delta_audio_in_bytes = 0
         self.delta_audio_out_bytes = 0
         return p_tok, c_tok, cached, ws_delta
@@ -321,9 +334,49 @@ async def _settle_incremental_cost(
                     await deduct_end_user_quota(db, caller_user, delta_cost)
                     await db.commit()
                 if check_budget and key_budget_cny > 0:
-                    fresh_used = await db.scalar(select(VirtualKey.used_cny).where(VirtualKey.id == key_id))
-                    if fresh_used is not None and float(fresh_used) >= key_budget_cny:
-                        budget_exhausted = True
+                    # B-08: Include VirtualKey.reserved_cny so concurrent async tasks cannot cause budget overrun
+                    vk_row = (
+                        await db.execute(
+                            select(VirtualKey.used_cny, VirtualKey.reserved_cny).where(VirtualKey.id == key_id)
+                        )
+                    ).first()
+                    if vk_row is not None:
+                        effective_used = float(vk_row[0] or 0.0) + float(vk_row[1] or 0.0)
+                        if effective_used >= key_budget_cny:
+                            budget_exhausted = True
+                if check_budget and not budget_exhausted and key_department:
+                    dept_row = (
+                        await db.execute(
+                            select(DepartmentBudget.used_cny, DepartmentBudget.budget_cny).where(
+                                DepartmentBudget.department == key_department,
+                                DepartmentBudget.enabled.is_(True),
+                            )
+                        )
+                    ).first()
+                    if dept_row is not None and float(dept_row[1] or 0.0) > 0.0:
+                        if float(dept_row[0] or 0.0) >= float(dept_row[1] or 0.0):
+                            budget_exhausted = True
+                if check_budget and not budget_exhausted and caller_user:
+                    eu_row = (
+                        await db.execute(
+                            select(
+                                EndUserQuota.used_daily_cny,
+                                EndUserQuota.daily_budget_cny,
+                                EndUserQuota.used_monthly_cny,
+                                EndUserQuota.monthly_budget_cny,
+                            ).where(
+                                EndUserQuota.user_id == caller_user,
+                                EndUserQuota.enabled.is_(True),
+                            )
+                        )
+                    ).first()
+                    if eu_row is not None:
+                        d_cap = float(eu_row[1] or 0.0)
+                        m_cap = float(eu_row[3] or 0.0)
+                        if (d_cap > 0.0 and float(eu_row[0] or 0.0) >= d_cap) or (
+                            m_cap > 0.0 and float(eu_row[2] or 0.0) >= m_cap
+                        ):
+                            budget_exhausted = True
         return delta_cost, budget_exhausted
 
 
@@ -1044,8 +1097,31 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
                 )
             except Exception as exc:
                 logger.warning("[Realtime WS] audit write failed req=%s: %s", ctx.request_id, exc)
+            # B-08: Populate final session metrics on ctx and run post-response governance plugins
+            # (rate_limit TPM reconciliation, cost_anomaly_guard spend burst tracking, agent_loop_guard)
+            try:
+                ctx.prompt_tokens = meter.total_input_text_tokens + meter.total_input_audio_tokens
+                ctx.completion_tokens = meter.total_output_text_tokens + meter.total_output_audio_tokens
+                ctx.cost_cny = meter.total_cost_cny
+                ctx.status_code = final_status_code
+                ctx.total_ms = max(1, int((time.monotonic() - meter.started_at) * 1000))
+                async with AsyncSessionLocal() as post_db:
+                    ctx.db = post_db
+                    for item in plugin_manager.resolve_active(ctx.api_key):
+                        if item.plugin.name in {"rate_limit", "cost_anomaly_guard", "agent_loop_guard"}:
+                            try:
+                                await item.plugin.after_response(ctx, item.config)
+                            except Exception as p_exc:
+                                logger.warning(
+                                    "[Realtime WS] post-plugin %s failed req=%s: %s",
+                                    item.plugin.name,
+                                    ctx.request_id,
+                                    p_exc,
+                                )
+            except Exception as exc:
+                logger.warning("[Realtime WS] post-plugin hook batch failed req=%s: %s", ctx.request_id, exc)
             finally:
-                auth_quota_plugin.release_for_ctx(ctx)
+                await auth_quota_plugin._release_reservation_async(ctx)
 
         fin_task = gateway_kernel.track_task(_finalize_ws_session())
         try:

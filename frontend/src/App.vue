@@ -908,6 +908,9 @@ function appExpiryBadge(iso?: string | null): { text: string; cls: string } | nu
 }
 
 // Server-side Paginated & Multi-Filter Audit Logs (UE-06)
+// F-01: Declare logFilter & logsSubTab BEFORE initialLogQuery and immediate syncBrowserHash watcher (no TDZ crash on #logs reload)
+const logFilter = ref('all')
+const logsSubTab = ref<'requests' | 'async_tasks'>('requests')
 const initialLogQuery = initialRoute.tab === 'logs' ? initialRoute.query : new URLSearchParams()
 const logStatusFilter = ref<'all' | 'ok' | 'error'>(
   initialLogQuery.get('status') === 'ok' || initialLogQuery.get('status') === 'error'
@@ -962,6 +965,7 @@ function handleAuditDrawerFilter(payload: { kind: 'model' | 'tag' | 'plugin' | '
   } else {
     logSearchQuery.value = payload.value
   }
+  logsSubTab.value = 'requests'
   activeTab.value = 'logs'
   fetchPaginatedLogs(true)
 }
@@ -1228,6 +1232,7 @@ function jumpToLogsByQuery(query: string, tag = 'all') {
   logModelFilter.value = ''
   logPluginFilter.value = ''
   logHoursFilter.value = 0
+  logsSubTab.value = 'requests'
   activeTab.value = 'logs'
   fetchPaginatedLogs(true)
   showToast(query ? `已筛选「${query}」的调用审计日志` : '已跳转至审计日志', 'info')
@@ -1312,7 +1317,7 @@ function handleHashChange() {
       })
     return
   }
-  const { tab, sub } = parseHashRoute()
+  const { tab, sub, query } = parseHashRoute()
   if (tab !== activeTab.value) activeTab.value = tab
   if (tab === 'models') {
     modelPageMode.value = 'list'
@@ -1323,12 +1328,24 @@ function handleHashChange() {
   if (tab === 'tester') {
     testerMode.value = sub === 'arena' ? 'arena' : sub === 'eval' ? 'eval' : 'single'
   }
+  if (tab === 'logs') {
+    // F-07: Restore all #logs?... query filters on browser Back/Forward navigation
+    const qStatus = query.get('status')
+    logStatusFilter.value = qStatus === 'ok' || qStatus === 'error' ? qStatus : 'all'
+    logFilter.value = query.get('tag') || 'all'
+    logModelFilter.value = query.get('model') || ''
+    logPluginFilter.value = query.get('plugin') || ''
+    const qHours = Number(query.get('hours'))
+    logHoursFilter.value = [1, 24, 168, 720].includes(qHours) ? qHours : 0
+    logSearchQuery.value = query.get('q') || ''
+    logsSubTab.value = 'requests'
+  }
   if (isAuthenticated.value) {
     ensurePermittedActiveTab()
     if (activeTab.value === 'rbac' && (can('rbac:manage') || can('admin_audit:read'))) {
       loadRbacData().catch(() => {})
     } else if (activeTab.value === 'logs' && can('logs:read')) {
-      fetchPaginatedLogs(false).catch(() => {})
+      fetchPaginatedLogs(true).catch(() => {})
     } else if (activeTab.value === 'overview' && can('overview:read')) {
       fetchOverviewStats().catch(() => {})
     }
@@ -1471,6 +1488,7 @@ function selectMobileNavMenu(m: MenuTreeNode) {
   openSidebarMenu(m)
 }
 const batchImportModalRef = ref<{ requestClose: () => void } | null>(null)
+const batchSkuModalRef = ref<{ requestClose: () => void } | null>(null)
 const configTransferModalRef = ref<{ requestClose: () => void } | null>(null)
 
 function openChangePwdModal() {
@@ -2671,7 +2689,6 @@ const modelsSummary = ref<ModelSummaryItem[]>([])
 
 const keys = ref<VirtualKeyItem[]>([])
 const logs = ref<AuditLogItem[]>([])
-const logFilter = ref('all')
 const selectedAuditLog = ref<AuditLogItem | null>(null)
 const stats = ref<StatsData | null>(null)
 
@@ -3740,6 +3757,10 @@ interface ModelAsyncExecForm {
   content_url: string
   submit_headers_json: string
   poll_body_json: string
+  poll_headers: Record<string, string>
+  cancel_headers: Record<string, string>
+  cancel_body_template: Record<string, unknown> | unknown[] | string | null
+  content_headers: Record<string, string>
   extractors_json: string
   status_map_json: string
 }
@@ -3752,7 +3773,6 @@ const asyncDefaultExtractors = ref<Record<string, string[]>>({})
 const asyncDefaultStatusMap = ref<Record<string, string>>({})
 const billingRulePresets = ref<BillingRulePresetItem[]>([])
 const showBatchSkuModal = ref(false)
-const logsSubTab = ref<'requests' | 'async_tasks'>('requests')
 
 const showAsyncAdvanced = ref(false)
 const asyncSimRunning = ref(false)
@@ -3796,6 +3816,10 @@ function createDefaultAsyncExecForm(): ModelAsyncExecForm {
     content_url: '',
     submit_headers_json: '{}',
     poll_body_json: '',
+    poll_headers: {},
+    cancel_headers: {},
+    cancel_body_template: null,
+    content_headers: {},
     extractors_json: '{}',
     status_map_json: '{}',
   }
@@ -3829,6 +3853,14 @@ function hydrateExecutionConfigToForm(cfg?: ModelExecutionConfig | null): ModelA
       cfg.poll?.body_template !== undefined && cfg.poll?.body_template !== null
         ? JSON.stringify(cfg.poll.body_template, null, 2)
         : '',
+    // F-03: Preserve non-UI lifecycle headers & cancel.body_template across edit/save roundtrips
+    poll_headers: { ...(cfg.poll?.headers || {}) },
+    cancel_headers: { ...(cfg.cancel?.headers || {}) },
+    cancel_body_template:
+      cfg.cancel?.body_template !== undefined && cfg.cancel?.body_template !== null
+        ? JSON.parse(JSON.stringify(cfg.cancel.body_template))
+        : null,
+    content_headers: { ...(cfg.content?.headers || {}) },
     extractors_json:
       cfg.extractors && Object.keys(cfg.extractors).length
         ? JSON.stringify(cfg.extractors, null, 2)
@@ -3908,18 +3940,21 @@ function buildExecutionConfigPayload(
     poll: {
       method: form.poll_method || 'GET',
       url: form.poll_url.trim(),
-      headers: {},
+      headers: { ...(form.poll_headers || {}) },
       body_template: pollBodyTemplate,
     },
     cancel: {
       method: form.cancel_method || 'POST',
       url: form.cancel_url.trim(),
-      headers: {},
+      headers: { ...(form.cancel_headers || {}) },
+      ...(form.cancel_body_template !== null && form.cancel_body_template !== undefined
+        ? { body_template: JSON.parse(JSON.stringify(form.cancel_body_template)) }
+        : {}),
     },
     content: {
       method: form.content_method || 'GET',
       url: form.content_url.trim(),
-      headers: {},
+      headers: { ...(form.content_headers || {}) },
     },
   }
   if (extractors) value.extractors = extractors
@@ -4753,6 +4788,11 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (batchImportProvider.value) {
       if (batchImportModalRef.value) batchImportModalRef.value.requestClose()
       else batchImportProvider.value = null
+      return
+    }
+    if (showBatchSkuModal.value) {
+      if (batchSkuModalRef.value) batchSkuModalRef.value.requestClose()
+      else showBatchSkuModal.value = false
       return
     }
     if (showConfigTransferModal.value) {
@@ -7165,11 +7205,13 @@ const hasOpenOverlay = computed(() =>
       showProviderModal.value ||
       showDryRunModal.value ||
       batchImportProvider.value ||
+      showBatchSkuModal.value ||
       showConfigTransferModal.value ||
       showErrorCatalogModal.value ||
-    showMicrokernelModal.value ||
+      showMicrokernelModal.value ||
       showLogMaintenanceModal.value ||
-      sdkGuideApp.value
+      sdkGuideApp.value ||
+      showMobileNav.value
   )
 )
 
@@ -12185,7 +12227,18 @@ onUnmounted(() => {
               <div
                 v-for="eb in stats.error_breakdown"
                 :key="eb.status_code"
-                @click="can('logs:read') && ((logSearchQuery = ''), (logFilter = 'all'), (logStatusFilter = 'error'), (activeTab = 'logs'), fetchPaginatedLogs(true))"
+                @click="
+                  can('logs:read') &&
+                    ((logSearchQuery = ''),
+                    (logFilter = 'all'),
+                    (logModelFilter = ''),
+                    (logPluginFilter = ''),
+                    (logHoursFilter = 0),
+                    (logStatusFilter = 'error'),
+                    (logsSubTab = 'requests'),
+                    (activeTab = 'logs'),
+                    fetchPaginatedLogs(true))
+                "
                 :class="can('logs:read') ? 'cursor-pointer hover:opacity-85' : ''"
                 class="space-y-1 transition"
               >
@@ -15319,6 +15372,7 @@ onUnmounted(() => {
     <Transition name="og-modal">
       <BatchSkuModal
         v-if="showBatchSkuModal"
+        ref="batchSkuModalRef"
         :visible="showBatchSkuModal"
         :providers="providers"
         :sku-families="skuFamilyTemplates"

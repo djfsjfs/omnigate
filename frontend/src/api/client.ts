@@ -794,7 +794,7 @@ export interface StorageInfoData {
   db_size_bytes: number
   db_size_kb: number
   log_storage?: {
-    relational: { backend: string; ok: boolean }
+    relational: { backend: string; ok: boolean; detail?: string }
     document: StorageTierStatus
     object: StorageTierStatus
     available_backends?: { document: string[]; object: string[] }
@@ -1317,10 +1317,12 @@ export const api = {
       model_name: string
       upstream_model?: string
       context_length?: number
+      max_input_tokens?: number
       max_output_tokens?: number
       price_in_per_1m?: number
       price_out_per_1m?: number
       price_cache_hit_per_1m?: number
+      is_always_free?: boolean
     }[]
   }) => req<{ ok: boolean; created: string[]; skipped: string[] }>('/api/models/batch', { method: 'POST', body: JSON.stringify(body) }),
   getModelsSummary: () => req<ModelSummaryItem[]>('/api/models-summary'),
@@ -1333,6 +1335,8 @@ export const api = {
     department?: string
     owner_email?: string
     max_concurrency?: number
+    rpm_limit?: number
+    tpm_limit?: number
     expires_at?: string | null
     ip_whitelist?: string
     allowed_regions?: string
@@ -1349,6 +1353,8 @@ export const api = {
       department: string
       owner_email: string
       max_concurrency: number
+      rpm_limit: number
+      tpm_limit: number
       expires_at: string | null
       clear_expires_at: boolean
       ip_whitelist: string
@@ -1786,6 +1792,8 @@ export interface ApprovalRequestItem {
   review_note: string
   reviewed_at: string | null
   created_at: string | null
+  can_review_this?: boolean
+  cannot_review_reason?: string
 }
 
 export interface SsoPreset {

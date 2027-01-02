@@ -625,7 +625,32 @@ async def list_approvals(
         stmt = stmt.where(ApprovalRequest.status == status)
     rows = (await db.execute(stmt.limit(200))).scalars().all()
     pending_count = sum(1 for r in rows if r.status == "pending")
-    return {"items": [_serialize_approval(r) for r in rows], "pending_count": pending_count, "can_review": can_review}
+    items = []
+    for r in rows:
+        item = _serialize_approval(r)
+        # F-09: Expose exact per-ticket review eligibility matching review_approval_request() enforcement
+        if r.status != "pending":
+            item["can_review_this"] = False
+            item["cannot_review_reason"] = ""
+        elif principal.is_super_admin:
+            item["can_review_this"] = True
+            item["cannot_review_reason"] = ""
+        else:
+            needed_perm = "apps:grant" if r.request_type == "model_grant" else "apps:write"
+            if principal.data_scope != "all":
+                item["can_review_this"] = False
+                item["cannot_review_reason"] = "仅全局数据视野管理员可审批"
+            elif r.applicant_username == principal.username:
+                item["can_review_this"] = False
+                item["cannot_review_reason"] = "待他人审批（安全策略禁止自批）"
+            elif not principal.has_perm(needed_perm):
+                item["can_review_this"] = False
+                item["cannot_review_reason"] = f"缺少 {needed_perm} 权限"
+            else:
+                item["can_review_this"] = True
+                item["cannot_review_reason"] = ""
+        items.append(item)
+    return {"items": items, "pending_count": pending_count, "can_review": can_review}
 
 
 @enterprise_router.post("/approvals")

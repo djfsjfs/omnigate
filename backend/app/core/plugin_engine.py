@@ -606,22 +606,33 @@ class PluginManager:
         if ctx._after_response_dispatched:
             return
         ctx._after_response_dispatched = True
-        # Ordering guarantees:
-        # 0: rate_limit/cache/output_guard (produce tags/cache/reconcile TPM)
-        # 1: billing_audit (computes ctx.cost_cny & commits DB used_cny + AuditLog)
-        # 2: cost_anomaly_guard (reads real ctx.cost_cny to detect spend bursts)
-        # 3: auth_quota (releases concurrency slot & inflight budget AFTER DB commit)
-        def _post_order(item: ResolvedPlugin) -> tuple[int, int]:
+        # Ordering guarantees (respecting Stage 6 billing_telemetry relative priorities):
+        # 0: Stages 1~5 post hooks (rate_limit/cache/output_guard) — produce tags/cache/reconcile TPM
+        # 1: Stage 6 (billing_telemetry) plugins with priority < billing_audit.priority
+        # 2: billing_audit — computes ctx.cost_cny & ctx.total_ms and commits DB used_cny + AuditLog
+        # 3: Stage 6 (billing_telemetry) plugins with priority >= billing_audit.priority (observe real cost_cny!)
+        # 4: cost_anomaly_guard / agent_loop_guard — detect spend bursts / agent loops using real cost_cny
+        # 5: auth_quota — releases concurrency slot & inflight budget AFTER all DB commits & post hooks
+        active_items = self.resolve_active(ctx.api_key)
+        billing_audit_prio = next(
+            (i.priority for i in active_items if i.plugin.name == "billing_audit"),
+            90,
+        )
+
+        def _post_order(item: ResolvedPlugin) -> tuple[int, int, int, str]:
             n = item.plugin.name
             if n == "auth_quota":
-                return (3, -item.priority)
+                return (5, item.stage_order, -item.priority, n)
             if n in {"cost_anomaly_guard", "agent_loop_guard"}:
-                return (2, -item.priority)
+                return (4, item.stage_order, -item.priority, n)
             if n == "billing_audit":
-                return (1, item.priority)
-            return (0, item.priority)
+                return (2, item.stage_order, item.priority, n)
+            if item.stage == "billing_telemetry":
+                bucket = 1 if item.priority < billing_audit_prio else 3
+                return (bucket, item.stage_order, item.priority, n)
+            return (0, item.stage_order, item.priority, n)
 
-        ordered = sorted(self.resolve_active(ctx.api_key), key=_post_order)
+        ordered = sorted(active_items, key=_post_order)
         deferred_block: PluginBlockError | None = None
         for item in ordered:
             t0 = time.monotonic()
