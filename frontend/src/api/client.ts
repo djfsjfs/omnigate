@@ -1183,8 +1183,12 @@ export const api = {
   getPluginStages: () => req<{ stages: PluginStageSpec[]; kernel: KernelStatusSnapshot }>('/api/plugins/stages'),
   getInboundProtocols: () => req<{ protocols: InboundProtocolItem[] }>('/api/protocols'),
   getDataplaneContract: () => req<DataPlaneContractSnapshot>('/api/dataplane/contract'),
-  dryRunPlugins: (body: { model: string; app_id?: number | null; prompt: string }) =>
-    req<DryRunResult>('/api/plugins/dry-run', { method: 'POST', body: JSON.stringify(body) }),
+  dryRunPlugins: (body: {
+    model: string
+    app_id?: number | null
+    prompt?: string
+    messages?: { role: string; content: string }[]
+  }) => req<DryRunResult>('/api/plugins/dry-run', { method: 'POST', body: JSON.stringify(body) }),
   updatePlugin: (
     name: string,
     body: Partial<{ enabled: boolean; priority: number; fail_mode: string; config: Record<string, unknown> }>
@@ -1255,6 +1259,11 @@ export const api = {
   updateModel: (modelId: number, body: Record<string, unknown>) =>
     req<ManagedModelItem>(`/api/models/${modelId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteModel: (modelId: number) => req(`/api/models/${modelId}`, { method: 'DELETE' }),
+  batchSetModelsStatus: (modelIds: number[], enabled: boolean) =>
+    req<{ ok: boolean; updated_count: number; enabled: boolean; model_ids: number[] }>('/api/models/batch-status', {
+      method: 'POST',
+      body: JSON.stringify({ model_ids: modelIds, enabled }),
+    }),
   getBillingRulePlugins: () =>
     req<{ plugins: BillingRulePluginItem[]; presets: BillingRulePresetItem[] }>('/api/billing-rules/plugins'),
   simulateBillingRule: (body: Record<string, unknown>) =>
@@ -1519,7 +1528,10 @@ export const api = {
 
   getAdminAuditLogs: (resourceType = 'all') =>
     req<AdminAuditLogItem[]>(`/api/admin-audit-logs?resource_type=${encodeURIComponent(resourceType)}`),
-  exportConfigBundle: () => req<Record<string, unknown>>('/api/config/export'),
+  exportConfigBundle: (modules?: string[]) => {
+    const qs = modules?.length ? `?modules=${encodeURIComponent(modules.join(','))}` : ''
+    return req<Record<string, unknown>>(`/api/config/export${qs}`)
+  },
   importConfigBundle: (bundle: Record<string, unknown>, dry_run = false) =>
     req<{
       ok: boolean

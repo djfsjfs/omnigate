@@ -147,6 +147,7 @@ from app.schemas.api_schemas import (
     BatchModelImportRequest,
     BatchSkuCreateRequest,
     LogCleanupRequest,
+    ModelBatchStatusRequest,
     ModelCreateRequest,
     ModelUpdateRequest,
     PluginDryRunRequest,
@@ -1948,6 +1949,50 @@ async def create_managed_model(
         .where(ProviderModel.id == m.id)
     )
     return _model_to_dict(result.scalar_one())
+
+
+@router.post("/models/batch-status", dependencies=[Depends(require_perm("models:write"))])
+async def batch_update_model_status(
+    body: ModelBatchStatusRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """原子批量启用或停用多个模型，单事务更新并写入 1 条聚合审计日志。"""
+    unique_ids = list(dict.fromkeys(body.model_ids))
+    rows = (
+        await db.execute(
+            select(ProviderModel.id, ProviderModel.model_name)
+            .where(ProviderModel.id.in_(unique_ids))
+            .order_by(ProviderModel.id)
+        )
+    ).all()
+    matched_ids = [int(row[0]) for row in rows]
+    matched_names = [str(row[1]) for row in rows]
+
+    if matched_ids:
+        await db.execute(
+            update(ProviderModel)
+            .where(ProviderModel.id.in_(matched_ids))
+            .values(enabled=body.enabled)
+        )
+        summary_names = ", ".join(matched_names[:5]) + (" ..." if len(matched_names) > 5 else "")
+        await record_admin_audit(
+            db,
+            principal,
+            action="model.batch_status",
+            resource_type="model",
+            resource_name=summary_names,
+            detail=f"enabled={body.enabled}, count={len(matched_ids)}, ids={matched_ids[:20]}",
+            request=request,
+        )
+
+    return {
+        "ok": True,
+        "updated_count": len(matched_ids),
+        "enabled": body.enabled,
+        "model_ids": matched_ids,
+    }
 
 
 @router.patch("/models/{model_id}", dependencies=[Depends(require_perm("models:write"))])
@@ -4582,38 +4627,55 @@ def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
+_EXPORTABLE_CONFIG_MODULES: frozenset[str] = frozenset(
+    {"plugins", "routing_rules", "prompts", "roles", "menus"}
+)
+
+
 @router.get("/config/export")
 async def export_config_bundle(
+    modules: str | None = Query(default=None),
     principal: AuthPrincipal = Depends(require_perm("rbac:manage")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """导出脱敏后的平台配置快照（插件、Prompt 模板、路由规则、角色、动态菜单），不包含任何上游密钥。"""
     if not principal.is_super_admin and principal.data_scope != "all":
         raise HTTPException(status_code=403, detail="安全策略：仅全局数据视野管理员可导出平台配置快照")
-    plugins_rows = (
-        (await db.execute(select(PluginConfig).order_by(PluginConfig.priority))).scalars().all()
-        if principal.has_perm("plugins:read")
-        else []
-    )
-    prompts_rows = (
-        (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
-        if principal.has_perm("prompts:read")
-        else []
-    )
-    rules_rows = (
-        (await db.execute(select(RoutingRule).order_by(RoutingRule.priority, RoutingRule.id))).scalars().all()
-        if principal.has_perm("models:read")
-        else []
-    )
-    roles_rows = (await db.execute(select(Role).order_by(Role.id))).scalars().all()
-    menus_rows = (await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all()
-    menu_code_by_id = {m.id: m.code for m in menus_rows}
 
-    return {
+    selected: set[str] | None = None
+    if modules is not None and modules != "":
+        raw_tokens = [part.strip().lower() for part in modules.split(",") if part.strip()]
+        if not raw_tokens:
+            raise HTTPException(
+                status_code=400,
+                detail=f"modules 参数无效，有效模块为：{', '.join(sorted(_EXPORTABLE_CONFIG_MODULES))}",
+            )
+        unknown = sorted(set(raw_tokens) - _EXPORTABLE_CONFIG_MODULES)
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的导出模块：{', '.join(unknown)}（有效模块：{', '.join(sorted(_EXPORTABLE_CONFIG_MODULES))}）",
+            )
+        selected = set(raw_tokens)
+
+    bundle: dict[str, Any] = {
         "schema_version": "omnigate.config.v1",
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "note": "已自动脱敏：不包含上游供应商 API Key、应用 App Key 与用户密码哈希",
-        "plugins": [
+    }
+    if selected is not None:
+        bundle["selected_modules"] = sorted(selected)
+
+    def _want(mod: str) -> bool:
+        return selected is None or mod in selected
+
+    if _want("plugins"):
+        plugins_rows = (
+            (await db.execute(select(PluginConfig).order_by(PluginConfig.priority))).scalars().all()
+            if principal.has_perm("plugins:read")
+            else []
+        )
+        bundle["plugins"] = [
             {
                 "plugin_name": p.name,
                 "enabled": p.enabled,
@@ -4622,8 +4684,15 @@ async def export_config_bundle(
                 "config": _safe_json_loads(p.config_json, {}),
             }
             for p in plugins_rows
-        ],
-        "prompts": [
+        ]
+
+    if _want("prompts"):
+        prompts_rows = (
+            (await db.execute(select(PromptTemplate).order_by(PromptTemplate.id))).scalars().all()
+            if principal.has_perm("prompts:read")
+            else []
+        )
+        bundle["prompts"] = [
             {
                 "name": pt.name,
                 "description": pt.description,
@@ -4633,8 +4702,15 @@ async def export_config_bundle(
                 "enabled": pt.enabled,
             }
             for pt in prompts_rows
-        ],
-        "routing_rules": [
+        ]
+
+    if _want("routing_rules"):
+        rules_rows = (
+            (await db.execute(select(RoutingRule).order_by(RoutingRule.priority, RoutingRule.id))).scalars().all()
+            if principal.has_perm("models:read")
+            else []
+        )
+        bundle["routing_rules"] = [
             {
                 "name": rr.name,
                 "description": rr.description,
@@ -4649,8 +4725,11 @@ async def export_config_bundle(
                 "target_models": _safe_json_loads(rr.target_models_json, []),
             }
             for rr in rules_rows
-        ],
-        "roles": [
+        ]
+
+    if _want("roles"):
+        roles_rows = (await db.execute(select(Role).order_by(Role.id))).scalars().all()
+        bundle["roles"] = [
             {
                 "code": r.code,
                 "name": r.name,
@@ -4660,8 +4739,12 @@ async def export_config_bundle(
             }
             for r in roles_rows
             if r.code not in RESERVED_SUPER_ROLE_CODES
-        ],
-        "menus": [
+        ]
+
+    if _want("menus"):
+        menus_rows = (await db.execute(select(MenuItem).order_by(MenuItem.sort_order, MenuItem.id))).scalars().all()
+        menu_code_by_id = {m.id: m.code for m in menus_rows}
+        bundle["menus"] = [
             {
                 "code": m.code,
                 "parent_code": menu_code_by_id.get(m.parent_id) if m.parent_id else None,
@@ -4678,8 +4761,9 @@ async def export_config_bundle(
                 "description": m.description,
             }
             for m in menus_rows
-        ],
-    }
+        ]
+
+    return bundle
 
 
 @router.post("/config/import")

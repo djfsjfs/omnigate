@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, type AuditLogItem, type BillingBreakdownData } from '../api/client'
+import { api, triggerBlobDownload, type AuditLogItem, type BillingBreakdownData } from '../api/client'
 
 const props = defineProps<{
   log: AuditLogItem
   canReplay: boolean
+  canReadPlugins?: boolean
   hasPrev?: boolean
   hasNext?: boolean
   positionLabel?: string
@@ -20,8 +21,11 @@ const emit = defineEmits<{
   (e: 'next'): void
   (e: 'filter', payload: { kind: 'model' | 'tag' | 'plugin' | 'q'; value: string }): void
   (e: 'open-async-task', taskId: string): void
+  (e: 'open-plugin', pluginName: string): void
 }>()
 
+const viewMode = ref<'detail' | 'json'>('detail')
+const rawJsonQuery = ref('')
 const copiedKey = ref('')
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 const closeBtnRef = ref<HTMLButtonElement | null>(null)
@@ -42,10 +46,23 @@ const visiblePluginTrace = computed(() => {
   return traceFilterMode.value === 'issues' ? list.filter((t) => t.status === 'warn' || t.status === 'error') : list
 })
 
-const maxPluginMs = computed(() => {
-  const list = visiblePluginTrace.value
-  return Math.max(1, ...list.map((t) => Number(t.duration_ms) || 0))
-})
+const totalPluginMs = computed(() =>
+  visiblePluginTrace.value.reduce((sum, t) => sum + Math.max(0, Number(t.duration_ms) || 0), 0)
+)
+
+function pluginWidthPct(durationMs: number): number {
+  const dur = Math.max(0, Number(durationMs) || 0)
+  if (dur <= 0 || totalPluginMs.value <= 0) return 0
+  return Math.max(2, Math.min(100, Math.round((dur / totalPluginMs.value) * 100)))
+}
+
+function phaseBadgeClass(phase: string): string {
+  const p = (phase || '').toLowerCase()
+  if (p === 'pre') return 'og-badge-info'
+  if (p === 'route') return 'og-badge-violet'
+  if (p === 'post') return 'og-badge-accent'
+  return 'og-surface border og-muted'
+}
 
 const latencySplit = computed(() => {
   const total = Math.max(1, Number(props.log.total_ms) || 0)
@@ -87,8 +104,37 @@ const multimodalTagSummary = computed(() => {
 const billingMetricEntries = computed(() => {
   const m = billingBreakdown.value?.extracted_metrics
   if (!m || typeof m !== 'object') return []
-  return Object.entries(m).slice(0, 10)
+  return Object.entries(m).slice(0, 12)
 })
+
+const mergedRawPayloadText = computed(() =>
+  JSON.stringify(
+    {
+      audit_log: props.log,
+      billing_breakdown: billingBreakdown.value,
+      response_capture: capturedResponse.value,
+    },
+    null,
+    2
+  )
+)
+
+const filteredRawJson = computed(() => {
+  const lines = mergedRawPayloadText.value.split('\n')
+  const q = rawJsonQuery.value.trim().toLowerCase()
+  if (!q) return { text: mergedRawPayloadText.value, matchedLines: lines.length, totalLines: lines.length }
+  const matched = lines.filter((l) => l.toLowerCase().includes(q))
+  return {
+    text: matched.length ? matched.join('\n') : '// 未匹配到包含关键词的 JSON 行',
+    matchedLines: matched.length,
+    totalLines: lines.length,
+  }
+})
+
+function downloadRawJson() {
+  const blob = new Blob([mergedRawPayloadText.value], { type: 'application/json;charset=utf-8' })
+  triggerBlobDownload(blob, `audit_log_${props.log.request_id || props.log.id}.json`)
+}
 
 function tagBadgeClass(tag: string): string {
   const t = tag.toLowerCase()
@@ -144,6 +190,7 @@ watch(
     capturedResponse.value = null
     billingBreakdown.value = null
     traceFilterMode.value = 'all'
+    rawJsonQuery.value = ''
     if (multimodalTagSummary.value.hasSpecialBilling) {
       loadObjectCapture(true)
     }
@@ -198,73 +245,168 @@ function copyLocal(key: string, text: string, label: string) {
     class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
   >
     <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l flex flex-col">
-      <div class="p-5 border-b og-border flex items-start justify-between gap-3 shrink-0">
-        <div class="space-y-1.5 min-w-0 flex-1">
-          <div class="flex items-center gap-1.5 flex-wrap">
-            <span id="og-audit-drawer-title" class="font-semibold text-sm mr-1">审计日志详情</span>
-            <span
-              :class="log.status_code >= 200 && log.status_code < 300 ? 'og-badge-success' : 'og-badge-danger'"
-              class="px-2 py-0.5 rounded font-mono font-semibold"
-            >
-              HTTP {{ log.status_code }}
-            </span>
-            <button
-              v-for="t in log.tags"
-              :key="t"
-              type="button"
-              :class="tagBadgeClass(t)"
-              @click="triggerFilter('tag', t)"
-              title="点击按此标签筛选日志"
-              class="px-1.5 py-0.5 rounded font-mono cursor-pointer"
-            >
-              {{ t }}
-            </button>
+      <!-- Header -->
+      <div class="p-4 sm:p-5 border-b og-border space-y-2.5 shrink-0">
+        <div class="flex items-start justify-between gap-3">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span id="og-audit-drawer-title" class="font-semibold text-sm">审计日志详情</span>
+              <span
+                :class="log.status_code >= 200 && log.status_code < 300 ? 'og-badge-success' : 'og-badge-danger'"
+                class="px-2 py-0.5 rounded font-mono font-semibold"
+              >
+                HTTP {{ log.status_code }}
+              </span>
+            </div>
+            <div class="flex items-center gap-2 font-mono og-muted flex-wrap text-[11px]">
+              <span class="truncate max-w-[220px]" :title="log.request_id">{{ log.request_id }}</span>
+              <span>·</span>
+              <span class="og-tabular">{{ formatTime(log.created_at) }}</span>
+              <button
+                type="button"
+                @click="copyLocal('req_id', log.request_id, 'Request ID')"
+                class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                :style="copiedKey === 'req_id' ? 'color: var(--og-success-text)' : ''"
+              >
+                {{ copiedKey === 'req_id' ? '✓ 已复制' : '复制 ID' }}
+              </button>
+            </div>
           </div>
-          <div class="flex items-center gap-2 font-mono og-muted flex-wrap">
-            <span>{{ log.request_id }}</span>
-            <span>·</span>
-            <span class="og-tabular">{{ formatTime(log.created_at) }}</span>
-            <button
-              type="button"
-              @click="copyLocal('req_id', log.request_id, 'Request ID')"
-              class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
-              :style="copiedKey === 'req_id' ? 'color: var(--og-success-text)' : ''"
-            >
-              {{ copiedKey === 'req_id' ? '✓ 已复制' : '复制 ID' }}
-            </button>
+
+          <div class="flex items-center gap-1 shrink-0">
+            <div v-if="hasPrev || hasNext || positionLabel" class="inline-flex items-center gap-0.5 mr-1 og-surface border rounded-lg p-0.5">
+              <button
+                type="button"
+                :disabled="!hasPrev"
+                @click="$emit('prev')"
+                title="上一条日志 (↑ / [)"
+                aria-label="上一条日志"
+                class="og-icon-btn !w-6 !h-6 disabled:opacity-35"
+              >
+                ↑
+              </button>
+              <span v-if="positionLabel" class="px-1.5 font-mono text-[10px] og-muted og-tabular">{{ positionLabel }}</span>
+              <button
+                type="button"
+                :disabled="!hasNext"
+                @click="$emit('next')"
+                title="下一条日志 (↓ / ])"
+                aria-label="下一条日志"
+                class="og-icon-btn !w-6 !h-6 disabled:opacity-35"
+              >
+                ↓
+              </button>
+            </div>
+            <button ref="closeBtnRef" type="button" aria-label="关闭审计日志详情" @click="$emit('close')" class="og-icon-btn">✕</button>
           </div>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
-          <!-- Prev / Next log navigation (UE-04) -->
-          <div v-if="hasPrev || hasNext || positionLabel" class="inline-flex items-center gap-0.5 mr-1 og-surface border rounded-lg p-0.5">
+
+        <!-- View Mode Segmented Toggle -->
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="inline-flex p-0.5 rounded-lg og-surface border">
             <button
               type="button"
-              :disabled="!hasPrev"
-              @click="$emit('prev')"
-              title="上一条日志 (↑ / [)"
-              aria-label="上一条日志"
-              class="og-icon-btn !w-6 !h-6 disabled:opacity-35"
+              @click="viewMode = 'detail'"
+              :class="viewMode === 'detail' ? 'og-seg-active' : 'og-muted'"
+              class="px-3 py-1 rounded-md font-medium cursor-pointer transition"
             >
-              ↑
+              详情视图
             </button>
-            <span v-if="positionLabel" class="px-1.5 font-mono text-[10px] og-muted og-tabular">{{ positionLabel }}</span>
             <button
               type="button"
-              :disabled="!hasNext"
-              @click="$emit('next')"
-              title="下一条日志 (↓ / ])"
-              aria-label="下一条日志"
-              class="og-icon-btn !w-6 !h-6 disabled:opacity-35"
+              @click="viewMode = 'json'"
+              :class="viewMode === 'json' ? 'og-seg-active' : 'og-muted'"
+              class="px-3 py-1 rounded-md font-medium cursor-pointer transition"
             >
-              ↓
+              原始 JSON
             </button>
           </div>
-          <button ref="closeBtnRef" type="button" aria-label="关闭审计日志详情" @click="$emit('close')" class="og-icon-btn">✕</button>
+          <span v-if="log.tags.length" class="og-muted text-[10px] font-mono og-tabular">{{ log.tags.length }} 个标签</span>
+        </div>
+
+        <!-- Bounded Tags Row -->
+        <div v-if="log.tags.length" class="max-h-14 overflow-y-auto flex flex-wrap gap-1 pr-1">
+          <button
+            v-for="t in log.tags"
+            :key="t"
+            type="button"
+            :class="tagBadgeClass(t)"
+            @click="triggerFilter('tag', t)"
+            title="点击按此标签筛选日志"
+            class="px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer"
+          >
+            {{ t }}
+          </button>
         </div>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4">
-        <!-- Context Metadata Card with click-to-filter drill-down (UE-04) -->
+      <!-- Raw JSON Inspector Mode -->
+      <div v-if="viewMode === 'json'" class="p-5 overflow-y-auto flex-1 flex flex-col gap-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="og-search-box flex-1 min-w-[180px]">
+            <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              v-model="rawJsonQuery"
+              type="text"
+              placeholder="按字段名或值过滤 JSON 行..."
+              class="og-input w-full border rounded-lg py-1.5 text-[11px] font-mono"
+            />
+            <button
+              v-if="rawJsonQuery"
+              type="button"
+              @click="rawJsonQuery = ''"
+              aria-label="清除搜索"
+              class="og-search-clear"
+            >
+              ✕
+            </button>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              v-if="!captureLoaded && (log.payload_uri || multimodalTagSummary.hasSpecialBilling)"
+              type="button"
+              :disabled="loadingCapture"
+              @click="loadObjectCapture(false)"
+              class="og-btn-ghost border px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer disabled:opacity-50"
+            >
+              {{ loadingCapture ? '拉取中...' : '补充完整载荷' }}
+            </button>
+            <button
+              type="button"
+              @click="copyLocal('raw_json', mergedRawPayloadText, '完整合并 JSON')"
+              class="og-btn-ghost border px-2.5 py-1.5 rounded-lg text-[11px] cursor-pointer"
+              :style="copiedKey === 'raw_json' ? 'color: var(--og-success-text)' : ''"
+            >
+              {{ copiedKey === 'raw_json' ? '✓ 已复制' : '复制 JSON' }}
+            </button>
+            <button
+              type="button"
+              @click="downloadRawJson"
+              class="og-badge-accent px-2.5 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer"
+            >
+              下载 .json
+            </button>
+          </div>
+        </div>
+
+        <div class="og-code-frame flex-1 flex flex-col min-h-0">
+          <div class="og-code-frame-bar">
+            <span class="font-mono og-muted text-[10px]">
+              { audit_log, billing_breakdown, response_capture }
+            </span>
+            <span class="font-mono og-muted text-[10px] og-tabular">
+              {{ filteredRawJson.matchedLines }} / {{ filteredRawJson.totalLines }} 行
+            </span>
+          </div>
+          <pre class="p-3 font-mono text-[11px] leading-relaxed overflow-auto flex-1 whitespace-pre">{{ filteredRawJson.text }}</pre>
+        </div>
+      </div>
+
+      <!-- Structured Detail Mode -->
+      <div v-else class="p-5 overflow-y-auto flex-1 space-y-4">
+        <!-- Context Metadata Card -->
         <div class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="min-w-0">
             <div class="og-muted text-[11px]">调用应用 Key</div>
@@ -353,7 +495,7 @@ function copyLocal(key: string, text: string, label: string) {
           </div>
         </div>
 
-        <!-- Async Task Link Strip (UE-01) -->
+        <!-- Async Task Link Strip -->
         <div
           v-if="log.async_task_id"
           class="og-callout-info rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5 text-[11px]"
@@ -402,7 +544,7 @@ function copyLocal(key: string, text: string, label: string) {
           </div>
         </div>
 
-        <!-- Compact 2-column Latency & Token Composition Micro-Bars (UI-04) -->
+        <!-- Compact 2-column Latency & Token Composition Micro-Bars -->
         <div class="og-surface border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
           <div class="space-y-1.5">
             <div class="flex items-center justify-between gap-2">
@@ -472,21 +614,31 @@ function copyLocal(key: string, text: string, label: string) {
           </span>
         </div>
 
-        <!-- Multimodal / Realtime WS / Rule Billing Breakdown Strip (UE-04) -->
+        <!-- Structured Billing Breakdown Receipt Card -->
         <div
           v-if="multimodalTagSummary.hasSpecialBilling || billingBreakdown"
-          class="og-callout-info rounded-xl p-3 space-y-2 text-[11px]"
+          class="og-card border rounded-xl p-3.5 space-y-3 text-[11px]"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="font-semibold">计费规则拆解</span>
+              <span class="font-semibold">计费明细凭据</span>
+              <span
+                v-if="billingBreakdown?.source"
+                :class="billingBreakdown.source === 'recorded' ? 'og-badge-success' : 'og-badge-info'"
+                class="px-1.5 py-0.5 rounded font-mono text-[10px]"
+              >
+                {{ billingBreakdown.source === 'recorded' ? 'recorded · 实录' : 'synthesized · 推演' }}
+              </span>
               <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">
                 {{ billingModeLabel(billingBreakdown?.billing_mode || multimodalTagSummary.billingMode) }}
               </span>
               <span v-if="billingBreakdown?.matched_tier" class="og-badge-info px-1.5 py-0.5 rounded font-mono text-[10px]">
                 档位: {{ billingBreakdown.matched_tier }}
               </span>
-              <span v-if="billingBreakdown?.cutoff_reason || multimodalTagSummary.cutoffReason" class="og-badge-danger px-1.5 py-0.5 rounded font-mono text-[10px]">
+              <span
+                v-if="billingBreakdown?.cutoff_reason || multimodalTagSummary.cutoffReason"
+                class="og-badge-danger px-1.5 py-0.5 rounded font-mono text-[10px]"
+              >
                 截断: {{ billingBreakdown?.cutoff_reason || multimodalTagSummary.cutoffReason }}
               </span>
             </div>
@@ -499,105 +651,192 @@ function copyLocal(key: string, text: string, label: string) {
               加载明细
             </button>
           </div>
-          <div v-if="billingBreakdown?.summary" class="font-mono og-muted">{{ billingBreakdown.summary }}</div>
-          <div v-if="billingMetricEntries.length" class="flex flex-wrap gap-1.5">
-            <span
+
+          <!-- Extracted Metrics Grid with Source Attribution -->
+          <div v-if="billingMetricEntries.length" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <div
               v-for="[k, v] in billingMetricEntries"
               :key="k"
-              class="og-card border px-2 py-0.5 rounded font-mono text-[10px] og-tabular"
+              class="og-surface border rounded-lg px-2.5 py-2 min-w-0"
             >
-              <span class="og-muted">{{ k }}=</span>{{ v }}
+              <div class="og-muted text-[10px] font-mono truncate">{{ k }}</div>
+              <div class="font-mono font-semibold text-xs mt-0.5 og-tabular truncate">{{ v }}</div>
+              <div
+                v-if="billingBreakdown?.extracted_sources && billingBreakdown.extracted_sources[k]"
+                class="font-mono text-[10px] og-muted truncate mt-0.5"
+                :title="`来源字段: ${billingBreakdown.extracted_sources[k]}`"
+              >
+                ← {{ billingBreakdown.extracted_sources[k] }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Base Cost x Discount -> Final Cost Row -->
+          <div
+            v-if="billingBreakdown && (billingBreakdown.base_cost_cny !== undefined || billingBreakdown.cost_cny !== undefined)"
+            class="og-surface border rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 font-mono og-tabular"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="og-muted">原价 ¥{{ Number(billingBreakdown.base_cost_cny ?? billingBreakdown.cost_cny ?? log.cost_cny).toFixed(6) }}</span>
+              <span class="og-muted">×</span>
+              <span>{{ Number(billingBreakdown.applied_discount ?? 1).toFixed(2) }}</span>
+              <span class="og-muted">→</span>
+              <span class="font-semibold" style="color: var(--og-accent-text)">
+                ¥{{ Number(billingBreakdown.cost_cny ?? log.cost_cny).toFixed(6) }}
+              </span>
+            </div>
+            <span v-if="billingBreakdown.in_off_peak" class="og-badge-success px-1.5 py-0.5 rounded text-[10px] font-sans font-medium">
+              低峰优惠命中
             </span>
           </div>
-          <div v-if="billingBreakdown?.formula_used" class="font-mono text-[10px] og-muted break-all">
-            公式：<span class="og-code px-1.5 py-0.5 rounded border">{{ billingBreakdown.formula_used }}</span>
+
+          <!-- Formula Code Frame -->
+          <div v-if="billingBreakdown?.formula_used" class="og-code-frame">
+            <div class="og-code-frame-bar">
+              <span class="og-muted font-medium">计费公式</span>
+              <button
+                type="button"
+                @click="copyLocal('formula', billingBreakdown.formula_used || '', '计费公式')"
+                class="og-btn-ghost border px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
+                :style="copiedKey === 'formula' ? 'color: var(--og-success-text)' : ''"
+              >
+                {{ copiedKey === 'formula' ? '✓ 已复制' : '复制公式' }}
+              </button>
+            </div>
+            <div class="p-2.5 font-mono text-[11px] break-all leading-relaxed">{{ billingBreakdown.formula_used }}</div>
           </div>
+
+          <div v-if="billingBreakdown?.summary" class="font-mono text-[11px] og-muted">{{ billingBreakdown.summary }}</div>
         </div>
 
-        <!-- External Storage Pointer & Object Capture -->
-        <div
-          v-if="log.payload_uri || log.trace_ref"
-          class="og-surface border rounded-xl p-3 space-y-2 text-[11px]"
-        >
-          <div class="font-semibold flex items-center justify-between gap-2">
-            <span>外部存储指针</span>
+        <!-- Chronological Replay Card: Request -> Reasoning -> Response + Collapsible Storage Pointer -->
+        <div class="og-card border rounded-xl p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold">对话与响应回放</span>
             <button
               v-if="log.payload_uri && !captureLoaded"
               type="button"
               :disabled="loadingCapture"
               @click="loadObjectCapture(false)"
-              class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50"
+              class="og-btn-ghost px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer disabled:opacity-50"
             >
-              {{ loadingCapture ? '拉取中...' : '查看对象存储响应快照' }}
+              {{ loadingCapture ? '拉取中...' : '拉取完整响应快照' }}
             </button>
           </div>
-          <div v-if="log.trace_ref" class="font-mono og-muted break-all">文档链路: {{ log.trace_ref }}</div>
-          <div v-if="log.payload_uri" class="font-mono og-muted break-all">对象载荷: {{ log.payload_uri }}</div>
-          <div v-if="captureError" style="color: var(--og-danger-text)">拉取失败：{{ captureError }}</div>
-          <div v-if="captureLoaded && capturedResponse" class="pt-1 space-y-2">
-            <!-- Collapsible reasoning_text (UI-04 + UE-04 copy button) -->
-            <details v-if="capturedResponse.reasoning_text" class="og-code border rounded-lg overflow-hidden">
-              <summary class="px-2.5 py-1.5 og-surface flex items-center justify-between gap-2 cursor-pointer select-none">
-                <span class="og-muted font-medium">深度思考 (Reasoning · {{ capturedResponse.reasoning_text.length }} 字)</span>
-                <button
-                  type="button"
-                  @click.stop="copyLocal('reasoning', capturedResponse.reasoning_text || '', '深度思考内容')"
-                  class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
-                  :style="copiedKey === 'reasoning' ? 'color: var(--og-success-text)' : ''"
-                >
-                  {{ copiedKey === 'reasoning' ? '✓ 已复制' : '复制' }}
-                </button>
-              </summary>
-              <div class="p-2.5 font-mono whitespace-pre-wrap break-all max-h-48 overflow-y-auto leading-relaxed">
-                {{ capturedResponse.reasoning_text }}
-              </div>
-            </details>
-            <!-- Capped scrollable response_text with copy button -->
-            <div v-if="capturedResponse.response_text" class="og-code border rounded-lg overflow-hidden">
-              <div class="px-2.5 py-1.5 og-surface border-b og-border flex items-center justify-between gap-2">
-                <span class="og-muted font-medium">脱敏完整回复 (Response)</span>
-                <button
-                  type="button"
-                  @click="copyLocal('response', capturedResponse.response_text || '', '完整回复内容')"
-                  class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
-                  :style="copiedKey === 'response' ? 'color: var(--og-success-text)' : ''"
-                >
-                  {{ copiedKey === 'response' ? '✓ 已复制' : '复制' }}
-                </button>
-              </div>
-              <div class="p-2.5 font-mono whitespace-pre-wrap break-all max-h-56 overflow-y-auto leading-relaxed">
-                {{ capturedResponse.response_text }}
-              </div>
+
+          <!-- 1. Request (Prompt Preview) -->
+          <div class="og-code-frame">
+            <div class="og-code-frame-bar">
+              <span class="og-muted font-medium">1. 请求摘要 (Prompt Preview)</span>
+              <button
+                v-if="log.prompt_preview"
+                type="button"
+                @click="copyLocal('preview', log.prompt_preview, '请求摘要')"
+                class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                :style="copiedKey === 'preview' ? 'color: var(--og-success-text)' : ''"
+              >
+                {{ copiedKey === 'preview' ? '✓ 已复制' : '复制' }}
+              </button>
+            </div>
+            <div class="p-3 font-mono whitespace-pre-wrap break-all leading-relaxed max-h-48 overflow-y-auto">
+              {{ log.prompt_preview || '（无文本摘要）' }}
             </div>
           </div>
-          <div v-else-if="captureLoaded && !capturedResponse" class="og-muted">
+
+          <div v-if="captureError" class="og-badge-danger px-3 py-2 rounded-lg text-[11px]">
+            响应快照拉取失败：{{ captureError }}
+          </div>
+
+          <!-- 2. Reasoning (.og-cot-details) -->
+          <details
+            v-if="captureLoaded && capturedResponse?.reasoning_text"
+            class="og-cot-details og-code border rounded-xl overflow-hidden"
+          >
+            <summary class="px-3 py-2 og-surface flex items-center justify-between gap-2 cursor-pointer select-none">
+              <span class="og-muted font-medium inline-flex items-center gap-1.5">
+                <svg class="og-cot-chevron w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <polyline points="9 18 15 12 9 6" />
+                </svg>
+                <span>2. 深度思考 (Reasoning · {{ capturedResponse.reasoning_text.length }} 字)</span>
+              </span>
+              <button
+                type="button"
+                @click.stop="copyLocal('reasoning', capturedResponse.reasoning_text || '', '深度思考内容')"
+                class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                :style="copiedKey === 'reasoning' ? 'color: var(--og-success-text)' : ''"
+              >
+                {{ copiedKey === 'reasoning' ? '✓ 已复制' : '复制' }}
+              </button>
+            </summary>
+            <div class="p-3 border-t og-border font-mono whitespace-pre-wrap break-all max-h-48 overflow-y-auto leading-relaxed">
+              {{ capturedResponse.reasoning_text }}
+            </div>
+          </details>
+
+          <!-- 3. Response (.og-code-frame) -->
+          <div v-if="captureLoaded && capturedResponse?.response_text" class="og-code-frame">
+            <div class="og-code-frame-bar">
+              <div class="flex items-center gap-2">
+                <span class="og-muted font-medium">3. 脱敏完整回复 (Response)</span>
+                <span v-if="capturedResponse.finish_reason" class="og-surface border px-1.5 py-0 rounded font-mono text-[10px] og-muted">
+                  {{ capturedResponse.finish_reason }}
+                </span>
+              </div>
+              <button
+                type="button"
+                @click="copyLocal('response', capturedResponse.response_text || '', '完整回复内容')"
+                class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer"
+                :style="copiedKey === 'response' ? 'color: var(--og-success-text)' : ''"
+              >
+                {{ copiedKey === 'response' ? '✓ 已复制' : '复制' }}
+              </button>
+            </div>
+            <div class="p-3 font-mono whitespace-pre-wrap break-all max-h-56 overflow-y-auto leading-relaxed">
+              {{ capturedResponse.response_text }}
+            </div>
+          </div>
+
+          <div v-else-if="captureLoaded && !capturedResponse" class="og-muted text-[11px]">
             该对象快照仅包含请求重放负载（未开启完整响应留存）。
           </div>
+
+          <!-- Collapsible Storage Pointer Footer -->
+          <details v-if="log.payload_uri || log.trace_ref" class="pt-2 border-t og-border text-[11px]">
+            <summary class="og-muted cursor-pointer select-none hover:underline">
+              外部存储指针（{{ log.payload_uri ? 'payload_uri' : '' }}{{ log.payload_uri && log.trace_ref ? ' / ' : '' }}{{ log.trace_ref ? 'trace_ref' : '' }}）
+            </summary>
+            <div class="mt-2 space-y-1.5 font-mono text-[10px] og-muted">
+              <div v-if="log.trace_ref" class="flex items-center justify-between gap-2 og-surface border rounded-lg px-2.5 py-1.5">
+                <span class="break-all">trace_ref: {{ log.trace_ref }}</span>
+                <button
+                  type="button"
+                  @click="copyLocal('trace_ref', log.trace_ref, 'Trace Ref')"
+                  class="og-btn-ghost border px-1.5 py-0.5 rounded shrink-0 cursor-pointer"
+                >
+                  {{ copiedKey === 'trace_ref' ? '✓' : '复制' }}
+                </button>
+              </div>
+              <div v-if="log.payload_uri" class="flex items-center justify-between gap-2 og-surface border rounded-lg px-2.5 py-1.5">
+                <span class="break-all">payload_uri: {{ log.payload_uri }}</span>
+                <button
+                  type="button"
+                  @click="copyLocal('payload_uri', log.payload_uri, 'Payload URI')"
+                  class="og-btn-ghost border px-1.5 py-0.5 rounded shrink-0 cursor-pointer"
+                >
+                  {{ copiedKey === 'payload_uri' ? '✓' : '复制' }}
+                </button>
+              </div>
+            </div>
+          </details>
         </div>
 
-        <!-- Prompt Preview (capped height + copy button) -->
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="font-semibold">请求内容摘要 (Prompt Preview)</span>
-            <button
-              v-if="log.prompt_preview"
-              type="button"
-              @click="copyLocal('preview', log.prompt_preview, '请求摘要')"
-              class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer"
-              :style="copiedKey === 'preview' ? 'color: var(--og-success-text)' : ''"
-            >
-              {{ copiedKey === 'preview' ? '✓ 已复制' : '复制' }}
-            </button>
-          </div>
-          <div class="og-code border rounded-xl p-3 font-mono whitespace-pre-wrap break-all leading-relaxed max-h-56 overflow-y-auto">
-            {{ log.prompt_preview || '（无文本摘要）' }}
-          </div>
-        </div>
-
-        <!-- Calm Plugin Trace Waterfall with Proportional Duration Bars (UI-04) -->
+        <!-- Plugin Trace Timeline with Node Dots, Phase Pills, Real Total Denominator & Quick Jump -->
         <div class="space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <span class="font-semibold">策略插件执行链路 ({{ log.plugin_trace.length }})</span>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2">
+              <span class="font-semibold">策略插件执行链路 ({{ log.plugin_trace.length }})</span>
+              <span class="og-muted font-mono text-[10px] og-tabular">插件总耗时 {{ totalPluginMs }}ms</span>
+            </div>
             <div v-if="issueTraceCount > 0" class="flex p-0.5 rounded-lg og-surface border text-[11px]">
               <button
                 type="button"
@@ -620,7 +859,10 @@ function copyLocal(key: string, text: string, label: string) {
           <div v-if="!visiblePluginTrace.length" class="og-muted py-6 text-center og-surface border rounded-xl">
             {{ traceFilterMode === 'issues' ? '无异常或告警步骤' : '无插件轨迹记录' }}
           </div>
-          <div v-else class="relative pl-3 space-y-2 before:content-[''] before:absolute before:left-[5px] before:top-2 before:bottom-2 before:w-px before:bg-[var(--og-border)]">
+          <div
+            v-else
+            class="relative pl-5 space-y-2 before:content-[''] before:absolute before:left-[6px] before:top-2 before:bottom-2 before:w-px before:bg-[var(--og-border)]"
+          >
             <div
               v-for="(item, idx) in visiblePluginTrace"
               :key="idx"
@@ -644,9 +886,26 @@ function copyLocal(key: string, text: string, label: string) {
               "
               class="relative p-2.5 rounded-xl space-y-1.5"
             >
-              <div class="flex items-center justify-between gap-2">
+              <!-- Timeline Node Dot -->
+              <span
+                class="absolute -left-[16px] top-3.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--og-card)]"
+                :style="{
+                  backgroundColor:
+                    item.status === 'error'
+                      ? 'var(--og-danger-text)'
+                      : item.status === 'warn'
+                        ? 'var(--og-warn-text)'
+                        : item.status === 'skipped'
+                          ? 'var(--og-border-strong)'
+                          : 'var(--og-success-text)',
+                }"
+              />
+              <div class="flex items-center justify-between gap-2 flex-wrap">
                 <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
                   <span class="font-mono text-[10px] og-muted">[P{{ item.priority }}]</span>
+                  <span :class="phaseBadgeClass(item.phase)" class="px-1.5 py-0 rounded font-mono text-[10px]">
+                    {{ item.phase || 'pre' }}
+                  </span>
                   <button
                     type="button"
                     @click="triggerFilter('plugin', item.plugin)"
@@ -662,14 +921,25 @@ function copyLocal(key: string, text: string, label: string) {
                     已跳过
                   </span>
                 </div>
-                <span class="font-mono text-[11px] og-tabular shrink-0 og-muted">{{ item.phase }} · {{ item.duration_ms }}ms</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="font-mono text-[11px] og-tabular og-muted">{{ item.duration_ms }}ms</span>
+                  <button
+                    v-if="canReadPlugins"
+                    type="button"
+                    @click="$emit('open-plugin', item.plugin)"
+                    class="og-btn-ghost border px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
+                    style="color: var(--og-accent-text)"
+                  >
+                    调策略
+                  </button>
+                </div>
               </div>
-              <!-- Proportional Waterfall Duration Bar -->
+              <!-- Proportional Waterfall Duration Bar (totalPluginMs denominator; 0% when 0ms) -->
               <div class="h-1 rounded-full overflow-hidden og-surface-2">
                 <div
-                  class="h-full rounded-full"
+                  class="h-full rounded-full transition-all"
                   :style="{
-                    width: `${Math.max(3, Math.min(100, Math.round(((Number(item.duration_ms) || 0) / maxPluginMs) * 100)))}%`,
+                    width: `${pluginWidthPct(item.duration_ms)}%`,
                     backgroundColor:
                       item.status === 'error'
                         ? 'var(--og-danger-text)'
@@ -687,6 +957,7 @@ function copyLocal(key: string, text: string, label: string) {
         </div>
       </div>
 
+      <!-- Footer -->
       <div class="p-4 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2">
           <button
@@ -700,7 +971,7 @@ function copyLocal(key: string, text: string, label: string) {
           </button>
           <button
             type="button"
-            @click="copyLocal('json', JSON.stringify(log, null, 2), '完整审计日志 JSON')"
+            @click="copyLocal('json', mergedRawPayloadText, '完整审计日志 JSON')"
             class="og-badge-accent px-3 py-2 rounded-lg font-medium cursor-pointer"
           >
             {{ copiedKey === 'json' ? '✓ 已复制 JSON' : '复制完整 JSON' }}

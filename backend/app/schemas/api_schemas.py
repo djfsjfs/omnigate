@@ -185,6 +185,11 @@ class ModelCreateRequest(BaseModel):
     enabled: bool = True
 
 
+class ModelBatchStatusRequest(BaseModel):
+    model_ids: list[int] = Field(..., min_length=1, max_length=200)
+    enabled: bool
+
+
 class ModelUpdateRequest(BaseModel):
     provider_id: int | None = None
     model_name: str | None = None
