@@ -17,6 +17,9 @@ const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'warn' | 'error'): void
   (e: 'copy', text: string, label: string): void
   (e: 'open-audit-log', requestId: string): void
+  (e: 'open-provider', providerId: number): void
+  (e: 'open-app', payload: { appKeyId?: number; appName?: string }): void
+  (e: 'open-model', modelName: string): void
 }>()
 
 const STATUS_PILLS = [
@@ -437,7 +440,11 @@ defineExpose({
       <div class="og-kpi-card border rounded-xl p-3 relative overflow-hidden">
         <div class="absolute top-0 left-0 right-0 h-[2px]" style="background-color: var(--og-warn-text)" />
         <div class="og-muted text-[11px]">当前预冻结总额</div>
-        <div class="font-mono font-semibold text-base mt-1 og-tabular" style="color: var(--og-warn-text)">
+        <div
+          class="font-mono font-semibold text-base mt-1 og-tabular truncate"
+          style="color: var(--og-warn-text)"
+          :title="`¥${(summary.total_reserved_cny || 0).toFixed(4)}`"
+        >
           ¥{{ (summary.total_reserved_cny || 0).toFixed(4) }}
         </div>
       </div>
@@ -445,7 +452,11 @@ defineExpose({
       <div class="og-kpi-card border rounded-xl p-3 relative overflow-hidden">
         <div class="absolute top-0 left-0 right-0 h-[2px]" style="background-color: var(--og-success-text)" />
         <div class="og-muted text-[11px]">累计已结算</div>
-        <div class="font-mono font-semibold text-base mt-1 og-tabular" style="color: var(--og-success-text)">
+        <div
+          class="font-mono font-semibold text-base mt-1 og-tabular truncate"
+          style="color: var(--og-success-text)"
+          :title="`¥${(summary.total_settled_cny || 0).toFixed(4)}`"
+        >
           ¥{{ (summary.total_settled_cny || 0).toFixed(4) }}
         </div>
       </div>
@@ -636,7 +647,17 @@ defineExpose({
                 </td>
 
                 <td class="px-4 py-2.5">
-                  <div class="font-mono font-medium">{{ task.model }}</div>
+                  <button
+                    v-if="task.model"
+                    type="button"
+                    @click="$emit('open-model', task.model)"
+                    :title="`前往模型管理查看「${task.model}」`"
+                    class="block font-mono font-medium max-w-[220px] truncate text-left hover:underline cursor-pointer"
+                    style="color: var(--og-accent-text)"
+                  >
+                    {{ task.model }}
+                  </button>
+                  <div v-else class="font-mono font-medium max-w-[220px] truncate">-</div>
                   <div class="flex items-center gap-1.5 mt-0.5 flex-wrap">
                     <span v-if="task.protocol_preset" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">
                       {{ task.protocol_preset }}
@@ -690,15 +711,40 @@ defineExpose({
                 </td>
 
                 <td class="px-4 py-2.5 whitespace-nowrap">
-                  <div class="font-medium">
-                    {{ task.provider_name || '-' }}
-                    <span v-if="task.provider_key_label" class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] ml-1 og-muted">
+                  <div class="font-medium flex items-center gap-1">
+                    <button
+                      v-if="task.provider_id && task.provider_name"
+                      type="button"
+                      @click="$emit('open-provider', task.provider_id)"
+                      :title="`前往供应商管理查看「${task.provider_name}」`"
+                      class="max-w-[220px] truncate text-left hover:underline cursor-pointer"
+                      style="color: var(--og-accent-text)"
+                    >
+                      {{ task.provider_name }}
+                    </button>
+                    <span
+                      v-else
+                      class="max-w-[220px] truncate"
+                      :title="task.provider_name || '-'"
+                    >
+                      {{ task.provider_name || '-' }}
+                    </span>
+                    <span v-if="task.provider_key_label" class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted shrink-0">
                       {{ task.provider_key_label }}
                     </span>
                   </div>
-                  <div class="text-[11px] og-muted mt-0.5">
-                    {{ task.app_name || `App #${task.app_key_id || '-'}` }}
-                    <span v-if="task.department" class="ml-1">· {{ task.department }}</span>
+                  <div class="text-[11px] og-muted mt-0.5 flex items-center gap-1">
+                    <button
+                      v-if="task.app_key_id || task.app_name"
+                      type="button"
+                      @click="$emit('open-app', { appKeyId: task.app_key_id, appName: task.app_name })"
+                      :title="`前往应用管理查看「${task.app_name || `App #${task.app_key_id}`}」`"
+                      class="max-w-[220px] truncate text-left hover:underline cursor-pointer"
+                    >
+                      {{ task.app_name || `App #${task.app_key_id}` }}
+                    </button>
+                    <span v-else class="max-w-[220px] truncate">App #-</span>
+                    <span v-if="task.department" class="shrink-0">· {{ task.department }}</span>
                   </div>
                 </td>
 

@@ -655,7 +655,10 @@ defineExpose({
                   <span class="og-surface border px-1.5 py-0.5 rounded og-muted">
                     入: {{ sku.input_modalities.join('+') }} → 出: {{ sku.output_modalities.join('+') }}
                   </span>
-                  <span class="og-badge-accent px-1.5 py-0.5 rounded">
+                  <span
+                    class="og-badge-accent px-1.5 py-0.5 rounded max-w-[240px] truncate"
+                    :title="`上游: ${upstreamModelOverride.trim() || sku.upstream_model}`"
+                  >
                     上游: {{ upstreamModelOverride.trim() || sku.upstream_model }}
                   </span>
                 </div>
@@ -672,8 +675,7 @@ defineExpose({
                   />
                   <div v-if="modelPrefix.trim()" class="text-[10px] og-muted font-mono mt-1 flex items-center gap-1 flex-wrap">
                     <span>最终创建名：</span>
-                    <span class="og-badge-accent px-1 py-0.5 rounded">{{ modelPrefix.trim() }}</span>
-                    <span class="break-all">{{ sku.model_name.trim() }}</span>
+                    <code class="og-code px-1.5 py-0.5 rounded border break-all"><span style="color: var(--og-accent-text)">{{ modelPrefix.trim() }}</span>{{ sku.model_name.trim() }}</code>
                   </div>
                 </div>
                 <div class="md:col-span-7">
@@ -702,7 +704,7 @@ defineExpose({
 
       <!-- Footer -->
       <div class="px-5 py-3.5 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <span class="og-muted">
+        <span class="og-muted min-w-0">
           已选供应商：<span class="font-medium text-[var(--og-text)]">{{ selectedProvider?.name || '未选择' }}</span>
           · 预计新建 <span class="font-mono og-tabular font-semibold text-[var(--og-text)]">{{ effectiveCreateCount }}</span> 个
           <template v-if="checkedExistingCount > 0">

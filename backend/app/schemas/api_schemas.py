@@ -295,6 +295,11 @@ class RotateKeyRequest(BaseModel):
     grace_hours: int = Field(default=0, ge=0, le=720)
 
 
+class KeyBatchStatusRequest(BaseModel):
+    key_ids: list[int] = Field(..., min_length=1, max_length=200)
+    active: bool
+
+
 class BatchModelItem(BaseModel):
     model_name: str
     upstream_model: str | None = None

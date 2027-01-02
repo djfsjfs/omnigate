@@ -95,7 +95,7 @@ function handleDialogKeydown(e: KeyboardEvent) {
           </p>
         </div>
       </div>
-      <div class="px-5 py-3.5 border-t og-border og-surface/60 flex items-center justify-between gap-2">
+      <div class="px-5 py-3.5 border-t og-border og-surface-subtle flex items-center justify-between gap-2">
         <span class="og-muted text-[11px] inline-flex items-center gap-1 select-none">
           <kbd class="og-kbd">Esc</kbd>
           <span>取消</span>

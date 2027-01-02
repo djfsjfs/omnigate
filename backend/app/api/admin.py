@@ -146,6 +146,7 @@ from app.schemas.api_schemas import (
     AsyncProtocolSimulateRequest,
     BatchModelImportRequest,
     BatchSkuCreateRequest,
+    KeyBatchStatusRequest,
     LogCleanupRequest,
     ModelBatchStatusRequest,
     ModelCreateRequest,
@@ -2481,6 +2482,63 @@ async def create_key(
     return _key_to_dict(await _load_key_full(db, k.id), include_plain=True, plain_key=key_val)
 
 
+@router.post("/keys/batch-status")
+async def batch_update_key_status(
+    body: KeyBatchStatusRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("apps:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """原子批量启用或停用多个应用 Key，单事务更新并写入 1 条聚合审计日志。"""
+    unique_ids = list(dict.fromkeys(body.key_ids))
+    rows = (
+        await db.execute(
+            select(VirtualKey)
+            .where(VirtualKey.id.in_(unique_ids))
+            .order_by(VirtualKey.id)
+        )
+    ).scalars().all()
+
+    is_global = principal.is_super_admin or principal.data_scope == "all"
+    eligible_ids: list[int] = []
+    eligible_names: list[str] = []
+    skipped_count = 0
+
+    for k in rows:
+        if not principal.can_access_app(k):
+            continue
+        if body.active and not is_global and not k.active:
+            skipped_count += 1
+            continue
+        eligible_ids.append(int(k.id))
+        eligible_names.append(str(k.name))
+
+    if eligible_ids:
+        await db.execute(
+            update(VirtualKey)
+            .where(VirtualKey.id.in_(eligible_ids))
+            .values(active=body.active)
+        )
+        summary_names = ", ".join(eligible_names[:5]) + (" ..." if len(eligible_names) > 5 else "")
+        await record_admin_audit(
+            db,
+            principal,
+            action="key.batch_status",
+            resource_type="app",
+            resource_name=summary_names,
+            detail=f"active={body.active}, count={len(eligible_ids)}, skipped={skipped_count}, ids={eligible_ids[:20]}",
+            request=request,
+        )
+
+    return {
+        "ok": True,
+        "updated_count": len(eligible_ids),
+        "skipped_count": skipped_count,
+        "active": body.active,
+        "key_ids": eligible_ids,
+    }
+
+
 @router.patch("/keys/{key_id}")
 async def update_key(
     key_id: int,
@@ -2801,6 +2859,9 @@ async def _build_audit_log_filters(
     status_code: int | None = None,
     task_phase: str = "all",
     model: str = "",
+    provider: str = "",
+    department: str = "",
+    caller_user: str = "",
     plugin: str = "",
     hours: int | None = None,
 ) -> list[Any]:
@@ -2823,6 +2884,12 @@ async def _build_audit_log_filters(
         filters.append(or_(AuditLog.async_task_id == "", AuditLog.async_task_id.is_(None)))
     if model.strip():
         filters.append(AuditLog.logical_model == model.strip())
+    if provider.strip():
+        filters.append(AuditLog.provider_name == provider.strip())
+    if department.strip():
+        filters.append(AuditLog.department == department.strip())
+    if caller_user.strip():
+        filters.append(AuditLog.caller_user == caller_user.strip())
     if hours is not None and hours > 0:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         filters.append(AuditLog.created_at >= cutoff)
@@ -2902,6 +2969,9 @@ async def export_audit_logs(
     task_phase: str = Query(default="all"),  # all | async | sync
     q: str = Query(default=""),
     model: str = Query(default=""),
+    provider: str = Query(default=""),
+    department: str = Query(default=""),
+    caller_user: str = Query(default=""),
     plugin: str = Query(default=""),
     hours: int | None = Query(default=None, ge=1, le=720),
     max_rows: int = Query(default=2000, ge=1, le=5000),
@@ -2920,6 +2990,9 @@ async def export_audit_logs(
             status_code=status_code,
             task_phase=task_phase,
             model=model,
+            provider=provider,
+            department=department,
+            caller_user=caller_user,
             plugin=plugin,
             hours=hours,
         )
@@ -3025,6 +3098,9 @@ async def list_logs(
     task_phase: str = Query(default="all"),  # all | async | sync
     q: str = Query(default=""),
     model: str = Query(default=""),
+    provider: str = Query(default=""),
+    department: str = Query(default=""),
+    caller_user: str = Query(default=""),
     plugin: str = Query(default=""),
     hours: int | None = Query(default=None, ge=1, le=720),
     limit: int = Query(default=50, ge=1, le=200),
@@ -3045,6 +3121,9 @@ async def list_logs(
         status_code=status_code,
         task_phase=task_phase,
         model=model,
+        provider=provider,
+        department=department,
+        caller_user=caller_user,
         plugin=plugin,
         hours=hours,
     )
