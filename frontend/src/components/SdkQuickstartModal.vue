@@ -237,7 +237,16 @@ curl -X POST "${origin}/v1/embeddings" \\
 curl -X POST "${origin}/v1/videos/generations" \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${key}"${curlGov} \\
-  -d '{"model":"${model}","prompt":"航拍雪山日出延时摄影","resolution":"1080p","duration":5}'`
+  -d '{"model":"${model}","prompt":"航拍雪山日出延时摄影","resolution":"1080p","duration":5}'
+
+# 6. 异步视频任务轮询与取消 (GET/DELETE /v1/videos/generations/{task_id})
+# 查询异步任务状态与产物（将 og_task_xxx 替换为提交返回的 task_id）
+curl -X GET "${origin}/v1/videos/generations/og_task_xxx" \\
+  -H "Authorization: Bearer ${key}"${curlGov}
+
+# 取消异步任务并释放预冻结预算
+curl -X DELETE "${origin}/v1/videos/generations/og_task_xxx" \\
+  -H "Authorization: Bearer ${key}"${curlGov}`
   }
 
   const curlGov = gov

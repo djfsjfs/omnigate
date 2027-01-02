@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import AsyncTasksPanel from './components/AsyncTasksPanel.vue'
 import AuditLogDrawer from './components/AuditLogDrawer.vue'
 import BatchEvalPanel from './components/BatchEvalPanel.vue'
 import BatchImportModelsModal from './components/BatchImportModelsModal.vue'
+import BatchSkuModal from './components/BatchSkuModal.vue'
 import CommandPalette, { type CommandPaletteItem } from './components/CommandPalette.vue'
 import ConfigTransferModal from './components/ConfigTransferModal.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
@@ -25,11 +27,15 @@ import {
   type AdminAuditLogItem,
   type AdminUserItem,
   type AlertWebhookItem,
+  type AsyncProtocolPresetItem,
+  type AsyncProtocolSimulateResult,
   type AuditLogItem,
+  type BillingRulePresetItem,
   type ExternalPluginFileItem,
   type InAppNotificationItem,
   type ManagedModelItem,
   type MenuTreeNode,
+  type ModelExecutionConfig,
   type ModelSummaryItem,
   type PermissionGroup,
   type PlaygroundMessage,
@@ -42,6 +48,7 @@ import {
   type ProviderPreset,
   type RoleItem,
   type ScheduleRule,
+  type SkuFamilyTemplateItem,
   type StatsData,
   type UpcomingSunsetItem,
   type VirtualKeyItem,
@@ -183,8 +190,8 @@ function handleWindowScroll() {
   showBackToTop.value = window.scrollY > 360
   if (activeTab.value === 'models' && modelPageMode.value === 'editor') {
     const sectionIds = modelForm.value.is_always_free
-      ? ['model-sec-basic', 'model-sec-caps', 'model-sec-free', 'model-sec-sunset']
-      : ['model-sec-basic', 'model-sec-caps', 'model-sec-free', 'model-sec-price', 'model-sec-sunset']
+      ? ['model-sec-basic', 'model-sec-async', 'model-sec-caps', 'model-sec-free', 'model-sec-sunset']
+      : ['model-sec-basic', 'model-sec-async', 'model-sec-caps', 'model-sec-free', 'model-sec-price', 'model-sec-sunset']
     let current = sectionIds[0]
     for (const sid of sectionIds) {
       const el = document.getElementById(sid)
@@ -3613,6 +3620,313 @@ const DEFAULT_WEEKDAY_PEAK_RULES = (): ScheduleRule[] => [
   { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00' },
 ]
 
+interface ModelAsyncExecForm {
+  execution_mode: 'sync' | 'async'
+  protocol_preset: string
+  response_mode: 'normalized' | 'passthrough'
+  wait_mode: 'async_only' | 'sync_wait'
+  sync_wait_timeout_sec: number
+  poll_interval_sec: number
+  task_ttl_sec: number
+  min_async_reserve_cny: number
+  omit_model_field: boolean
+  submit_method: string
+  submit_url: string
+  poll_method: string
+  poll_url: string
+  cancel_method: string
+  cancel_url: string
+  content_method: string
+  content_url: string
+  submit_headers_json: string
+  poll_body_json: string
+  extractors_json: string
+  status_map_json: string
+}
+
+const HTTP_METHOD_OPTIONS = ['GET', 'POST', 'PUT', 'DELETE'] as const
+
+const asyncProtocolPresets = ref<AsyncProtocolPresetItem[]>([])
+const skuFamilyTemplates = ref<SkuFamilyTemplateItem[]>([])
+const asyncDefaultExtractors = ref<Record<string, string[]>>({})
+const asyncDefaultStatusMap = ref<Record<string, string>>({})
+const billingRulePresets = ref<BillingRulePresetItem[]>([])
+const showBatchSkuModal = ref(false)
+const logsSubTab = ref<'requests' | 'async_tasks'>('requests')
+
+const showAsyncAdvanced = ref(false)
+const asyncSimRunning = ref(false)
+const asyncSimError = ref('')
+const asyncSimResult = ref<AsyncProtocolSimulateResult | null>(null)
+const asyncSimSampleSubmit = ref(
+  JSON.stringify({ task_id: 'up_task_demo_001', state: 'processing' }, null, 2)
+)
+const asyncSimSamplePoll = ref(
+  JSON.stringify(
+    {
+      task_id: 'up_task_demo_001',
+      state: 'success',
+      creations: [{ url: 'https://cdn.example.com/demo-video.mp4' }],
+      video_meta: { resolution: '1080p', duration: 5 },
+      usage: { video_tokens: 120000 },
+    },
+    null,
+    2
+  )
+)
+
+function createDefaultAsyncExecForm(): ModelAsyncExecForm {
+  return {
+    execution_mode: 'sync',
+    protocol_preset: '',
+    response_mode: 'normalized',
+    wait_mode: 'async_only',
+    sync_wait_timeout_sec: 30,
+    poll_interval_sec: 2,
+    task_ttl_sec: 86400,
+    min_async_reserve_cny: 0.5,
+    omit_model_field: false,
+    submit_method: 'POST',
+    submit_url: '/v1/videos/generations',
+    poll_method: 'GET',
+    poll_url: '/v1/videos/generations/{task_id}',
+    cancel_method: 'POST',
+    cancel_url: '',
+    content_method: 'GET',
+    content_url: '',
+    submit_headers_json: '{}',
+    poll_body_json: '',
+    extractors_json: '{}',
+    status_map_json: '{}',
+  }
+}
+
+function hydrateExecutionConfigToForm(cfg?: ModelExecutionConfig | null): ModelAsyncExecForm {
+  const base = createDefaultAsyncExecForm()
+  if (!cfg || typeof cfg !== 'object') return base
+  const mode = cfg.execution_mode === 'async' ? 'async' : 'sync'
+  const rawWait = cfg.wait_mode === 'sync_wait' ? 'sync_wait' : 'async_only'
+  return {
+    execution_mode: mode,
+    protocol_preset: cfg.protocol_preset || '',
+    response_mode: cfg.response_mode === 'passthrough' ? 'passthrough' : 'normalized',
+    wait_mode: rawWait,
+    sync_wait_timeout_sec: typeof cfg.sync_wait_timeout_sec === 'number' ? cfg.sync_wait_timeout_sec : 30,
+    poll_interval_sec: typeof cfg.poll_interval_sec === 'number' ? cfg.poll_interval_sec : 2,
+    task_ttl_sec: typeof cfg.task_ttl_sec === 'number' ? cfg.task_ttl_sec : 86400,
+    min_async_reserve_cny: typeof cfg.min_async_reserve_cny === 'number' ? cfg.min_async_reserve_cny : 0.5,
+    omit_model_field: Boolean(cfg.omit_model_field),
+    submit_method: (cfg.submit?.method || 'POST').toUpperCase(),
+    submit_url: cfg.submit?.url || '',
+    poll_method: (cfg.poll?.method || 'GET').toUpperCase(),
+    poll_url: cfg.poll?.url || '',
+    cancel_method: (cfg.cancel?.method || 'POST').toUpperCase(),
+    cancel_url: cfg.cancel?.url || '',
+    content_method: (cfg.content?.method || 'GET').toUpperCase(),
+    content_url: cfg.content?.url || '',
+    submit_headers_json: JSON.stringify(cfg.submit?.headers || {}, null, 2),
+    poll_body_json:
+      cfg.poll?.body_template !== undefined && cfg.poll?.body_template !== null
+        ? JSON.stringify(cfg.poll.body_template, null, 2)
+        : '',
+    extractors_json:
+      cfg.extractors && Object.keys(cfg.extractors).length
+        ? JSON.stringify(cfg.extractors, null, 2)
+        : '{}',
+    status_map_json:
+      cfg.status_map && Object.keys(cfg.status_map).length
+        ? JSON.stringify(cfg.status_map, null, 2)
+        : '{}',
+  }
+}
+
+function buildExecutionConfigPayload(
+  form: ModelAsyncExecForm
+): { ok: true; value: ModelExecutionConfig } | { ok: false; error: string } {
+  if (form.execution_mode !== 'async') {
+    return { ok: true, value: { execution_mode: 'sync' } }
+  }
+  let submitHeaders: Record<string, string> = {}
+  if (form.submit_headers_json.trim()) {
+    try {
+      const parsed = JSON.parse(form.submit_headers_json)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: 'Submit 请求头 (submit.headers) 必须是 JSON 对象' }
+      }
+      submitHeaders = parsed as Record<string, string>
+    } catch {
+      return { ok: false, error: 'Submit 请求头 (submit.headers) JSON 格式不合法' }
+    }
+  }
+  let pollBodyTemplate: Record<string, unknown> | unknown[] | string | null = null
+  if (form.poll_body_json.trim()) {
+    try {
+      pollBodyTemplate = JSON.parse(form.poll_body_json) as Record<string, unknown> | unknown[] | string | null
+    } catch {
+      return { ok: false, error: 'Poll 请求体模板 (poll.body_template) JSON 格式不合法' }
+    }
+  }
+  let extractors: Record<string, string[]> | undefined
+  if (form.extractors_json.trim() && form.extractors_json.trim() !== '{}') {
+    try {
+      const parsed = JSON.parse(form.extractors_json)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: '字段提取规则 (extractors) 必须是 JSON 对象' }
+      }
+      extractors = parsed as Record<string, string[]>
+    } catch {
+      return { ok: false, error: '字段提取规则 (extractors) JSON 格式不合法' }
+    }
+  }
+  let statusMap: Record<string, string> | undefined
+  if (form.status_map_json.trim() && form.status_map_json.trim() !== '{}') {
+    try {
+      const parsed = JSON.parse(form.status_map_json)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: '状态映射 (status_map) 必须是 JSON 对象' }
+      }
+      statusMap = parsed as Record<string, string>
+    } catch {
+      return { ok: false, error: '状态映射 (status_map) JSON 格式不合法' }
+    }
+  }
+  const value: ModelExecutionConfig = {
+    execution_mode: 'async',
+    protocol_preset: form.protocol_preset || '',
+    response_mode: form.response_mode,
+    wait_mode: form.wait_mode,
+    sync_wait_timeout_sec: toSafeNumber(form.sync_wait_timeout_sec, 30, { min: 1, max: 60, integer: true }),
+    poll_interval_sec: toSafeNumber(form.poll_interval_sec, 2, { min: 1, max: 30, integer: true }),
+    task_ttl_sec: toSafeNumber(form.task_ttl_sec, 86400, { min: 60, max: 604800, integer: true }),
+    min_async_reserve_cny: toSafeNumber(form.min_async_reserve_cny, 0.5, { min: 0, max: 10000 }),
+    omit_model_field: Boolean(form.omit_model_field),
+    submit: {
+      method: form.submit_method || 'POST',
+      url: form.submit_url.trim(),
+      headers: submitHeaders,
+    },
+    poll: {
+      method: form.poll_method || 'GET',
+      url: form.poll_url.trim(),
+      headers: {},
+      body_template: pollBodyTemplate,
+    },
+    cancel: {
+      method: form.cancel_method || 'POST',
+      url: form.cancel_url.trim(),
+      headers: {},
+    },
+    content: {
+      method: form.content_method || 'GET',
+      url: form.content_url.trim(),
+      headers: {},
+    },
+  }
+  if (extractors) value.extractors = extractors
+  if (statusMap) value.status_map = statusMap
+  return { ok: true, value }
+}
+
+const selectedAsyncProtocolPreset = computed(
+  () => asyncProtocolPresets.value.find((p) => p.id === modelForm.value.execution_config.protocol_preset) || null
+)
+
+function applyAsyncProtocolPreset(presetId: string) {
+  const preset = asyncProtocolPresets.value.find((p) => p.id === presetId)
+  if (!preset) {
+    modelForm.value.execution_config.protocol_preset = presetId
+    return
+  }
+  const hydrated = hydrateExecutionConfigToForm({
+    ...preset.execution_config,
+    execution_mode: 'async',
+    protocol_preset: preset.id,
+  })
+  modelForm.value.execution_config = hydrated
+  asyncSimResult.value = null
+  asyncSimError.value = ''
+}
+
+function setModelExecutionMode(mode: 'sync' | 'async') {
+  modelForm.value.execution_config.execution_mode = mode
+  if (mode === 'async' && !modelForm.value.execution_config.protocol_preset && asyncProtocolPresets.value.length) {
+    if (!modelForm.value.execution_config.poll_url) {
+      modelForm.value.execution_config.submit_url = '/v1/videos/generations'
+      modelForm.value.execution_config.poll_url = '/v1/videos/generations/{task_id}'
+    }
+  }
+}
+
+async function runAsyncProtocolSimulate() {
+  if (asyncSimRunning.value) return
+  asyncSimError.value = ''
+  asyncSimResult.value = null
+  const built = buildExecutionConfigPayload(modelForm.value.execution_config)
+  if (!built.ok) {
+    asyncSimError.value = built.error
+    return
+  }
+  let sampleSubmit: Record<string, unknown> = {}
+  let samplePoll: Record<string, unknown> = {}
+  if (asyncSimSampleSubmit.value.trim()) {
+    try {
+      sampleSubmit = JSON.parse(asyncSimSampleSubmit.value) as Record<string, unknown>
+    } catch {
+      asyncSimError.value = '示例 Submit 响应 JSON 格式不合法'
+      return
+    }
+  }
+  if (asyncSimSamplePoll.value.trim()) {
+    try {
+      samplePoll = JSON.parse(asyncSimSamplePoll.value) as Record<string, unknown>
+    } catch {
+      asyncSimError.value = '示例 Poll 响应 JSON 格式不合法'
+      return
+    }
+  }
+  asyncSimRunning.value = true
+  try {
+    asyncSimResult.value = await api.simulateAsyncProtocol({
+      execution_config: built.value,
+      sample_submit_response: sampleSubmit,
+      sample_poll_response: samplePoll,
+      base_url: modalSelectedProvider.value?.base_url || '',
+      upstream_model: modelForm.value.upstream_model.trim() || modelForm.value.model_name.trim() || 'viduq1',
+    })
+  } catch (e: unknown) {
+    asyncSimError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    asyncSimRunning.value = false
+  }
+}
+
+function asyncModeBadgeTitle(m: ManagedModelItem): string {
+  const cfg = m.execution_config
+  if (!cfg || cfg.execution_mode !== 'async') return ''
+  const preset = cfg.protocol_preset || 'custom_async'
+  const respMode = cfg.response_mode || 'normalized'
+  return `异步任务模型 · 协议预设：${preset} · 响应模式：${respMode}`
+}
+
+function auditAsyncPhaseBadge(row: AuditLogItem): { label: string; cls: string } | null {
+  if (!row.async_task_id) return null
+  const phase = (row.task_phase || '').toLowerCase()
+  if (phase === 'async_settled') return { label: '异步已结算', cls: 'og-badge-success' }
+  if (phase === 'async_failed') return { label: '异步失败', cls: 'og-badge-danger' }
+  if (phase === 'async_canceled') return { label: '异步取消', cls: 'og-surface og-muted border' }
+  if (phase === 'async_expired') return { label: '异步过期', cls: 'og-badge-danger' }
+  return { label: '异步进行中', cls: 'og-badge-accent' }
+}
+
+async function onBatchSkuCreated() {
+  showBatchSkuModal.value = false
+  await loadProvidersAndModels()
+}
+
+function onBatchSkuToast(payload: { msg: string; type?: 'info' | 'warn' | 'error' }) {
+  showToast(payload.msg, payload.type)
+}
+
 const modelForm = ref({
   provider_id: 0,
   model_name: '',
@@ -3630,6 +3944,7 @@ const modelForm = ref({
   discount_rate: 1.0,
   billing_mode: 'token',
   billing_config: {} as Record<string, unknown>,
+  execution_config: createDefaultAsyncExecForm(),
   off_peak_enabled: false,
   off_peak_mode: 'peak' as 'peak' | 'off_peak',
   off_peak_rules: DEFAULT_WEEKDAY_PEAK_RULES(),
@@ -4790,13 +5105,25 @@ async function loadPlugins() {
 async function loadProvidersAndModels() {
   const canProv = can('providers:read')
   const canMod = can('models:read') || can('tester:use')
-  const [prRes, pvRes, mmRes, msRes] = await Promise.allSettled([
+  const canModelsRead = can('models:read')
+  const [prRes, pvRes, mmRes, msRes, asyncPreRes, billPreRes] = await Promise.allSettled([
     canProv ? api.getProviderPresets() : Promise.resolve<ProviderPreset[]>([]),
     canProv ? api.getProviders() : Promise.resolve<ProviderItem[]>([]),
     canMod ? api.getModels() : Promise.resolve<ManagedModelItem[]>([]),
     canMod ? api.getModelsSummary() : Promise.resolve<ModelSummaryItem[]>([]),
+    canModelsRead ? api.getAsyncProtocolPresets() : Promise.resolve(null),
+    canModelsRead ? api.getBillingRulePlugins() : Promise.resolve(null),
   ])
   if (prRes.status === 'fulfilled') presets.value = prRes.value
+  if (asyncPreRes.status === 'fulfilled' && asyncPreRes.value) {
+    asyncProtocolPresets.value = asyncPreRes.value.presets || []
+    skuFamilyTemplates.value = asyncPreRes.value.sku_families || []
+    asyncDefaultExtractors.value = asyncPreRes.value.default_extractors || {}
+    asyncDefaultStatusMap.value = asyncPreRes.value.default_status_map || {}
+  }
+  if (billPreRes.status === 'fulfilled' && billPreRes.value) {
+    billingRulePresets.value = billPreRes.value.presets || []
+  }
   if (pvRes.status === 'fulfilled') {
     const pv = pvRes.value
     providers.value = pv
@@ -5349,6 +5676,9 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
   modelPreviewCapPinned.value = false
+  showAsyncAdvanced.value = false
+  asyncSimResult.value = null
+  asyncSimError.value = ''
   activeModelEditorSection.value = 'model-sec-basic'
   const pid =
     providerIdHint ||
@@ -5372,6 +5702,7 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
     discount_rate: 1.0,
     billing_mode: 'token',
     billing_config: {},
+    execution_config: createDefaultAsyncExecForm(),
     off_peak_enabled: false,
     off_peak_mode: 'peak',
     off_peak_rules: DEFAULT_WEEKDAY_PEAK_RULES(),
@@ -5405,6 +5736,9 @@ function openEditModel(m: ManagedModelItem) {
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
   modelPreviewCapPinned.value = false
+  showAsyncAdvanced.value = false
+  asyncSimResult.value = null
+  asyncSimError.value = ''
   activeModelEditorSection.value = 'model-sec-basic'
   modelForm.value = {
     provider_id: m.provider_id,
@@ -5423,6 +5757,7 @@ function openEditModel(m: ManagedModelItem) {
     discount_rate: m.discount_rate,
     billing_mode: m.billing_mode || 'token',
     billing_config: m.billing_config ? JSON.parse(JSON.stringify(m.billing_config)) : {},
+    execution_config: hydrateExecutionConfigToForm(m.execution_config),
     off_peak_enabled: m.off_peak_enabled,
     off_peak_mode: m.off_peak_mode || 'peak',
     off_peak_rules:
@@ -5516,11 +5851,18 @@ async function saveManagedModel() {
       return
     }
   }
+  const execBuilt = buildExecutionConfigPayload(modelForm.value.execution_config)
+  if (!execBuilt.ok) {
+    showToast(execBuilt.error, 'warn')
+    scrollToEditorSection('model-sec-async')
+    return
+  }
   const payload: Record<string, unknown> = {
     provider_id: modelForm.value.provider_id,
     model_name: modelForm.value.model_name.trim(),
     upstream_model: modelForm.value.upstream_model.trim() || modelForm.value.model_name.trim(),
     upstream_endpoint_override: (modelForm.value.upstream_endpoint_override || '').trim(),
+    execution_config: execBuilt.value,
     bound_key_id: modelForm.value.bound_key_id,
     clear_bound_key: modelForm.value.bound_key_id === null,
     fallback_to_backup_keys: modelForm.value.fallback_to_backup_keys,
@@ -6614,6 +6956,11 @@ function resetSessionState() {
   sdkGuideApp.value = null
   showPolicyToolsMenu.value = false
   showMobileMoreMenu.value = false
+  showBatchSkuModal.value = false
+  logsSubTab.value = 'requests'
+  asyncProtocolPresets.value = []
+  skuFamilyTemplates.value = []
+  billingRulePresets.value = []
   openAppActionMenuId.value = null
   providers.value = []
   selectedProviderId.value = null
@@ -7698,6 +8045,14 @@ onUnmounted(() => {
               </button>
             </div>
             <button
+              v-if="can('models:write') && skuFamilyTemplates.length"
+              type="button"
+              @click="showBatchSkuModal = true"
+              class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              批量建视频模型族
+            </button>
+            <button
               v-if="can('models:write')"
               type="button"
               @click="openCreateModel()"
@@ -7785,6 +8140,14 @@ onUnmounted(() => {
               重置筛选
             </button>
             <button
+              v-if="can('models:write') && skuFamilyTemplates.length"
+              type="button"
+              @click="showBatchSkuModal = true"
+              class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+            >
+              批量建视频模型族
+            </button>
+            <button
               v-if="can('models:write')"
               type="button"
               @click="openCreateModel()"
@@ -7838,6 +8201,7 @@ onUnmounted(() => {
                       <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted" title="路由优先级（越小越优先）">P{{ m.priority }}</span>
                       <span v-if="m.traffic_weight && m.traffic_weight > 0" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">W{{ m.traffic_weight }}</span>
                       <span v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" title="流式首字超时快速故障切换">TTFT≤{{ m.ttft_timeout_sec }}s</span>
+                      <span v-if="m.execution_config?.execution_mode === 'async'" class="og-badge-accent px-1.5 py-0.5 rounded font-medium text-[10px]" :title="asyncModeBadgeTitle(m)">异步</span>
                       <span v-if="m.upstream_endpoint_override" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`自定义上游接口：${m.upstream_endpoint_override}`">自定义接口</span>
                       <span v-if="m.sunset_at" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`计划下线时间：${formatLogTime(m.sunset_at)}`">⏳ {{ formatSunsetCountdown(m.sunset_at) }}</span>
                     </div>
@@ -7922,6 +8286,13 @@ onUnmounted(() => {
                   class="og-surface border px-2 py-0.5 rounded-md font-mono og-muted whitespace-nowrap"
                 >
                   → {{ m.upstream_model }}
+                </span>
+                <span
+                  v-if="m.execution_config?.execution_mode === 'async'"
+                  class="og-badge-accent px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
+                  :title="asyncModeBadgeTitle(m)"
+                >
+                  异步
                 </span>
                 <span
                   v-if="m.upstream_endpoint_override"
@@ -8204,12 +8575,14 @@ onUnmounted(() => {
                   modelForm.is_always_free
                     ? [
                         { id: 'model-sec-basic', label: '基础' },
+                        { id: 'model-sec-async', label: '执行模式' },
                         { id: 'model-sec-caps', label: '能力' },
                         { id: 'model-sec-free', label: '免费额度' },
                         { id: 'model-sec-sunset', label: '下线计划' },
                       ]
                     : [
                         { id: 'model-sec-basic', label: '基础' },
+                        { id: 'model-sec-async', label: '执行模式' },
                         { id: 'model-sec-caps', label: '能力' },
                         { id: 'model-sec-free', label: '免费额度' },
                         { id: 'model-sec-price', label: '计费' },
@@ -8444,6 +8817,303 @@ onUnmounted(() => {
               </div>
               <div class="text-[11px] og-muted">
                 网关入站 <span class="font-mono">{{ modelEndpointPreview.gatewayPath }}</span> → 优先级：模型覆盖 &gt; 供应商多模态覆盖 &gt; 适配器默认推导
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 1B. Progressive-Disclosure Execution Mode & Async Multimodal Task Protocol -->
+        <div id="model-sec-async" class="scroll-mt-16 og-card border rounded-xl p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="font-semibold text-sm">执行模式与异步任务协议</h2>
+              <div class="og-muted text-[11px] mt-0.5">
+                常规对话/文生图保持「同步调用」零配置；视频生成或长耗时异步任务切换为「异步任务」后可托管提交、轮询、取消与预冻结结算。
+              </div>
+            </div>
+            <div class="flex p-0.5 rounded-lg og-surface border">
+              <button
+                type="button"
+                @click="setModelExecutionMode('sync')"
+                :class="modelForm.execution_config.execution_mode === 'sync' ? 'og-seg-active' : 'og-muted'"
+                class="px-3 py-1.5 rounded-md font-medium cursor-pointer transition"
+              >
+                同步调用（默认）
+              </button>
+              <button
+                type="button"
+                @click="setModelExecutionMode('async')"
+                :class="modelForm.execution_config.execution_mode === 'async' ? 'og-seg-active' : 'og-muted'"
+                class="px-3 py-1.5 rounded-md font-medium cursor-pointer transition"
+              >
+                异步任务（视频/长耗时多模态）
+              </button>
+            </div>
+          </div>
+
+          <div v-if="modelForm.execution_config.execution_mode === 'async'" class="space-y-4 pt-2 border-t og-border">
+            <!-- Preset & Core Async Strategy -->
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label class="block og-muted mb-1">协议预设模板</label>
+                <select
+                  :value="modelForm.execution_config.protocol_preset"
+                  @change="applyAsyncProtocolPreset(($event.target as HTMLSelectElement).value)"
+                  class="og-input w-full border rounded-lg px-2.5 py-2 cursor-pointer"
+                >
+                  <option value="">自定义（手动配置端点与提取规则）</option>
+                  <option v-for="pr in asyncProtocolPresets" :key="pr.id" :value="pr.id">
+                    {{ pr.label }}
+                  </option>
+                </select>
+                <div v-if="selectedAsyncProtocolPreset" class="text-[11px] og-muted mt-1 leading-relaxed">
+                  {{ selectedAsyncProtocolPreset.description }}
+                </div>
+              </div>
+              <div>
+                <label class="block og-muted mb-1">响应模式</label>
+                <select
+                  v-model="modelForm.execution_config.response_mode"
+                  class="og-input w-full border rounded-lg px-2.5 py-2 cursor-pointer"
+                >
+                  <option value="normalized">normalized · 统一字段 + upstream_raw 透传</option>
+                  <option value="passthrough">passthrough · 原地替换 task_id 透传</option>
+                </select>
+              </div>
+              <div>
+                <label class="block og-muted mb-1">默认等待策略</label>
+                <select
+                  v-model="modelForm.execution_config.wait_mode"
+                  class="og-input w-full border rounded-lg px-2.5 py-2 cursor-pointer"
+                >
+                  <option value="async_only">async_only · 提交后立即返回 202</option>
+                  <option value="sync_wait">sync_wait · 服务端短等待超时降级 202</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-3 items-end">
+              <div>
+                <label class="block og-muted mb-1">同步等待上限 (秒)</label>
+                <input
+                  v-model.number="modelForm.execution_config.sync_wait_timeout_sec"
+                  type="number"
+                  min="1"
+                  max="60"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">轮询间隔 (秒)</label>
+                <input
+                  v-model.number="modelForm.execution_config.poll_interval_sec"
+                  type="number"
+                  min="1"
+                  max="30"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">保底预冻结 (¥)</label>
+                <input
+                  v-model.number="modelForm.execution_config.min_async_reserve_cny"
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="10000"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label class="block og-muted mb-1">任务 TTL (秒)</label>
+                <input
+                  v-model.number="modelForm.execution_config.task_ttl_sec"
+                  type="number"
+                  min="60"
+                  max="604800"
+                  step="60"
+                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+                />
+              </div>
+              <div class="pb-1.5">
+                <label class="inline-flex items-center gap-2 cursor-pointer">
+                  <input v-model="modelForm.execution_config.omit_model_field" type="checkbox" />
+                  <span>上游请求移除 model 字段</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 4 Flat Lifecycle Endpoint Rows -->
+            <div class="og-surface border rounded-xl p-3.5 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold">生命周期上游接口（支持 <code class="font-mono">{task_id}</code> / <code class="font-mono">{model}</code> / <code class="font-mono">{file_id}</code>）</span>
+                <span class="og-muted text-[11px]">留空表示跳过该阶段（如不支持取消或二次拉取产物）</span>
+              </div>
+              <div class="grid grid-cols-1 gap-2">
+                <div class="grid grid-cols-12 gap-2 items-center">
+                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Submit 提交</span>
+                  <select v-model="modelForm.execution_config.submit_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
+                    <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'sub-' + hm" :value="hm">{{ hm }}</option>
+                  </select>
+                  <input
+                    v-model="modelForm.execution_config.submit_url"
+                    placeholder="/v1/vidu/img2video 或 /v1/videos/generations"
+                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div class="grid grid-cols-12 gap-2 items-center">
+                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Poll 轮询</span>
+                  <select v-model="modelForm.execution_config.poll_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
+                    <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'poll-' + hm" :value="hm">{{ hm }}</option>
+                  </select>
+                  <input
+                    v-model="modelForm.execution_config.poll_url"
+                    placeholder="/v1/videos/tasks/{task_id}"
+                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div class="grid grid-cols-12 gap-2 items-center">
+                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Cancel 取消</span>
+                  <select v-model="modelForm.execution_config.cancel_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
+                    <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'can-' + hm" :value="hm">{{ hm }}</option>
+                  </select>
+                  <input
+                    v-model="modelForm.execution_config.cancel_url"
+                    placeholder="/v1/videos/tasks/{task_id}/cancel（可选）"
+                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div class="grid grid-cols-12 gap-2 items-center">
+                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Content 产物</span>
+                  <select v-model="modelForm.execution_config.content_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
+                    <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'cnt-' + hm" :value="hm">{{ hm }}</option>
+                  </select>
+                  <input
+                    v-model="modelForm.execution_config.content_url"
+                    placeholder="/v1/files/retrieve?file_id={file_id}（可选）"
+                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Advanced Protocol Config & Dry-Run Simulator -->
+            <div class="og-surface border rounded-xl overflow-hidden">
+              <button
+                type="button"
+                @click="showAsyncAdvanced = !showAsyncAdvanced"
+                class="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer og-row-hover"
+              >
+                <span class="font-semibold">高级协议配置 &amp; Dry-Run 模拟提取</span>
+                <span class="og-muted text-[11px]">{{ showAsyncAdvanced ? '收起 ▴' : '展开配置 Headers / Extractors / 模拟验证 ▾' }}</span>
+              </button>
+
+              <div v-if="showAsyncAdvanced" class="p-4 border-t og-border space-y-4">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label class="block og-muted mb-1 font-mono">submit.headers (JSON 对象)</label>
+                    <textarea
+                      v-model="modelForm.execution_config.submit_headers_json"
+                      rows="3"
+                      placeholder='{"X-DashScope-Async": "enable"}'
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 font-mono">poll.body_template (POST 轮询 JSON 模板，可选)</label>
+                    <textarea
+                      v-model="modelForm.execution_config.poll_body_json"
+                      rows="3"
+                      placeholder='{"task_id": "{task_id}"}'
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 font-mono">extractors (自定义字段提取路径 JSON)</label>
+                    <textarea
+                      v-model="modelForm.execution_config.extractors_json"
+                      rows="4"
+                      placeholder='{"task_id": ["response.task_id"], "video_url": ["response.creations.0.url"]}'
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 font-mono">status_map (上游状态 → 标准状态映射 JSON)</label>
+                    <textarea
+                      v-model="modelForm.execution_config.status_map_json"
+                      rows="4"
+                      placeholder='{"processing": "running", "success": "succeeded"}'
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <!-- Dry-Run Simulator -->
+                <div class="og-card border rounded-xl p-3.5 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div class="font-semibold">Dry-Run 零上游请求模拟提取</div>
+                      <div class="og-muted text-[11px]">粘贴上游提交/轮询回包样例，立即验证 URL 解析、字段提取与 Passthrough task_id 重写。</div>
+                    </div>
+                    <button
+                      type="button"
+                      :disabled="asyncSimRunning"
+                      @click="runAsyncProtocolSimulate"
+                      class="og-btn-primary px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-45"
+                    >
+                      {{ asyncSimRunning ? '模拟计算中...' : '运行模拟提取' }}
+                    </button>
+                  </div>
+
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label class="block og-muted mb-1 font-mono">样例 Submit 响应 JSON</label>
+                      <textarea
+                        v-model="asyncSimSampleSubmit"
+                        rows="4"
+                        class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label class="block og-muted mb-1 font-mono">样例 Poll 响应 JSON</label>
+                      <textarea
+                        v-model="asyncSimSamplePoll"
+                        rows="4"
+                        class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+
+                  <div v-if="asyncSimError" class="og-badge-danger rounded-lg px-3 py-2 text-[11px]">
+                    {{ asyncSimError }}
+                  </div>
+
+                  <div v-if="asyncSimResult" class="og-surface border rounded-xl p-3 space-y-2.5 text-[11px]">
+                    <div class="flex items-center gap-2">
+                      <span class="og-badge-success px-2 py-0.5 rounded-full font-medium">✓ 配置校验通过</span>
+                      <span class="og-muted">以下为网关实时解析与提取预览：</span>
+                    </div>
+                    <div v-if="Object.keys(asyncSimResult.resolved_urls || {}).length" class="space-y-1">
+                      <div class="og-muted font-medium">解析后的上游地址 (resolved_urls)</div>
+                      <div class="og-code border rounded-lg p-2 font-mono space-y-1">
+                        <div v-for="(u, stg) in asyncSimResult.resolved_urls" :key="stg" class="flex items-start gap-2">
+                          <span class="og-muted uppercase w-16 shrink-0">{{ stg }}</span>
+                          <span class="break-all">{{ u || '(未配置)' }}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div class="space-y-1">
+                        <div class="og-muted font-medium">Submit 提取结果 (task_id / status)</div>
+                        <pre class="og-code border rounded-lg p-2 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.submit_extracted, null, 2) }}</pre>
+                      </div>
+                      <div class="space-y-1">
+                        <div class="og-muted font-medium">Poll 提取结果 (status / video_url / 计费字段)</div>
+                        <pre class="og-code border rounded-lg p-2 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.poll_extracted, null, 2) }}</pre>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -11581,10 +12251,17 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap min-w-[190px]">
                     <div class="flex items-center justify-between gap-2 font-mono text-[11px] og-tabular mb-1">
-                      <span class="inline-flex items-center gap-1.5">
+                      <span class="inline-flex items-center gap-1.5 flex-wrap">
                         <span>¥{{ k.used_cny.toFixed(4) }} / ¥{{ k.budget_cny }}</span>
                         <span class="og-surface border px-1 py-0.5 rounded text-[10px] og-muted">
                           {{ k.budget_period === 'daily' ? '按日' : k.budget_period === 'monthly' ? '按月' : '总计' }}
+                        </span>
+                        <span
+                          v-if="k.reserved_cny && k.reserved_cny > 0"
+                          class="og-badge-warn px-1.5 py-0.5 rounded text-[10px] font-mono"
+                          title="进行中的异步多模态任务当前预冻结额度，任务完成或取消后自动多退少补"
+                        >
+                          预冻结 ¥{{ k.reserved_cny.toFixed(2) }}
                         </span>
                       </span>
                       <span class="inline-flex items-center gap-1.5">
@@ -11866,15 +12543,37 @@ onUnmounted(() => {
 
       <!-- ==================== TAB 7: LOGS (SERVER-SIDE PAGINATED + REPLAY) ==================== -->
       <section v-if="initialLoaded && activeTab === 'logs'" class="og-section space-y-3.5">
-        <!-- Row 1: Title + Primary Actions -->
+        <!-- Row 1: Title + Sub-Tab Switch + Primary Actions -->
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2.5">
+          <div class="flex flex-wrap items-center gap-2.5">
             <h1 class="text-lg font-semibold tracking-tight">全量代理审计日志</h1>
-            <span class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
+            <div class="flex p-0.5 rounded-lg og-surface border text-xs" role="tablist" aria-label="日志与异步任务视图切换">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="logsSubTab === 'requests'"
+                @click="logsSubTab = 'requests'"
+                :class="logsSubTab === 'requests' ? 'og-seg-active' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                请求审计日志
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="logsSubTab === 'async_tasks'"
+                @click="logsSubTab = 'async_tasks'"
+                :class="logsSubTab === 'async_tasks' ? 'og-seg-active' : 'og-muted'"
+                class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                异步任务监控
+              </button>
+            </div>
+            <span v-if="logsSubTab === 'requests'" class="og-surface border px-2 py-0.5 rounded-full text-xs font-mono og-muted og-tabular">
               共 {{ logTotal.toLocaleString() }} 条
             </span>
           </div>
-          <div class="flex flex-wrap items-center gap-2 text-xs">
+          <div v-if="logsSubTab === 'requests'" class="flex flex-wrap items-center gap-2 text-xs">
             <button
               v-if="can('billing:export')"
               type="button"
@@ -11893,6 +12592,15 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+
+        <AsyncTasksPanel
+          v-if="logsSubTab === 'async_tasks'"
+          :can-write="can('models:write')"
+          @toast="showToast"
+          @copy="copyTextWithToast"
+        />
+
+        <template v-else>
 
         <!-- Row 2: Search + Status + Model + Plugin + Time Window + Grouped Tag Filters (UE-06) -->
         <div class="og-card border rounded-xl p-3 space-y-2.5 text-xs">
@@ -12132,8 +12840,16 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-2.5 font-mono">
                     <div class="flex flex-wrap items-center gap-1 max-w-[220px]">
-                      <span :class="row.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded">
+                      <span :class="row.status_code >= 200 && row.status_code < 300 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded">
                         {{ row.status_code }}
+                      </span>
+                      <span
+                        v-if="auditAsyncPhaseBadge(row)"
+                        :class="auditAsyncPhaseBadge(row)!.cls"
+                        :title="`异步任务 ID：${row.async_task_id}`"
+                        class="px-1.5 py-0.5 rounded font-sans text-[10px] font-medium"
+                      >
+                        {{ auditAsyncPhaseBadge(row)!.label }}
                       </span>
                       <span v-for="t in row.tags" :key="t" :class="auditLogTagClass(t)" class="px-1.5 py-0.5 rounded">{{ t }}</span>
                     </div>
@@ -12204,6 +12920,7 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+        </template>
       </section>
 
       <!-- Extracted Slide-Over Drawer: Audit Log Detail + One-Click Replay + Prev/Next + Drill-Down (UE-04) -->
@@ -14377,6 +15094,19 @@ onUnmounted(() => {
         :existing-model-names="managedModels.filter((m) => m.provider_id === batchImportProvider?.id).map((m) => m.model_name)"
         @close="batchImportProvider = null"
         @imported="onBatchModelsImported"
+      />
+    </Transition>
+
+    <Transition name="og-modal">
+      <BatchSkuModal
+        v-if="showBatchSkuModal"
+        :visible="showBatchSkuModal"
+        :providers="providers"
+        :sku-families="skuFamilyTemplates"
+        :billing-presets="billingRulePresets"
+        @close="showBatchSkuModal = false"
+        @created="onBatchSkuCreated"
+        @toast="onBatchSkuToast"
       />
     </Transition>
 

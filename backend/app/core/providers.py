@@ -52,6 +52,30 @@ def safe_encode_model_placeholder(upstream_model: str) -> str:
     return quote(raw, safe="-_.:")
 
 
+def safe_encode_task_id(raw_id: str) -> str:
+    """
+    Strictly validate and percent-encode an upstream task_id / file_id before URL placeholder substitution.
+    Rejects empty/overlong IDs, dot segments ('.' / '..'), path separators, query/fragment/userinfo chars,
+    whitespace, control chars, and percent-encoded traversal payloads.
+    """
+    from urllib.parse import quote, unquote
+
+    if not isinstance(raw_id, str):
+        raise ValueError("任务 ID 必须为字符串")
+    if not raw_id or len(raw_id) > 200:
+        raise ValueError("任务 ID 长度必须在 1 ~ 200 个字符之间")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_id) or any(ch.isspace() for ch in raw_id):
+        raise ValueError("任务 ID 不允许包含空白或控制字符")
+    decoded = unquote(raw_id)
+    for candidate in (raw_id, decoded):
+        if candidate in {".", ".."} or ".." in candidate:
+            raise ValueError("任务 ID 不允许包含 . 或 .. 路径穿越字符")
+        for forbidden in ("/", "\\", "?", "#", "@"):
+            if forbidden in candidate:
+                raise ValueError(f"任务 ID 包含非法 URL 控制字符: {forbidden}")
+    return quote(raw_id, safe="-_.:")
+
+
 def _has_dot_segments(path: str) -> bool:
     from urllib.parse import unquote
 
@@ -62,16 +86,21 @@ def _has_dot_segments(path: str) -> bool:
     return False
 
 
-def validate_endpoint_override(raw: str | None, *, capability: str = "") -> str:
+def validate_endpoint_override(
+    raw: str | None,
+    *,
+    capability: str = "",
+    allow_task_placeholders: bool = False,
+) -> str:
     """
-    Validate and normalize a single Provider or Model endpoint override string.
+    Validate and normalize a single Provider, Model, or async lifecycle endpoint override string.
     Accepts:
       - "" (empty -> falls back to lower tier)
       - Origin-relative path: `/api-ws/v1/realtime` (replaces base_url path on same origin)
       - Relative suffix path: `custom/videos` or `./custom/videos` (appends to base_url path)
       - Absolute URL: `https://...` / `http://...` (and `wss://` / `ws://` for realtime_ws or model-level)
     Blocks control chars, whitespace, backslashes, fragments, userinfo `@`, `//`, dot-segments,
-    unknown `{...}` placeholders, and `{model}` inside host/scheme.
+    unknown `{...}` placeholders, and any placeholder inside host/scheme.
     """
     s = (raw or "").strip()
     if not s:
@@ -85,11 +114,15 @@ def validate_endpoint_override(raw: str | None, *, capability: str = "") -> str:
     if s.startswith("//"):
         raise ValueError("端点覆盖路径不允许使用协议相对地址 (//host/...)")
 
+    allowed_phs = {"{model}", "{task_id}", "{file_id}"} if allow_task_placeholders else {"{model}"}
     placeholders = _BRACE_PLACEHOLDER_RE.findall(s)
     for ph in placeholders:
-        if ph != "{model}":
-            raise ValueError(f"端点覆盖仅支持 {{model}} 占位符，不支持：{ph}")
-    stripped_ph = s.replace("{model}", "")
+        if ph not in allowed_phs:
+            allowed_label = " / ".join(sorted(allowed_phs))
+            raise ValueError(f"端点覆盖仅支持 {allowed_label} 占位符，不支持：{ph}")
+    stripped_ph = s
+    for ph in allowed_phs:
+        stripped_ph = stripped_ph.replace(ph, "")
     if "{" in stripped_ph or "}" in stripped_ph:
         raise ValueError("端点覆盖包含未闭合的花括号占位符")
 
@@ -107,8 +140,9 @@ def validate_endpoint_override(raw: str | None, *, capability: str = "") -> str:
         parsed = urlsplit(s)
         if not parsed.netloc:
             raise ValueError("完整 URL 端点覆盖缺少有效主机名")
-        if "{model}" in parsed.scheme or "{model}" in parsed.netloc:
-            raise ValueError("{model} 占位符仅允许出现在路径或查询参数中，禁止出现在协议或域名中")
+        for ph in allowed_phs:
+            if ph in parsed.scheme or ph in parsed.netloc:
+                raise ValueError(f"{ph} 占位符仅允许出现在路径或查询参数中，禁止出现在协议或域名中")
         if "@" in parsed.netloc:
             raise ValueError("完整 URL 端点覆盖不允许包含 userinfo (@) 凭据段")
         if _has_dot_segments(parsed.path):
@@ -118,6 +152,63 @@ def validate_endpoint_override(raw: str | None, *, capability: str = "") -> str:
         if _has_dot_segments(path_only):
             raise ValueError("端点覆盖路径不允许包含 . 或 .. 跳转段")
     return s
+
+
+def resolve_lifecycle_url(
+    adapter: "BaseProviderAdapter",
+    provider: Provider,
+    url_or_override: str,
+    capability: str = "videos",
+    *,
+    upstream_model: str = "",
+    task_id: str = "",
+    file_id: str = "",
+    allow_task_placeholders: bool = True,
+) -> str:
+    """
+    Resolve a submit/poll/cancel/content lifecycle URL using the same 3-shape URL rules as `resolve_endpoint`:
+      1. Absolute URL (`https://...`)
+      2. Origin-relative path (`/api/v1/tasks/{task_id}`)
+      3. Relative suffix path (`tasks/{task_id}`)
+    with query string merging and safe `{model}`, `{task_id}`, `{file_id}` placeholder encoding.
+    """
+    raw = (url_or_override or "").strip()
+    if not raw:
+        return ""
+    cap = (capability or "videos").strip().lower()
+    clean = validate_endpoint_override(raw, capability=cap, allow_task_placeholders=allow_task_placeholders)
+
+    resolved = clean
+    if "{model}" in resolved:
+        resolved = resolved.replace("{model}", safe_encode_model_placeholder(upstream_model))
+    if "{task_id}" in resolved:
+        resolved = resolved.replace("{task_id}", safe_encode_task_id(task_id))
+    if "{file_id}" in resolved:
+        resolved = resolved.replace("{file_id}", safe_encode_task_id(file_id))
+
+    lower_ov = resolved.lower()
+    if lower_ov.startswith(("http://", "https://", "ws://", "wss://")):
+        ov_parts = urlsplit(resolved)
+        return urlunsplit((ov_parts.scheme.lower(), ov_parts.netloc, ov_parts.path, ov_parts.query, ""))
+
+    base = adapter.normalize_base_url(provider.base_url or adapter.preset.default_base_url)
+    base_parts = urlsplit(base)
+    if resolved.startswith("/"):
+        ov_parts = urlsplit(resolved)
+        scheme = base_parts.scheme.lower()
+        netloc = base_parts.netloc
+        path = ov_parts.path
+        query = _merge_query_strings(base_parts.query, ov_parts.query)
+    else:
+        rel = resolved
+        while rel.startswith("./"):
+            rel = rel[2:]
+        ov_parts = urlsplit(rel)
+        scheme = base_parts.scheme.lower()
+        netloc = base_parts.netloc
+        path = (base_parts.path or "").rstrip("/") + "/" + ov_parts.path.lstrip("/")
+        query = _merge_query_strings(base_parts.query, ov_parts.query)
+    return urlunsplit((scheme, netloc, path, query, ""))
 
 
 def parse_endpoint_overrides(raw: str | dict[str, Any] | None) -> dict[str, str]:

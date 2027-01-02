@@ -108,6 +108,10 @@ async def init_db() -> None:
                 await conn.execute(
                     text("ALTER TABLE virtual_keys ADD COLUMN downgrade_model VARCHAR(120) DEFAULT ''")
                 )
+            if "reserved_cny" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE virtual_keys ADD COLUMN reserved_cny REAL DEFAULT 0.0")
+                )
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS ix_virtual_keys_key_hash ON virtual_keys (key_hash)")
             )
@@ -178,6 +182,10 @@ async def init_db() -> None:
                     await conn.execute(
                         text("ALTER TABLE provider_models ADD COLUMN upstream_endpoint_override VARCHAR(500) DEFAULT ''")
                     )
+                if "execution_config_json" not in pm_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_models ADD COLUMN execution_config_json TEXT DEFAULT '{}'")
+                    )
 
             pk_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_api_keys)"))).fetchall()}
             if pk_cols:
@@ -235,6 +243,14 @@ async def init_db() -> None:
                 if "trace_ref" not in al_cols:
                     await conn.execute(
                         text("ALTER TABLE audit_logs ADD COLUMN trace_ref VARCHAR(255) DEFAULT ''")
+                    )
+                if "async_task_id" not in al_cols:
+                    await conn.execute(
+                        text("ALTER TABLE audit_logs ADD COLUMN async_task_id VARCHAR(64) DEFAULT ''")
+                    )
+                if "task_phase" not in al_cols:
+                    await conn.execute(
+                        text("ALTER TABLE audit_logs ADD COLUMN task_phase VARCHAR(24) DEFAULT 'sync'")
                     )
 
             qe_cols = {
@@ -315,6 +331,9 @@ async def init_db() -> None:
                 text("CREATE INDEX IF NOT EXISTS ix_audit_logs_dept_created ON audit_logs (department, created_at)")
             )
             await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_audit_logs_async_task_id ON audit_logs (async_task_id)")
+            )
+            await conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_admin_audit_res_created "
                     "ON admin_audit_logs (resource_type, created_at)"
@@ -341,10 +360,16 @@ async def init_db() -> None:
                         ("billing_mode", "VARCHAR(32) DEFAULT 'token'"),
                         ("billing_config_json", "TEXT DEFAULT '{}'"),
                         ("upstream_endpoint_override", "VARCHAR(500) DEFAULT ''"),
+                        ("execution_config_json", "TEXT DEFAULT '{}'"),
+                    ],
+                    "virtual_keys": [
+                        ("reserved_cny", "FLOAT DEFAULT 0.0"),
                     ],
                     "audit_logs": [
                         ("payload_uri", "VARCHAR(512) DEFAULT ''"),
                         ("trace_ref", "VARCHAR(255) DEFAULT ''"),
+                        ("async_task_id", "VARCHAR(64) DEFAULT ''"),
+                        ("task_phase", "VARCHAR(24) DEFAULT 'sync'"),
                     ],
                     "quality_eval_records": [
                         ("detail_ref", "VARCHAR(255) DEFAULT ''"),
@@ -367,6 +392,12 @@ async def init_db() -> None:
                     for col_name, col_ddl in cols:
                         if col_name not in existing_cols:
                             sync_conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}"))
+                if "audit_logs" in existing_tables:
+                    existing_indexes = {idx.get("name") for idx in insp.get_indexes("audit_logs")}
+                    if "ix_audit_logs_async_task_id" not in existing_indexes:
+                        sync_conn.execute(
+                            text("CREATE INDEX ix_audit_logs_async_task_id ON audit_logs (async_task_id)")
+                        )
 
             await conn.run_sync(_migrate_non_sqlite)
 

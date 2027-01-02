@@ -85,6 +85,195 @@ export interface ScheduleRule {
   end: string
 }
 
+export interface AsyncLifecycleEndpoint {
+  method?: string
+  url?: string
+  headers?: Record<string, string>
+  body_template?: Record<string, unknown> | unknown[] | string | null
+}
+
+export interface ModelExecutionConfig {
+  execution_mode?: 'sync' | 'async'
+  protocol_preset?: string
+  response_mode?: 'normalized' | 'passthrough'
+  wait_mode?: 'async_only' | 'sync_wait' | 'async'
+  sync_wait_timeout_sec?: number
+  poll_interval_sec?: number
+  task_ttl_sec?: number
+  min_async_reserve_cny?: number
+  omit_model_field?: boolean
+  submit?: AsyncLifecycleEndpoint
+  poll?: AsyncLifecycleEndpoint
+  cancel?: AsyncLifecycleEndpoint
+  content?: AsyncLifecycleEndpoint
+  extractors?: Record<string, string[]>
+  status_map?: Record<string, string>
+}
+
+export interface AsyncProtocolPresetItem {
+  id: string
+  label: string
+  vendor: string
+  description: string
+  execution_config: ModelExecutionConfig
+}
+
+export interface SkuFamilySkuItem {
+  model_name: string
+  upstream_model: string
+  capability_label: string
+  upstream_endpoint_override: string
+  input_modalities: string[]
+  output_modalities: string[]
+  execution_config: ModelExecutionConfig
+}
+
+export interface SkuFamilyTemplateItem {
+  id: string
+  label: string
+  vendor: string
+  protocol_preset: string
+  description: string
+  skus: SkuFamilySkuItem[]
+}
+
+export interface AsyncProtocolPresetsResponse {
+  presets: AsyncProtocolPresetItem[]
+  sku_families: SkuFamilyTemplateItem[]
+  default_extractors: Record<string, string[]>
+  default_status_map: Record<string, string>
+}
+
+export interface AsyncProtocolSimulatePayload {
+  execution_config: ModelExecutionConfig
+  sample_request?: Record<string, unknown>
+  sample_submit_response?: Record<string, unknown>
+  sample_poll_response?: Record<string, unknown>
+  base_url?: string
+  upstream_model?: string
+}
+
+export interface AsyncProtocolSimulateResult {
+  valid: boolean
+  merged_config: ModelExecutionConfig
+  submit_extracted: Record<string, unknown>
+  poll_extracted: Record<string, unknown>
+  passthrough_submit_preview: Record<string, unknown>
+  passthrough_poll_preview: Record<string, unknown>
+  resolved_urls: Record<string, string>
+  poll_body_preview?: unknown
+  cancel_body_preview?: unknown
+}
+
+export interface BatchSkuInputItem {
+  model_name: string
+  upstream_model?: string | null
+  upstream_endpoint_override?: string
+  input_modalities?: string[]
+  output_modalities?: string[]
+  billing_mode?: string | null
+  billing_config?: Record<string, unknown> | null
+  execution_config?: ModelExecutionConfig | null
+  is_always_free?: boolean
+  priority?: number
+  enabled?: boolean
+}
+
+export interface BatchSkuCreatePayload {
+  provider_id: number
+  family_template_id?: string
+  bound_key_id?: number | null
+  fallback_to_backup_keys?: boolean
+  model_prefix?: string
+  upstream_model_override?: string
+  billing_mode?: string
+  billing_config?: Record<string, unknown>
+  execution_config_override?: ModelExecutionConfig
+  skus?: BatchSkuInputItem[]
+}
+
+export interface BatchSkuCreateResult {
+  ok: boolean
+  provider_id: number
+  family_template_id: string
+  created_count: number
+  skipped: string[]
+  created: ManagedModelItem[]
+}
+
+export interface GatewayTaskOutput {
+  video_url?: string
+  file_id?: string
+  resolution?: string
+  duration?: number | null
+}
+
+export interface GatewayTaskItem {
+  id: string
+  task_id: string
+  db_id?: number
+  object?: string
+  request_id: string
+  capability: string
+  model: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'expired' | string
+  upstream_status: string
+  progress: number
+  billing_status: 'reserved' | 'settled' | 'refunded' | 'unbilled' | string
+  reserved_cny: number
+  final_cost_cny: number
+  cost_cny: number
+  output?: GatewayTaskOutput
+  usage?: Record<string, unknown>
+  error?: { message?: string } | null
+  error_message?: string
+  app_key_id?: number
+  app_name?: string
+  department?: string
+  caller_user?: string
+  cost_tags?: string[]
+  provider_id?: number
+  provider_model_id?: number
+  provider_key_id?: number | null
+  provider_name?: string
+  provider_key_label?: string
+  protocol_preset?: string
+  upstream_task_id?: string
+  upstream_poll_method?: string
+  upstream_poll_url?: string
+  upstream_cancel_method?: string
+  upstream_cancel_url?: string
+  upstream_content_url?: string
+  billing_breakdown?: BillingBreakdownData | Record<string, unknown>
+  poll_attempts?: number
+  last_polled_at?: string | null
+  next_poll_at?: string | null
+  expires_at?: string | null
+  created_at: string | null
+  updated_at?: string | null
+  finished_at?: string | null
+  upstream_raw?: Record<string, unknown>
+}
+
+export interface AsyncTasksSummary {
+  queued: number
+  running: number
+  succeeded: number
+  failed: number
+  canceled: number
+  expired: number
+  total_reserved_cny: number
+  total_settled_cny: number
+}
+
+export interface AsyncTasksListResponse {
+  items: GatewayTaskItem[]
+  total: number
+  limit: number
+  offset: number
+  summary: AsyncTasksSummary
+}
+
 export interface ManagedModelItem {
   id: number
   provider_id: number
@@ -95,6 +284,7 @@ export interface ManagedModelItem {
   upstream_model: string
   upstream_endpoint_override?: string
   effective_endpoints?: Record<string, string>
+  execution_config?: ModelExecutionConfig
   bound_key_id: number | null
   bound_key_label: string | null
   bound_key_ready: boolean
@@ -244,6 +434,7 @@ export interface VirtualKeyItem {
   current_tpm?: number
   budget_cny: number
   used_cny: number
+  reserved_cny?: number
   soft_budget_pct?: number
   downgrade_model?: string
   budget_period?: 'total' | 'daily' | 'monthly'
@@ -333,6 +524,8 @@ export interface AuditLogItem {
   prompt_preview: string
   payload_uri?: string
   trace_ref?: string
+  async_task_id?: string
+  task_phase?: string
   plugin_trace: PluginTraceItem[]
   created_at: string | null
 }
@@ -989,6 +1182,32 @@ export const api = {
     req<{ plugins: BillingRulePluginItem[]; presets: BillingRulePresetItem[] }>('/api/billing-rules/plugins'),
   simulateBillingRule: (body: Record<string, unknown>) =>
     req<BillingSimulateResult>('/api/billing-rules/simulate', { method: 'POST', body: JSON.stringify(body) }),
+  getAsyncProtocolPresets: () => req<AsyncProtocolPresetsResponse>('/api/async-protocols/presets'),
+  simulateAsyncProtocol: (body: AsyncProtocolSimulatePayload) =>
+    req<AsyncProtocolSimulateResult>('/api/async-protocols/simulate', { method: 'POST', body: JSON.stringify(body) }),
+  batchCreateSkuModels: (body: BatchSkuCreatePayload) =>
+    req<BatchSkuCreateResult>('/api/models/batch-sku', { method: 'POST', body: JSON.stringify(body) }),
+  getAsyncTasks: (params?: {
+    status?: string
+    capability?: string
+    model?: string
+    q?: string
+    limit?: number
+    offset?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.status && params.status !== 'all') qs.set('status', params.status)
+    if (params?.capability?.trim()) qs.set('capability', params.capability.trim())
+    if (params?.model?.trim()) qs.set('model', params.model.trim())
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    qs.set('limit', String(params?.limit ?? 50))
+    qs.set('offset', String(params?.offset ?? 0))
+    return req<AsyncTasksListResponse>(`/api/async-tasks?${qs.toString()}`)
+  },
+  reconcileAsyncTask: (taskId: string) =>
+    req<GatewayTaskItem>(`/api/async-tasks/${encodeURIComponent(taskId)}/reconcile`, { method: 'POST' }),
+  cancelAsyncTask: (taskId: string) =>
+    req<GatewayTaskItem>(`/api/async-tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
   triggerModelSunsetNotify: (modelId: number) =>
     req<{
       ok: boolean
@@ -1471,6 +1690,7 @@ export interface DepartmentBudgetItem {
   department: string
   budget_cny: number
   used_cny: number
+  reserved_cny?: number
   soft_budget_pct?: number
   downgrade_model?: string
   remaining_cny: number

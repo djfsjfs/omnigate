@@ -155,6 +155,7 @@ class ModelCreateRequest(BaseModel):
     discount_rate: float = Field(default=1.0, gt=0, le=1.0, allow_inf_nan=False)
     billing_mode: str = "token"
     billing_config: dict[str, Any] = Field(default_factory=dict)
+    execution_config: dict[str, Any] = Field(default_factory=dict)
 
     off_peak_enabled: bool = False
     off_peak_mode: Literal["peak", "off_peak"] = "peak"
@@ -203,6 +204,7 @@ class ModelUpdateRequest(BaseModel):
     discount_rate: float | None = Field(default=None, gt=0, le=1.0, allow_inf_nan=False)
     billing_mode: str | None = None
     billing_config: dict[str, Any] | None = None
+    execution_config: dict[str, Any] | None = None
 
     off_peak_enabled: bool | None = None
     off_peak_mode: Literal["peak", "off_peak"] | None = None
@@ -319,3 +321,39 @@ class LogCleanupRequest(BaseModel):
     include_admin_audit: bool = False
     optimize_db: bool = True
     archive_before_delete: bool | None = None
+
+
+class BatchSkuItem(BaseModel):
+    model_name: str = Field(..., min_length=1, max_length=120)
+    upstream_model: str | None = Field(default=None, max_length=120)
+    upstream_endpoint_override: str = Field(default="", max_length=500)
+    input_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    output_modalities: list[str] = Field(default_factory=lambda: ["video"])
+    billing_mode: str | None = None
+    billing_config: dict[str, Any] | None = None
+    execution_config: dict[str, Any] | None = None
+    is_always_free: bool = False
+    priority: int = Field(default=1, ge=1, le=999)
+    enabled: bool = True
+
+
+class BatchSkuCreateRequest(BaseModel):
+    provider_id: int
+    family_template_id: str = ""
+    bound_key_id: int | None = None
+    fallback_to_backup_keys: bool = True
+    model_prefix: str = Field(default="", max_length=60)
+    upstream_model_override: str = Field(default="", max_length=120)
+    billing_mode: str = "token"
+    billing_config: dict[str, Any] = Field(default_factory=dict)
+    execution_config_override: dict[str, Any] = Field(default_factory=dict)
+    skus: list[BatchSkuItem] = Field(default_factory=list, max_length=50)
+
+
+class AsyncProtocolSimulateRequest(BaseModel):
+    execution_config: dict[str, Any] = Field(default_factory=dict)
+    sample_request: dict[str, Any] = Field(default_factory=dict)
+    sample_submit_response: dict[str, Any] = Field(default_factory=dict)
+    sample_poll_response: dict[str, Any] = Field(default_factory=dict)
+    base_url: str = ""
+    upstream_model: str = "viduq1"

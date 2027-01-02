@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.adaptive_router import adaptive_router
+from app.core.async_protocols import parse_execution_config
 from app.core.billing_rules import estimate_audio_duration_sec
 from app.core.circuit_breaker import circuit_breakers
 from app.core.errors import build_openai_error_response
@@ -23,14 +24,17 @@ from app.core.http_client import get_http_client
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.protocol_translators import gemini_to_openai_request, openai_result_to_gemini_response
 from app.core.providers import breaker_key_for_api_key, provider_registry
-from app.core.security import extract_client_ip, validate_upstream_base_url_async
+from app.core.security import extract_client_ip, hash_app_key, validate_upstream_base_url_async
+from app.core.task_service import cancel_gateway_task, poll_gateway_task, submit_async_video_task
 from app.core.upstream import (
     UpstreamError,
     execute_non_stream_with_fallback,
     execute_stream_with_fallback,
 )
 from app.db.database import AsyncSessionLocal, get_db
+from app.db.models import VirtualKey
 from app.plugins import auth_quota_plugin
+from app.plugins.auth_quota import _is_ip_allowed
 
 ext_protocols_router = APIRouter(tags=["protocols-ext"])
 
@@ -855,6 +859,67 @@ class VideoGenerationRequest(BaseModel):
     prompt: str = Field(default="", max_length=16000)
     resolution: str = Field(default="720p", max_length=40)
     duration: float = Field(default=5.0, gt=0.0, le=300.0)
+    wait: bool | None = None
+    sync_wait_timeout: float | None = Field(default=None, gt=0.0, le=60.0)
+    async_mode: str | None = None
+
+
+async def _authenticate_task_app_key(
+    db: AsyncSession,
+    authorization: str | None,
+    request: Request,
+) -> VirtualKey:
+    """Authenticate an App Key for async task poll/cancel endpoints with full active/expiry/IP checks."""
+    from datetime import datetime, timezone
+    from sqlalchemy import or_, select
+
+    raw_key = _extract_bearer_or_header(authorization)
+    if not raw_key or raw_key.startswith("sha256:"):
+        raise HTTPException(status_code=401, detail="缺少或无效的 Authorization Bearer 应用 App Key")
+    key_h = hash_app_key(raw_key)
+    key_rec = (
+        await db.execute(
+            select(VirtualKey).where(
+                or_(
+                    VirtualKey.key_hash == key_h,
+                    VirtualKey.secondary_key_hash == key_h,
+                    VirtualKey.key_value == raw_key,
+                    VirtualKey.key_value == f"sha256:{key_h}",
+                )
+            )
+        )
+    ).scalar_one_or_none()
+    if key_rec is None:
+        raise HTTPException(status_code=401, detail="无效的应用 App Key")
+
+    is_primary = (
+        (key_rec.key_hash and key_rec.key_hash == key_h)
+        or key_rec.key_value == raw_key
+        or key_rec.key_value == f"sha256:{key_h}"
+    )
+    now_utc = datetime.now(timezone.utc)
+    if not is_primary and getattr(key_rec, "secondary_key_hash", "") == key_h:
+        sec_exp = getattr(key_rec, "secondary_key_expires_at", None)
+        if sec_exp is None:
+            raise HTTPException(status_code=401, detail="旧 App Key 已失效，请切换至新 Key")
+        if sec_exp.tzinfo is None:
+            sec_exp = sec_exp.replace(tzinfo=timezone.utc)
+        if sec_exp <= now_utc:
+            raise HTTPException(status_code=401, detail="旧 App Key 宽限期已过，请切换至新 Key")
+
+    if not key_rec.active:
+        raise HTTPException(status_code=401, detail=f"应用「{key_rec.name}」已被禁用")
+    if key_rec.expires_at is not None:
+        exp = key_rec.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp <= now_utc:
+            raise HTTPException(status_code=401, detail=f"应用「{key_rec.name}」的 App Key 已过期")
+    if (key_rec.ip_whitelist or "").strip():
+        client_ip = extract_client_ip(request)
+        if not _is_ip_allowed(client_ip, key_rec.ip_whitelist):
+            raise HTTPException(status_code=403, detail=f"来源 IP ({client_ip or 'unknown'}) 不在应用访问白名单内")
+    return key_rec
 
 
 @ext_protocols_router.post("/v1/videos/generations")
@@ -863,11 +928,16 @@ async def openai_videos_generations(
     request: Request,
     authorization: str | None = Header(default=None),
     x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
+    x_omnigate_tags: str | None = Header(default=None, alias="X-OmniGate-Tags"),
+    x_omnigate_async: str | None = Header(default=None, alias="X-OmniGate-Async"),
+    x_omnigate_wait: str | None = Header(default=None, alias="X-OmniGate-Wait"),
+    x_omnigate_wait_timeout: str | None = Header(default=None, alias="X-OmniGate-Wait-Timeout"),
     db: AsyncSession = Depends(get_db),
 ):
-    """统一视频生成代理端点（透传上游厂商视频生成接口，并自动接入多模态分辨率/时长/Token 计费引擎）。"""
+    """统一视频生成代理端点（支持同步直传与异步任务提交/两阶段预扣结算/Sync-over-Async）。"""
     app_key = _extract_bearer_or_header(authorization)
-    req_dump = body.model_dump()
+    req_dump = body.model_dump(exclude_none=True)
     resolution = str(req_dump.get("resolution") or req_dump.get("size") or "720p").strip().lower() or "720p"
     duration_sec = float(req_dump.get("duration") or 5.0)
     ctx = PluginContext(
@@ -883,6 +953,8 @@ async def openai_videos_generations(
         },
         client_ip=extract_client_ip(request),
         caller_user=(x_omnigate_user or "").strip()[:120],
+        caller_trace_id=(x_omnigate_trace_id or "").strip()[:120],
+        cost_tags=(x_omnigate_tags or "").strip()[:255],
         db=db,
     )
     ctx.add_tag("videos")
@@ -891,6 +963,42 @@ async def openai_videos_generations(
         candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
         if not candidates:
             raise UpstreamError(503, f"模型 {body.model} 无可用路由候选", "gateway")
+
+        first_exec_cfg = parse_execution_config(getattr(candidates[0].provider_model, "execution_config_json", None))
+        model_exec_mode = str(first_exec_cfg.get("execution_mode") or "sync").strip().lower()
+        hdr_async_true = (x_omnigate_async or "").strip().lower() in {"1", "true", "yes"}
+        hdr_wait_val = (x_omnigate_wait or "").strip().lower()
+
+        is_async_dispatch = model_exec_mode == "async" or (hdr_async_true and bool(first_exec_cfg))
+        if is_async_dispatch:
+            wait_override: bool | None = body.wait
+            if body.async_mode:
+                am = body.async_mode.strip().lower()
+                if am == "sync_wait":
+                    wait_override = True
+                elif am == "async_only":
+                    wait_override = False
+            if wait_override is None and hdr_wait_val in {"1", "true", "yes"}:
+                wait_override = True
+            elif wait_override is None and hdr_wait_val in {"0", "false", "no"}:
+                wait_override = False
+
+            wait_timeout_override = body.sync_wait_timeout
+            if wait_timeout_override is None and x_omnigate_wait_timeout:
+                try:
+                    wait_timeout_override = max(0.5, min(60.0, float(x_omnigate_wait_timeout)))
+                except ValueError:
+                    wait_timeout_override = None
+
+            status_code, resp_payload, resp_headers = await submit_async_video_task(
+                ctx,
+                req_dump,
+                wait_override=wait_override,
+                wait_timeout_override=wait_timeout_override,
+                force_async_header=hdr_async_true,
+            )
+            return JSONResponse(status_code=status_code, content=resp_payload, headers=resp_headers)
+
         last_err: Exception | None = None
         for cand in candidates:
             ctx.selected_candidate = cand
@@ -981,3 +1089,31 @@ async def openai_videos_generations(
         )
     finally:
         auth_quota_plugin.release_for_ctx(ctx)
+
+
+@ext_protocols_router.get("/v1/videos/generations/{task_id}")
+@ext_protocols_router.get("/v1/tasks/{task_id}")
+async def get_async_video_task(
+    task_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询异步多模态任务状态与最终生成结果（按 App Key 严格 IDOR 隔离，终态自动 CAS 结算）。"""
+    key_rec = await _authenticate_task_app_key(db, authorization, request)
+    payload = await poll_gateway_task(db, task_id, app_key_id=key_rec.id, is_admin=False)
+    return JSONResponse(content=payload, headers={"X-OmniGate-Task-Id": task_id})
+
+
+@ext_protocols_router.delete("/v1/videos/generations/{task_id}")
+@ext_protocols_router.delete("/v1/tasks/{task_id}")
+async def delete_async_video_task(
+    task_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """取消进行中的异步多模态任务并原子释放预冻结预算。"""
+    key_rec = await _authenticate_task_app_key(db, authorization, request)
+    payload = await cancel_gateway_task(db, task_id, app_key_id=key_rec.id, is_admin=False)
+    return JSONResponse(content=payload, headers={"X-OmniGate-Task-Id": task_id})

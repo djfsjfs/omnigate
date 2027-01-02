@@ -97,6 +97,7 @@ class ProviderModel(Base):
     # Pluggable multimodal / custom rule billing (token | per_image | per_10k_chars | per_minute | per_request | tiered_matrix | custom_formula | realtime_ws | plugin)
     billing_mode: Mapped[str] = mapped_column(String(32), default="token")
     billing_config_json: Mapped[str] = mapped_column(Text, default="{}")
+    execution_config_json: Mapped[str] = mapped_column(Text, default="{}")
 
     # Off-peak pricing (e.g. DeepSeek 00:30-08:30 50% off)
     off_peak_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -156,6 +157,7 @@ class VirtualKey(Base):
     tpm_limit: Mapped[int] = mapped_column(Integer, default=0)
     budget_cny: Mapped[float] = mapped_column(Float, default=50.0)
     used_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    reserved_cny: Mapped[float] = mapped_column(Float, default=0.0)
     soft_budget_pct: Mapped[int] = mapped_column(Integer, default=0)  # 0=关闭; 1~99=触发软上限自动降级百分比
     downgrade_model: Mapped[str] = mapped_column(String(120), default="")  # 触发预算软上限后自动降级的目标逻辑模型
     budget_period: Mapped[str] = mapped_column(String(16), default="total")  # total | daily | monthly
@@ -258,6 +260,8 @@ class AuditLog(Base):
     plugin_trace_json: Mapped[str] = mapped_column(Text, default="[]")
     payload_uri: Mapped[str] = mapped_column(String(512), default="")
     trace_ref: Mapped[str] = mapped_column(String(255), default="")
+    async_task_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    task_phase: Mapped[str] = mapped_column(String(24), default="sync")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
@@ -636,3 +640,64 @@ class ExternalPluginSource(Base):
     code: Mapped[str] = mapped_column(Text, default="")
     updated_by: Mapped[str] = mapped_column(String(64), default="admin")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class GatewayTask(Base):
+    """同步/异步多模态任务生命周期与两阶段预扣/终态结算账本"""
+
+    __tablename__ = "gateway_tasks"
+    __table_args__ = (
+        Index("ix_gateway_tasks_status_next_poll", "status", "next_poll_at"),
+        Index("ix_gateway_tasks_app_created", "app_key_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    request_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    capability: Mapped[str] = mapped_column(String(32), default="videos", index=True)
+    app_key_id: Mapped[int] = mapped_column(
+        ForeignKey("virtual_keys.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    department: Mapped[str] = mapped_column(String(80), default="")
+    caller_user: Mapped[str] = mapped_column(String(120), default="")
+    cost_tags: Mapped[str] = mapped_column(String(255), default="")
+    logical_model: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    provider_id: Mapped[int] = mapped_column(
+        ForeignKey("providers.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_model_id: Mapped[int | None] = mapped_column(
+        ForeignKey("provider_models.id", ondelete="SET NULL"), nullable=True, default=None
+    )
+    provider_key_id: Mapped[int | None] = mapped_column(
+        ForeignKey("provider_api_keys.id", ondelete="SET NULL"), nullable=True, default=None
+    )
+    provider_name: Mapped[str] = mapped_column(String(100), default="")
+    provider_key_label: Mapped[str] = mapped_column(String(80), default="")
+    protocol_preset: Mapped[str] = mapped_column(String(64), default="")
+    upstream_task_id: Mapped[str] = mapped_column(String(200), default="", index=True)
+    upstream_poll_method: Mapped[str] = mapped_column(String(12), default="GET")
+    upstream_poll_url: Mapped[str] = mapped_column(String(600), default="")
+    upstream_poll_headers_json: Mapped[str] = mapped_column(Text, default="{}")
+    upstream_poll_body_json: Mapped[str] = mapped_column(Text, default="")
+    upstream_cancel_method: Mapped[str] = mapped_column(String(12), default="POST")
+    upstream_cancel_url: Mapped[str] = mapped_column(String(600), default="")
+    upstream_content_url: Mapped[str] = mapped_column(String(600), default="")
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    upstream_status: Mapped[str] = mapped_column(String(64), default="")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    billing_status: Mapped[str] = mapped_column(String(24), default="unbilled")
+    reserved_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    final_cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    billing_breakdown_json: Mapped[str] = mapped_column(Text, default="{}")
+    request_snapshot_json: Mapped[str] = mapped_column(Text, default="{}")
+    result_payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    error_message: Mapped[str] = mapped_column(String(512), default="")
+    poll_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    next_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None, index=True)
+    lease_owner: Mapped[str] = mapped_column(String(80), default="")
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
