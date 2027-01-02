@@ -1514,12 +1514,12 @@ onUnmounted(() => {
             <div
               v-if="showPresetMenu"
               @click="showPresetMenu = false"
-              class="fixed inset-0 z-20"
+              class="fixed inset-0 z-[35]"
               aria-hidden="true"
             />
             <div
               v-if="showPresetMenu"
-              class="og-card og-modal-panel border rounded-xl p-2 left-0 sm:left-auto sm:right-0 w-[min(20rem,calc(100vw-3rem))] max-h-80 overflow-y-auto absolute top-full mt-1.5 z-30 space-y-2"
+              class="og-card og-modal-panel border rounded-xl p-2 left-0 sm:left-auto sm:right-0 w-[min(20rem,calc(100vw-3rem))] max-h-80 overflow-y-auto absolute top-full mt-1.5 z-40 space-y-2"
             >
               <div class="flex items-center justify-between px-2 pt-1">
                 <span class="font-semibold text-[11px]">选择厂商 / 模态开箱模板</span>
@@ -1848,7 +1848,7 @@ onUnmounted(() => {
           <table class="w-full text-left">
             <thead class="og-surface og-muted border-b og-border">
               <tr>
-                <th class="px-3.5 py-2.5 font-medium sticky left-0 z-[3] og-surface border-r og-border">档位名称</th>
+                <th class="px-3.5 py-2.5 font-medium sticky left-0 z-[3] og-surface border-r og-border shadow-[2px_0_6px_-2px_rgba(15,23,42,0.08)]">档位名称</th>
                 <th v-for="col in tierColumns" :key="col" class="px-3.5 py-2.5 font-medium text-right">
                   <div class="inline-flex items-center justify-end gap-1">
                     <span>{{ RATE_LABEL_MAP[col] || col }}</span>
@@ -1875,11 +1875,11 @@ onUnmounted(() => {
               <tr
                 v-for="(tr, rIdx) in tierRows"
                 :key="'tr-' + rIdx"
-                :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'og-row-hover'"
+                :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'group og-row-hover'"
               >
                 <td
-                  class="px-3 py-2.5 sticky left-0 z-[2] border-r og-border"
-                  :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'bg-[var(--og-card)]'"
+                  class="px-3 py-2.5 sticky left-0 z-[2] border-r og-border transition-colors shadow-[2px_0_6px_-2px_rgba(15,23,42,0.08)]"
+                  :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'bg-[var(--og-card)] group-hover:bg-[var(--og-surface)]'"
                 >
                   <div class="flex items-center gap-1.5">
                     <input
@@ -2310,7 +2310,7 @@ onUnmounted(() => {
       <!-- Simulator Sandbox -->
       <div :class="isFormulaOrMatrixMode ? 'og-step-item' : ''" class="space-y-3">
         <span v-if="isFormulaOrMatrixMode" class="og-step-dot font-mono">4</span>
-        <div class="og-surface/60 border og-border rounded-xl p-3.5 space-y-3">
+        <div class="og-surface-subtle border og-border rounded-xl p-3.5 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2.5 flex-wrap">
               <span class="font-semibold text-sm">在线试算沙盒</span>
@@ -2395,7 +2395,7 @@ onUnmounted(() => {
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left og-tabular text-[11px]">
-                <thead class="og-surface/60 og-muted border-b og-border">
+                <thead class="og-surface-subtle og-muted border-b og-border">
                   <tr>
                     <th class="px-3 py-2 font-medium">档位</th>
                     <th class="px-3 py-2 font-medium">命中档位</th>

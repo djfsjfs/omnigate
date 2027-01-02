@@ -6,6 +6,8 @@ const props = defineProps<{
   log: AuditLogItem
   canReplay: boolean
   canReadPlugins?: boolean
+  canReadModels?: boolean
+  canReadProviders?: boolean
   hasPrev?: boolean
   hasNext?: boolean
   positionLabel?: string
@@ -22,6 +24,11 @@ const emit = defineEmits<{
   (e: 'filter', payload: { kind: 'model' | 'tag' | 'plugin' | 'q'; value: string }): void
   (e: 'open-async-task', taskId: string): void
   (e: 'open-plugin', pluginName: string): void
+  (e: 'open-model', modelName: string): void
+  (e: 'open-provider', providerName: string): void
+  (e: 'filter-provider', providerName: string): void
+  (e: 'filter-department', dept: string): void
+  (e: 'filter-caller', callerUser: string): void
 }>()
 
 const viewMode = ref<'detail' | 'json'>('detail')
@@ -431,14 +438,36 @@ function copyLocal(key: string, text: string, label: string) {
               >
                 {{ log.logical_model }}
               </button>
+              <button
+                v-if="canReadModels && log.logical_model"
+                type="button"
+                @click="$emit('open-model', log.logical_model)"
+                :title="`前往模型管理查看「${log.logical_model}」配置`"
+                :aria-label="`前往模型管理查看 ${log.logical_model} 配置`"
+                class="og-btn-ghost border px-1 py-0 rounded text-[10px] leading-tight cursor-pointer"
+                style="color: var(--og-accent-text)"
+              >
+                ↗
+              </button>
               <span class="og-muted">→</span>
               <button
                 type="button"
-                @click="triggerFilter('q', log.provider_name)"
-                title="点击按此供应商筛选日志"
+                @click="log.provider_name && $emit('filter-provider', log.provider_name)"
+                title="点击按此供应商精准筛选日志"
                 class="hover:underline cursor-pointer"
               >
                 {{ log.provider_name }}
+              </button>
+              <button
+                v-if="canReadProviders && log.provider_name"
+                type="button"
+                @click="$emit('open-provider', log.provider_name)"
+                :title="`前往供应商管理查看「${log.provider_name}」配置`"
+                :aria-label="`前往供应商管理查看 ${log.provider_name} 配置`"
+                class="og-btn-ghost border px-1 py-0 rounded text-[10px] leading-tight cursor-pointer"
+                style="color: var(--og-accent-text)"
+              >
+                ↗
               </button>
               <span v-if="log.provider_key_label" class="og-muted">[{{ log.provider_key_label }}]</span>
             </div>
@@ -446,13 +475,22 @@ function copyLocal(key: string, text: string, label: string) {
           <div v-if="log.department || log.caller_user" class="min-w-0">
             <div class="og-muted text-[11px]">所属部门 / 终端用户</div>
             <div class="font-mono font-medium mt-0.5 break-all flex flex-wrap items-center gap-1">
-              <span>{{ log.department || '默认部门' }}</span>
+              <button
+                v-if="log.department"
+                type="button"
+                @click="$emit('filter-department', log.department)"
+                title="点击按此部门精准筛选日志"
+                class="hover:underline cursor-pointer"
+              >
+                {{ log.department }}
+              </button>
+              <span v-else class="og-muted">默认部门</span>
               <template v-if="log.caller_user">
                 <span class="og-muted">·</span>
                 <button
                   type="button"
-                  @click="triggerFilter('q', log.caller_user)"
-                  title="点击按该终端用户筛选日志"
+                  @click="$emit('filter-caller', log.caller_user)"
+                  title="点击按该终端用户精准筛选日志"
                   class="hover:underline cursor-pointer"
                   style="color: var(--og-accent-text)"
                 >

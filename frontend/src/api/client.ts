@@ -946,6 +946,29 @@ export interface SmtpSettingsItem {
 
 const ADMIN_TOKEN_KEY = 'omnigate_admin_token'
 let unauthorizedHandler: (() => void) | null = null
+const networkStatusListeners = new Set<(online: boolean, reason?: string) => void>()
+
+export function onNetworkStatusChange(cb: (online: boolean, reason?: string) => void): () => void {
+  networkStatusListeners.add(cb)
+  return () => {
+    networkStatusListeners.delete(cb)
+  }
+}
+
+function notifyNetworkStatus(online: boolean, reason?: string) {
+  networkStatusListeners.forEach((cb) => {
+    try {
+      cb(online, reason)
+    } catch {
+      // ignore listener errors
+    }
+  })
+}
+
+function isNetworkFetchError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return false
+  return err instanceof TypeError
+}
 
 export function getAdminToken(): string {
   return localStorage.getItem(ADMIN_TOKEN_KEY) || ''
@@ -1076,9 +1099,14 @@ export async function authFetch(url: string, init?: RequestInit, timeoutMs?: num
       headers: buildMergedHeaders(getAuthHeaders(), init?.headers),
       signal: controller ? controller.signal : init?.signal,
     })
+    notifyNetworkStatus(true)
   } catch (err: unknown) {
     if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
       throw new Error(`请求超时（超过 ${Math.round((timeoutMs || 0) / 1000)} 秒），请检查网关服务状态`)
+    }
+    if (isNetworkFetchError(err)) {
+      notifyNetworkStatus(false, err instanceof Error ? err.message : undefined)
+      throw new Error('无法连接 OmniGate 网关，请检查网络或后端服务状态')
     }
     throw err
   } finally {
@@ -1128,9 +1156,14 @@ async function req<T>(url: string, init?: RequestInit, timeoutMs?: number): Prom
       headers: buildMergedHeaders({ 'Content-Type': 'application/json', ...getAuthHeaders() }, init?.headers),
       signal: controller.signal,
     })
+    notifyNetworkStatus(true)
   } catch (err: unknown) {
     if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
       throw new Error(`请求超时（超过 ${Math.round(effectiveMs / 1000)} 秒），请检查网关或上游服务状态`)
+    }
+    if (isNetworkFetchError(err)) {
+      notifyNetworkStatus(false, err instanceof Error ? err.message : undefined)
+      throw new Error('无法连接 OmniGate 网关，请检查网络或后端服务状态')
     }
     throw err
   } finally {
@@ -1435,13 +1468,31 @@ export const api = {
     req<VirtualKeyItem>(`/api/keys/${id}/revoke-secondary`, { method: 'POST' }),
   deleteKey: (id: number) => req<{ ok: boolean; id: number; name: string }>(`/api/keys/${id}`, { method: 'DELETE' }),
   resetKeyBudget: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/reset-budget`, { method: 'POST' }),
+  batchUpdateKeyStatus: (keyIds: number[], active: boolean) =>
+    req<{ ok: boolean; updated_count: number; skipped_count: number; active: boolean; key_ids: number[] }>(
+      '/api/keys/batch-status',
+      {
+        method: 'POST',
+        body: JSON.stringify({ key_ids: keyIds, active }),
+      }
+    ),
 
-  getLogs: (tag = 'all', task_phase?: string, status_code?: number | null) => {
+  getLogs: (
+    tag = 'all',
+    task_phase?: string,
+    status_code?: number | null,
+    provider?: string,
+    department?: string,
+    caller_user?: string
+  ) => {
     const qs = new URLSearchParams({ tag })
     if (task_phase && task_phase !== 'all') qs.set('task_phase', task_phase)
     if (typeof status_code === 'number' && status_code >= 100) {
       qs.set('status_code', String(Math.trunc(status_code)))
     }
+    if (provider && provider.trim()) qs.set('provider', provider.trim())
+    if (department && department.trim()) qs.set('department', department.trim())
+    if (caller_user && caller_user.trim()) qs.set('caller_user', caller_user.trim())
     return req<AuditLogItem[]>(`/api/logs?${qs.toString()}`)
   },
   getLogsPaginated: (params: {
@@ -1451,6 +1502,9 @@ export const api = {
     q?: string
     model?: string
     plugin?: string
+    provider?: string
+    department?: string
+    caller_user?: string
     task_phase?: string
     hours?: number
     limit?: number
@@ -1465,6 +1519,9 @@ export const api = {
     if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     if (params.model && params.model.trim()) qs.set('model', params.model.trim())
     if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
+    if (params.provider && params.provider.trim()) qs.set('provider', params.provider.trim())
+    if (params.department && params.department.trim()) qs.set('department', params.department.trim())
+    if (params.caller_user && params.caller_user.trim()) qs.set('caller_user', params.caller_user.trim())
     if (params.task_phase && params.task_phase !== 'all') qs.set('task_phase', params.task_phase)
     if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
     qs.set('limit', String(params.limit ?? 25))
@@ -1481,6 +1538,9 @@ export const api = {
       task_phase?: string
       model?: string
       plugin?: string
+      provider?: string
+      department?: string
+      caller_user?: string
       hours?: number
       max_rows?: number
     } = {}
@@ -1496,6 +1556,9 @@ export const api = {
     if (params.task_phase && params.task_phase !== 'all') qs.set('task_phase', params.task_phase)
     if (params.model && params.model.trim()) qs.set('model', params.model.trim())
     if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
+    if (params.provider && params.provider.trim()) qs.set('provider', params.provider.trim())
+    if (params.department && params.department.trim()) qs.set('department', params.department.trim())
+    if (params.caller_user && params.caller_user.trim()) qs.set('caller_user', params.caller_user.trim())
     if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
     if (params.max_rows && params.max_rows > 0) qs.set('max_rows', String(Math.trunc(params.max_rows)))
     const res = await authFetch(`/api/logs/export?${qs.toString()}`, undefined, 120_000)
