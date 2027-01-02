@@ -14,6 +14,8 @@ const props = defineProps<{
   canManageModels: boolean
   canManageSmtp?: boolean
   canReadModels?: boolean
+  canReadApps?: boolean
+  canAccessHub?: boolean
   initialTab?: 'inbox' | 'smtp'
   formatTime: (iso: string | null) => string
   confirmAction?: (opts: {
@@ -29,6 +31,8 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'refresh'): void
   (e: 'jump-model', modelName: string): void
+  (e: 'jump-enterprise-hub', tab: string): void
+  (e: 'jump-near-budget'): void
   (e: 'toast', msg: string, tone?: 'success' | 'error' | 'warn' | 'info'): void
 }>()
 
@@ -125,6 +129,21 @@ function handleNotificationCardClick(item: InAppNotificationItem) {
     return
   }
   markRead(item)
+}
+
+function handleJumpRelatedModel(item: InAppNotificationItem) {
+  markRead(item)
+  emit('jump-model', item.related_model)
+}
+
+function handleJumpEnterpriseHub(item: InAppNotificationItem, tab: string) {
+  markRead(item)
+  emit('jump-enterprise-hub', tab)
+}
+
+function handleJumpNearBudget(item: InAppNotificationItem) {
+  markRead(item)
+  emit('jump-near-budget')
 }
 
 // SMTP config state
@@ -526,17 +545,45 @@ onMounted(() => {
               <span class="og-muted font-mono text-[10px] shrink-0">{{ formatTime(item.created_at) }}</span>
             </div>
             <div class="whitespace-pre-wrap og-muted leading-relaxed pl-1">{{ item.content }}</div>
-            <div class="flex items-center justify-between pt-1">
-              <button
-                v-if="item.related_model && canReadModels !== false"
-                type="button"
-                @click.stop="$emit('jump-model', item.related_model)"
-                class="og-action-link text-[11px]"
-                style="color: var(--og-accent-text)"
-              >
-                查看模型「{{ item.related_model }}」→
-              </button>
-              <span v-else />
+            <div class="flex items-center justify-between gap-2 flex-wrap pt-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <button
+                  v-if="item.related_model && canReadModels !== false"
+                  type="button"
+                  @click.stop="handleJumpRelatedModel(item)"
+                  class="og-action-link text-[11px]"
+                  style="color: var(--og-accent-text)"
+                >
+                  查看模型「{{ item.related_model }}」→
+                </button>
+                <button
+                  v-if="item.category === 'approval' && canAccessHub !== false"
+                  type="button"
+                  @click.stop="handleJumpEnterpriseHub(item, 'approvals')"
+                  class="og-action-link text-[11px]"
+                  style="color: var(--og-accent-text)"
+                >
+                  前往审批流处理 →
+                </button>
+                <button
+                  v-if="item.category === 'finops_report' && canAccessHub !== false"
+                  type="button"
+                  @click.stop="handleJumpEnterpriseHub(item, 'finops')"
+                  class="og-action-link text-[11px]"
+                  style="color: var(--og-accent-text)"
+                >
+                  查看部门预算池 →
+                </button>
+                <button
+                  v-if="item.category === 'finops_report' && item.level === 'warning' && canReadApps !== false"
+                  type="button"
+                  @click.stop="handleJumpNearBudget(item)"
+                  class="og-action-link text-[11px]"
+                  style="color: var(--og-warn-text)"
+                >
+                  查看 ≥80% 高危应用 →
+                </button>
+              </div>
               <span v-if="item.is_read" class="text-[10px] og-muted">已读</span>
               <button
                 v-else

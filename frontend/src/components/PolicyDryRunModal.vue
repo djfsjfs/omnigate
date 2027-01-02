@@ -7,40 +7,68 @@ const props = defineProps<{
   apps: VirtualKeyItem[]
   pluginTitle: (name: string) => string
   canReadPlugins?: boolean
+  initialModel?: string
+  initialAppId?: number | null
+  initialMessages?: { role: string; content: string }[]
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'open-plugin', pluginName: string): void
   (e: 'copy', text: string, label: string): void
+  (
+    e: 'open-in-playground',
+    payload: { model: string; appId: number | null; messages: { role: string; content: string }[] }
+  ): void
 }>()
 
 type SampleKind = 'pii' | 'inject' | 'route' | 'compliance' | 'long_context' | 'multi_turn'
 
-const model = ref(props.models[0]?.model || 'auto-route')
-const appId = ref<number | null>(props.apps[0]?.id ?? null)
-const inputMode = ref<'prompt' | 'messages'>('prompt')
+const DEFAULT_MULTI_TURN_JSON = JSON.stringify(
+  [
+    { role: 'system', content: '你是企业客服助手，请礼貌简洁回答。' },
+    { role: 'user', content: '我想查询订单 #20260401 的物流进度。' },
+    { role: 'assistant', content: '好的，请提供您下单预留的手机号以便核验。' },
+    { role: 'user', content: '手机号 13812345678，邮箱 zhangsan@example.com。' },
+  ],
+  null,
+  2
+)
+
+const model = ref(props.initialModel?.trim() || props.models[0]?.model || 'auto-route')
+const appId = ref<number | null>(
+  props.initialAppId !== undefined ? props.initialAppId : (props.apps[0]?.id ?? null)
+)
+const inputMode = ref<'prompt' | 'messages'>(props.initialMessages?.length ? 'messages' : 'prompt')
 const prompt = ref('请帮我给客户 13812345678（邮箱 zhangsan@example.com）写一封订单致歉邮件。')
 const messagesJson = ref(
-  JSON.stringify(
-    [
-      { role: 'system', content: '你是企业客服助手，请礼貌简洁回答。' },
-      { role: 'user', content: '我想查询订单 #20260401 的物流进度。' },
-      { role: 'assistant', content: '好的，请提供您下单预留的手机号以便核验。' },
-      { role: 'user', content: '手机号 13812345678，邮箱 zhangsan@example.com。' },
-    ],
-    null,
-    2
-  )
+  props.initialMessages?.length ? JSON.stringify(props.initialMessages, null, 2) : DEFAULT_MULTI_TURN_JSON
 )
 
 const running = ref(false)
 const errorText = ref('')
 const result = ref<DryRunResult | null>(null)
 const resultStale = ref(false)
-const messagesViewMode = ref<'chat' | 'json'>('chat')
+const messagesViewMode = ref<'chat' | 'diff' | 'json'>('chat')
+const submittedMessagesSnapshot = ref<{ role: string; content: string }[]>([])
 const copiedMessages = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(
+  () => [props.initialModel, props.initialAppId, props.initialMessages] as const,
+  ([initModel, initAppId, initMsgs]) => {
+    if (initModel && initModel.trim()) {
+      model.value = initModel.trim()
+    }
+    if (initAppId !== undefined) {
+      appId.value = initAppId
+    }
+    if (initMsgs && initMsgs.length) {
+      inputMode.value = 'messages'
+      messagesJson.value = JSON.stringify(initMsgs, null, 2)
+    }
+  }
+)
 
 watch(
   () => props.apps,
@@ -136,6 +164,140 @@ function formatMessagesInput() {
   messagesJson.value = JSON.stringify(parsedMessagesCheck.value.messages, null, 2)
 }
 
+interface MessageDiffRow {
+  kind: 'added' | 'modified' | 'removed' | 'unchanged'
+  role: string
+  beforeContent?: string
+  afterContent?: string
+}
+
+const messageDiffRows = computed<MessageDiffRow[]>(() => {
+  if (!result.value) return []
+  const before = submittedMessagesSnapshot.value
+  const after = (result.value.final_messages || []).map((m) => ({
+    role: m.role,
+    content: formatMessageContent(m.content),
+  }))
+
+  const n = before.length
+  const m = after.length
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      if (before[i].role === after[j].role && before[i].content === after[j].content) {
+        dp[i][j] = dp[i + 1][j + 1] + 1
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1])
+      }
+    }
+  }
+
+  const anchors: [number, number][] = []
+  let bi = 0
+  let ai = 0
+  while (bi < n && ai < m) {
+    if (before[bi].role === after[ai].role && before[bi].content === after[ai].content) {
+      anchors.push([bi, ai])
+      bi++
+      ai++
+    } else if (dp[bi + 1][ai] >= dp[bi][ai + 1]) {
+      bi++
+    } else {
+      ai++
+    }
+  }
+  anchors.push([n, m])
+
+  const rows: MessageDiffRow[] = []
+  let prevB = 0
+  let prevA = 0
+
+  for (const [endB, endA] of anchors) {
+    const bSlice = before.slice(prevB, endB)
+    const aSlice = after.slice(prevA, endA)
+    const usedB = new Set<number>()
+    const pairedAfterToBefore = new Map<number, number>()
+
+    for (let j = 0; j < aSlice.length; j++) {
+      for (let i = 0; i < bSlice.length; i++) {
+        if (!usedB.has(i) && bSlice[i].role === aSlice[j].role) {
+          usedB.add(i)
+          pairedAfterToBefore.set(j, i)
+          break
+        }
+      }
+    }
+
+    for (let i = 0; i < bSlice.length; i++) {
+      if (!usedB.has(i)) {
+        rows.push({
+          kind: 'removed',
+          role: bSlice[i].role,
+          beforeContent: bSlice[i].content,
+        })
+      }
+    }
+    for (let j = 0; j < aSlice.length; j++) {
+      const matchedIdx = pairedAfterToBefore.get(j)
+      if (matchedIdx !== undefined) {
+        rows.push({
+          kind: 'modified',
+          role: aSlice[j].role,
+          beforeContent: bSlice[matchedIdx].content,
+          afterContent: aSlice[j].content,
+        })
+      } else {
+        rows.push({
+          kind: 'added',
+          role: aSlice[j].role,
+          afterContent: aSlice[j].content,
+        })
+      }
+    }
+
+    if (endB < n && endA < m) {
+      rows.push({
+        kind: 'unchanged',
+        role: after[endA].role,
+        beforeContent: before[endB].content,
+        afterContent: after[endA].content,
+      })
+    }
+    prevB = endB + 1
+    prevA = endA + 1
+  }
+
+  return rows
+})
+
+const messageDiffStats = computed(() => {
+  let added = 0
+  let modified = 0
+  let removed = 0
+  let unchanged = 0
+  for (const r of messageDiffRows.value) {
+    if (r.kind === 'added') added++
+    else if (r.kind === 'modified') modified++
+    else if (r.kind === 'removed') removed++
+    else unchanged++
+  }
+  return { added, modified, removed, unchanged, changedTotal: added + modified + removed }
+})
+
+function openInPlayground() {
+  if (!result.value || result.value.blocked) return
+  const msgs = submittedMessagesSnapshot.value.length
+    ? submittedMessagesSnapshot.value
+    : inputMode.value === 'messages'
+      ? parsedMessagesCheck.value.messages
+      : [{ role: 'user', content: prompt.value }]
+  emit('open-in-playground', {
+    model: result.value.routed_model || model.value,
+    appId: appId.value,
+    messages: msgs.map((item) => ({ role: item.role, content: item.content })),
+  })
+}
+
 function copyFinalMessages() {
   if (!result.value) return
   emit('copy', JSON.stringify(result.value.final_messages, null, 2), '仿真最终 Messages')
@@ -201,6 +363,10 @@ async function runSimulation() {
   result.value = null
   resultStale.value = false
   try {
+    const submittedInput =
+      inputMode.value === 'messages'
+        ? parsedMessagesCheck.value.messages.map((item) => ({ role: item.role, content: item.content }))
+        : [{ role: 'user', content: prompt.value }]
     const body =
       inputMode.value === 'messages'
         ? {
@@ -215,6 +381,7 @@ async function runSimulation() {
           }
     const res = await api.dryRunPlugins(body)
     if (seq !== runSeq) return
+    submittedMessagesSnapshot.value = submittedInput
     result.value = res
     resultStale.value =
       JSON.stringify([model.value, appId.value, inputMode.value, prompt.value, messagesJson.value]) !== reqKey
@@ -257,6 +424,12 @@ async function runSimulation() {
             <select v-model="model" class="og-input w-full border rounded-lg px-3 py-2 font-mono cursor-pointer">
               <option value="auto-route">auto-route（智能路由测试）</option>
               <option v-for="m in models.filter((x) => x.model !== 'auto-route')" :key="m.model" :value="m.model">{{ m.model }}</option>
+              <option
+                v-if="model && model !== 'auto-route' && !models.some((x) => x.model === model)"
+                :value="model"
+              >
+                {{ model }}
+              </option>
             </select>
           </div>
           <div>
@@ -439,6 +612,21 @@ async function runSimulation() {
                   </button>
                   <button
                     type="button"
+                    @click="messagesViewMode = 'diff'"
+                    :class="messagesViewMode === 'diff' ? 'og-seg-active' : 'og-muted'"
+                    class="px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition inline-flex items-center gap-1"
+                  >
+                    <span>改写对比 (Diff)</span>
+                    <span
+                      v-if="messageDiffStats.changedTotal > 0"
+                      class="font-mono text-[9px] px-1 rounded-full"
+                      :class="messagesViewMode === 'diff' ? 'bg-white/20 text-white' : 'og-badge-warn'"
+                    >
+                      {{ messageDiffStats.changedTotal }}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     @click="messagesViewMode = 'json'"
                     :class="messagesViewMode === 'json' ? 'og-seg-active' : 'og-muted'"
                     class="px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition"
@@ -471,6 +659,114 @@ async function runSimulation() {
                     <span v-if="seg.isPii" class="og-badge-warn px-1 py-0 rounded font-semibold mx-0.5">{{ seg.text }}</span>
                     <span v-else>{{ seg.text }}</span>
                   </template>
+                </div>
+              </div>
+            </div>
+
+            <div v-else-if="messagesViewMode === 'diff'" class="p-3 space-y-2.5 max-h-64 overflow-y-auto">
+              <div class="flex flex-wrap items-center gap-1.5 text-[10px] og-tabular">
+                <span class="og-badge-success px-2 py-0.5 rounded-full font-medium">
+                  + 策略注入 {{ messageDiffStats.added }}
+                </span>
+                <span class="og-badge-warn px-2 py-0.5 rounded-full font-medium">
+                  ~ 内容脱敏/改写 {{ messageDiffStats.modified }}
+                </span>
+                <span class="og-badge-danger px-2 py-0.5 rounded-full font-medium">
+                  - 上下文裁剪 {{ messageDiffStats.removed }}
+                </span>
+                <span class="og-surface border og-muted px-2 py-0.5 rounded-full">
+                  未变更 {{ messageDiffStats.unchanged }}
+                </span>
+              </div>
+
+              <div
+                v-for="(row, dIdx) in messageDiffRows"
+                :key="dIdx"
+                :class="[
+                  row.kind === 'added'
+                    ? 'og-card border border-l-[3px]'
+                    : row.kind === 'modified'
+                      ? 'og-card border border-l-[3px]'
+                      : row.kind === 'removed'
+                        ? 'og-card border border-l-[3px] opacity-85'
+                        : 'og-surface border opacity-75',
+                ]"
+                :style="
+                  row.kind === 'added'
+                    ? 'border-left-color: var(--og-success-text)'
+                    : row.kind === 'modified'
+                      ? 'border-left-color: var(--og-warn-text)'
+                      : row.kind === 'removed'
+                        ? 'border-left-color: var(--og-danger-text)'
+                        : ''
+                "
+                class="rounded-lg p-2.5 space-y-1.5"
+              >
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    v-if="row.kind === 'added'"
+                    class="og-badge-success px-1.5 py-0 rounded text-[10px] font-semibold"
+                  >
+                    + 策略注入
+                  </span>
+                  <span
+                    v-else-if="row.kind === 'modified'"
+                    class="og-badge-warn px-1.5 py-0 rounded text-[10px] font-semibold"
+                  >
+                    ~ 内容脱敏/改写
+                  </span>
+                  <span
+                    v-else-if="row.kind === 'removed'"
+                    class="og-badge-danger px-1.5 py-0 rounded text-[10px] font-semibold"
+                  >
+                    - 上下文裁剪
+                  </span>
+                  <span v-else class="og-surface border og-muted px-1.5 py-0 rounded text-[10px]">
+                    未变更
+                  </span>
+                  <span :class="roleBadgeClass(row.role)" class="px-1.5 py-0 rounded font-mono text-[10px] uppercase">
+                    {{ row.role }}
+                  </span>
+                </div>
+
+                <div
+                  v-if="row.kind === 'added'"
+                  class="font-mono text-[11px] whitespace-pre-wrap break-words leading-relaxed"
+                >
+                  <template v-for="(seg, sIdx) in splitPiiSegments(row.afterContent || '')" :key="sIdx">
+                    <span v-if="seg.isPii" class="og-badge-warn px-1 py-0 rounded font-semibold mx-0.5">{{ seg.text }}</span>
+                    <span v-else>{{ seg.text }}</span>
+                  </template>
+                </div>
+
+                <div v-else-if="row.kind === 'modified'" class="space-y-1.5 font-mono text-[11px]">
+                  <div
+                    class="rounded px-2 py-1 whitespace-pre-wrap break-words line-through opacity-75"
+                    style="background-color: color-mix(in srgb, var(--og-danger-soft) 50%, transparent); color: var(--og-danger-text)"
+                  >
+                    {{ row.beforeContent }}
+                  </div>
+                  <div
+                    class="rounded px-2 py-1 whitespace-pre-wrap break-words leading-relaxed"
+                    style="background-color: color-mix(in srgb, var(--og-warn-soft) 45%, transparent)"
+                  >
+                    <template v-for="(seg, sIdx) in splitPiiSegments(row.afterContent || '')" :key="sIdx">
+                      <span v-if="seg.isPii" class="og-badge-warn px-1 py-0 rounded font-semibold mx-0.5">{{ seg.text }}</span>
+                      <span v-else>{{ seg.text }}</span>
+                    </template>
+                  </div>
+                </div>
+
+                <div
+                  v-else-if="row.kind === 'removed'"
+                  class="font-mono text-[11px] whitespace-pre-wrap break-words line-through leading-relaxed"
+                  style="color: var(--og-danger-text)"
+                >
+                  {{ row.beforeContent }}
+                </div>
+
+                <div v-else class="font-mono text-[11px] whitespace-pre-wrap break-words og-muted leading-relaxed">
+                  {{ row.afterContent }}
                 </div>
               </div>
             </div>
@@ -580,7 +876,15 @@ async function runSimulation() {
           <kbd class="og-kbd">Ctrl+Enter</kbd>
           <span>快速仿真</span>
         </span>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
+          <button
+            v-if="result && !result.blocked"
+            type="button"
+            @click="openInPlayground"
+            class="og-badge-accent px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+          >
+            带入在线调试实测 →
+          </button>
           <button type="button" @click="$emit('close')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">
             关闭
           </button>

@@ -868,6 +868,8 @@ export interface StatsData {
   }[]
   timeseries?: {
     label: string
+    bucket_start?: string
+    bucket_end?: string
     requests: number
     errors: number
     avg_ttft_ms: number
@@ -1483,7 +1485,9 @@ export const api = {
     status_code?: number | null,
     provider?: string,
     department?: string,
-    caller_user?: string
+    caller_user?: string,
+    start_time?: string,
+    end_time?: string
   ) => {
     const qs = new URLSearchParams({ tag })
     if (task_phase && task_phase !== 'all') qs.set('task_phase', task_phase)
@@ -1493,6 +1497,8 @@ export const api = {
     if (provider && provider.trim()) qs.set('provider', provider.trim())
     if (department && department.trim()) qs.set('department', department.trim())
     if (caller_user && caller_user.trim()) qs.set('caller_user', caller_user.trim())
+    if (start_time && start_time.trim()) qs.set('start_time', start_time.trim())
+    if (end_time && end_time.trim()) qs.set('end_time', end_time.trim())
     return req<AuditLogItem[]>(`/api/logs?${qs.toString()}`)
   },
   getLogsPaginated: (params: {
@@ -1507,6 +1513,8 @@ export const api = {
     caller_user?: string
     task_phase?: string
     hours?: number
+    start_time?: string
+    end_time?: string
     limit?: number
     offset?: number
   }) => {
@@ -1524,6 +1532,8 @@ export const api = {
     if (params.caller_user && params.caller_user.trim()) qs.set('caller_user', params.caller_user.trim())
     if (params.task_phase && params.task_phase !== 'all') qs.set('task_phase', params.task_phase)
     if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
+    if (params.start_time && params.start_time.trim()) qs.set('start_time', params.start_time.trim())
+    if (params.end_time && params.end_time.trim()) qs.set('end_time', params.end_time.trim())
     qs.set('limit', String(params.limit ?? 25))
     qs.set('offset', String(params.offset ?? 0))
     return req<PaginatedLogsResponse>(`/api/logs?${qs.toString()}`)
@@ -1542,6 +1552,8 @@ export const api = {
       department?: string
       caller_user?: string
       hours?: number
+      start_time?: string
+      end_time?: string
       max_rows?: number
     } = {}
   ): Promise<{ blob: Blob; filename: string; truncated: boolean }> => {
@@ -1560,6 +1572,8 @@ export const api = {
     if (params.department && params.department.trim()) qs.set('department', params.department.trim())
     if (params.caller_user && params.caller_user.trim()) qs.set('caller_user', params.caller_user.trim())
     if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
+    if (params.start_time && params.start_time.trim()) qs.set('start_time', params.start_time.trim())
+    if (params.end_time && params.end_time.trim()) qs.set('end_time', params.end_time.trim())
     if (params.max_rows && params.max_rows > 0) qs.set('max_rows', String(Math.trunc(params.max_rows)))
     const res = await authFetch(`/api/logs/export?${qs.toString()}`, undefined, 120_000)
     if (!res.ok) {

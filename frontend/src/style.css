@@ -776,6 +776,54 @@ button.og-badge-danger:active:not(:disabled) {
   pointer-events: none;
 }
 
+/* R7-UI-02: OTP / TOTP 6-digit verification input */
+.og-otp-input {
+  height: 2.75rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.45em;
+  text-indent: 0.45em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* R7-UI-09: Floating glassmorphic bulk action bar */
+.og-float-bar {
+  background-color: color-mix(in srgb, var(--og-card) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-left: 3px solid var(--og-accent);
+  box-shadow: var(--og-shadow-elevated);
+}
+
+/* R7-UI-10: Interactive click-to-filter table cell */
+.og-filter-cell {
+  border-radius: 0.25rem;
+  padding: 0 0.2rem;
+  margin: 0 -0.2rem;
+  transition: background-color 0.14s ease;
+}
+.og-filter-cell:hover {
+  background-color: var(--og-accent-soft);
+}
+
+/* R7-UI-10: Audit log semantic row left-rail indicators */
+.og-log-row-danger {
+  background-color: color-mix(in srgb, var(--og-danger-soft) 55%, transparent);
+}
+.og-log-row-danger > td:first-child {
+  box-shadow: inset 3px 0 0 var(--og-danger-text);
+}
+.og-log-row-warn > td:first-child {
+  box-shadow: inset 3px 0 0 var(--og-warn-text);
+}
+.og-log-row-info > td:first-child {
+  box-shadow: inset 3px 0 0 var(--og-info-text);
+}
+.og-log-row-success > td:first-child {
+  box-shadow: inset 3px 0 0 var(--og-success-text);
+}
+
 } /* end @layer components */
 
 /* Smooth entry animations */
@@ -1036,6 +1084,10 @@ tr[tabindex]:focus-visible {
 }
 tr[tabindex]:focus-visible > td:first-child {
   box-shadow: inset 3px 0 0 var(--og-accent);
+}
+svg g[tabindex]:focus-visible > rect:first-child {
+  stroke: var(--og-focus-ring);
+  stroke-width: 1.5;
 }
 
 .og-cot-details summary {

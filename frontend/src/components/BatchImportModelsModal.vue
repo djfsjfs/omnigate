@@ -5,6 +5,7 @@ import { api, type ProviderItem } from '../api/client'
 const props = defineProps<{
   provider: ProviderItem
   existingModelNames: string[]
+  initialDiscoveredModels?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -12,11 +13,24 @@ const emit = defineEmits<{
   (e: 'imported', created: string[], skipped: string[]): void
 }>()
 
+const initialDiscovered = Array.from(
+  new Set(
+    [
+      ...(props.initialDiscoveredModels || []).map((m) => m.trim()).filter(Boolean),
+      ...(props.provider.suggested_models || []),
+    ]
+  )
+)
+
 const probing = ref(false)
 const importing = ref(false)
-const probeNote = ref('')
+const probeNote = ref(
+  props.initialDiscoveredModels?.length
+    ? `已自动带入上游已发现的 ${props.initialDiscoveredModels.length} 个模型，可直接勾选导入或重新拉取刷新。`
+    : ''
+)
 const importError = ref('')
-const discoveredList = ref<string[]>([...(props.provider.suggested_models || [])])
+const discoveredList = ref<string[]>(initialDiscovered)
 const customInput = ref('')
 const searchQuery = ref('')
 const hideExisting = ref(false)
@@ -115,6 +129,17 @@ watch(customInput, (rawVal) => {
   }
   prevCustomAutoSet = nextCustom
 })
+
+watch(
+  () => props.initialDiscoveredModels,
+  (list) => {
+    if (!list?.length) return
+    const cleaned = list.map((m) => m.trim()).filter(Boolean)
+    if (cleaned.length) {
+      discoveredList.value = Array.from(new Set([...cleaned, ...discoveredList.value]))
+    }
+  }
+)
 
 watch(candidateModels, (list) => {
   const candSet = new Set(list)

@@ -2365,7 +2365,9 @@ async def list_keys(
 def _parse_optional_iso_dt(raw: str | None) -> datetime | None:
     if not raw or not raw.strip():
         return None
-    s = raw.strip().replace("Z", "+00:00")
+    s = raw.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
     except ValueError as exc:
@@ -2864,6 +2866,8 @@ async def _build_audit_log_filters(
     caller_user: str = "",
     plugin: str = "",
     hours: int | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
 ) -> list[Any]:
     filters: list[Any] = []
     if allowed_keys is not None:
@@ -2890,7 +2894,14 @@ async def _build_audit_log_filters(
         filters.append(AuditLog.department == department.strip())
     if caller_user.strip():
         filters.append(AuditLog.caller_user == caller_user.strip())
-    if hours is not None and hours > 0:
+    start_dt = _parse_optional_iso_dt(start_time)
+    end_dt = _parse_optional_iso_dt(end_time)
+    if start_dt is not None or end_dt is not None:
+        if start_dt is not None:
+            filters.append(AuditLog.created_at >= start_dt)
+        if end_dt is not None:
+            filters.append(AuditLog.created_at < end_dt)
+    elif hours is not None and hours > 0:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         filters.append(AuditLog.created_at >= cutoff)
     plugin_clean = plugin.strip()
@@ -2974,10 +2985,14 @@ async def export_audit_logs(
     caller_user: str = Query(default=""),
     plugin: str = Query(default=""),
     hours: int | None = Query(default=None, ge=1, le=720),
+    start_time: str | None = Query(default=None),
+    end_time: str | None = Query(default=None),
     max_rows: int = Query(default=2000, ge=1, le=5000),
     principal: AuthPrincipal = Depends(require_perm("logs:read")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    _parse_optional_iso_dt(start_time)
+    _parse_optional_iso_dt(end_time)
     allowed_keys = await _visible_key_filters(db, principal)
     if allowed_keys is not None and not allowed_keys:
         rows: list[AuditLog] = []
@@ -2995,6 +3010,8 @@ async def export_audit_logs(
             caller_user=caller_user,
             plugin=plugin,
             hours=hours,
+            start_time=start_time,
+            end_time=end_time,
         )
         stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).limit(max_rows + 1)
         rows = list((await db.execute(stmt)).scalars().all())
@@ -3103,12 +3120,16 @@ async def list_logs(
     caller_user: str = Query(default=""),
     plugin: str = Query(default=""),
     hours: int | None = Query(default=None, ge=1, le=720),
+    start_time: str | None = Query(default=None),
+    end_time: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     paginated: bool = Query(default=False),
     principal: AuthPrincipal = Depends(require_perm("logs:read")),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
+    _parse_optional_iso_dt(start_time)
+    _parse_optional_iso_dt(end_time)
     allowed_keys = await _visible_key_filters(db, principal)
     if allowed_keys is not None and not allowed_keys:
         return {"items": [], "total": 0, "limit": limit, "offset": offset} if paginated else []
@@ -3126,6 +3147,8 @@ async def list_logs(
         caller_user=caller_user,
         plugin=plugin,
         hours=hours,
+        start_time=start_time,
+        end_time=end_time,
     )
 
     stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
@@ -3138,13 +3161,42 @@ async def list_logs(
     return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
+def _compute_timeseries_bucket_bounds(
+    raw_bucket: str,
+    *,
+    is_daily: bool,
+    tz_offset_h: int,
+) -> tuple[str | None, str | None]:
+    if not raw_bucket:
+        return None, None
+    fmt = "%Y-%m-%d" if is_daily else "%Y-%m-%d %H:%M"
+    try:
+        local_dt = datetime.strptime(raw_bucket, fmt)
+    except ValueError:
+        return None, None
+    local_tz = timezone(timedelta(hours=tz_offset_h))
+    start_utc = local_dt.replace(tzinfo=local_tz).astimezone(timezone.utc)
+    end_utc = start_utc + (timedelta(days=1) if is_daily else timedelta(hours=1))
+    return start_utc.isoformat(), end_utc.isoformat()
+
+
 @router.get("/stats")
 async def get_stats(
     days: int | None = Query(default=None, ge=1, le=365),
     hours: int | None = Query(default=None, ge=1, le=720),
+    time_range: str | None = Query(default=None, alias="range"),
     principal: AuthPrincipal = Depends(require_perm("overview:read")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if hours is None and days is None and time_range:
+        m_range = re.fullmatch(r"(\d+)([hdHD])", time_range.strip())
+        if m_range:
+            val = int(m_range.group(1))
+            unit = m_range.group(2).lower()
+            if unit == "h" and 1 <= val <= 720:
+                hours = val
+            elif unit == "d" and 1 <= val <= 365:
+                days = val
     allowed_keys = await _visible_key_filters(db, principal)
     if hours:
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
@@ -3322,6 +3374,11 @@ async def get_stats(
     for r in reversed(ts_rows):
         raw_bucket = str(r[0] or "")
         label = raw_bucket[5:] if len(raw_bucket) >= 10 else (raw_bucket or "未知时段")
+        bucket_start, bucket_end = _compute_timeseries_bucket_bounds(
+            raw_bucket,
+            is_daily=is_daily,
+            tz_offset_h=tz_offset_h,
+        )
         ok_cnt = int(r[3] or 0)
         ttft_sum = int(r[4] or 0)
         p_tok = int(r[6] or 0)
@@ -3329,6 +3386,8 @@ async def get_stats(
         timeseries.append(
             {
                 "label": label,
+                "bucket_start": bucket_start,
+                "bucket_end": bucket_end,
                 "requests": int(r[1] or 0),
                 "errors": int(r[2] or 0),
                 "avg_ttft_ms": int(ttft_sum / ok_cnt) if ok_cnt else 0,
