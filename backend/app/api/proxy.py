@@ -155,7 +155,10 @@ async def list_models(
         .options(selectinload(ProviderModel.provider).selectinload(Provider.api_keys))
         .where(ProviderModel.enabled.is_(True), Provider.enabled.is_(True))
     )
+    from app.core.async_protocols import parse_execution_config
+
     model_ids: set[str] = set()
+    model_meta: dict[str, dict[str, Any]] = {}
     for pm in result.scalars().all():
         p = pm.provider
         if allowed_regions is not None:
@@ -178,6 +181,34 @@ async def list_models(
                 if not any(k.id == pm.bound_key_id for k in ready_keys):
                     continue
         model_ids.add(pm.model_name)
+        exec_cfg = parse_execution_config(getattr(pm, "execution_config_json", "{}"))
+        exec_mode = "async" if str(exec_cfg.get("execution_mode") or "sync").strip().lower() == "async" else "sync"
+        out_mods = [s.strip().lower() for s in str(getattr(pm, "output_modalities", "") or "").split(",") if s.strip()]
+        b_mode = str(getattr(pm, "billing_mode", "token") or "token").strip().lower()
+        endpoints: dict[str, str] = {}
+        if exec_mode == "async" or "video" in out_mods:
+            endpoints["submit"] = "/v1/videos/generations"
+            if exec_mode == "async":
+                endpoints["poll"] = "/v1/videos/generations/{task_id}"
+                endpoints["cancel"] = "/v1/videos/generations/{task_id}"
+        elif b_mode == "realtime_ws":
+            endpoints["realtime_ws"] = "/v1/realtime"
+        elif b_mode == "per_image" or ("image" in out_mods and "text" not in out_mods):
+            endpoints["images"] = "/v1/images/generations"
+        elif b_mode == "per_10k_chars":
+            endpoints["audio_speech"] = "/v1/audio/speech"
+        elif b_mode == "per_minute":
+            endpoints["audio_transcriptions"] = "/v1/audio/transcriptions"
+        else:
+            endpoints["chat"] = "/v1/chat/completions"
+
+        existing_meta = model_meta.get(pm.model_name)
+        if existing_meta is None:
+            model_meta[pm.model_name] = {"execution_mode": exec_mode, "endpoints": endpoints}
+        else:
+            if exec_mode == "async":
+                existing_meta["execution_mode"] = "async"
+            existing_meta["endpoints"].update(endpoints)
 
     # Filter by app authorization grants
     if vk is not None:
@@ -208,7 +239,14 @@ async def list_models(
     return {
         "object": "list",
         "data": [
-            {"id": m, "object": "model", "created": now, "owned_by": "omnigate"}
+            {
+                "id": m,
+                "object": "model",
+                "created": now,
+                "owned_by": "omnigate",
+                "execution_mode": model_meta.get(m, {}).get("execution_mode", "sync"),
+                "endpoints": model_meta.get(m, {}).get("endpoints", {"chat": "/v1/chat/completions"}),
+            }
             for m in sorted(model_ids)
         ],
     }
