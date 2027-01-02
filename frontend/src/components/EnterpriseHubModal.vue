@@ -252,6 +252,66 @@ const pendingCount = computed(() => approvals.value.filter((a) => a.status === '
 const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
 const ruleSearchQuery = ref('')
 
+// R7-UE-06: Collapsible Routing Rule Hit Simulator (¥0 dry-run)
+const ruleSimOpen = ref(false)
+const ruleSimForm = ref({
+  model: 'auto-route',
+  department: '',
+  app_id: null as number | null,
+  chars: 120,
+  has_tools: false,
+  has_media: false,
+})
+
+const sortedRoutingRules = computed(() =>
+  [...routingRules.value].sort((a, b) => (a.priority - b.priority) || (a.id - b.id))
+)
+
+const ruleSimEvaluation = computed(() => {
+  const simModel = ruleSimForm.value.model.trim().toLowerCase()
+  const selectedApp =
+    ruleSimForm.value.app_id !== null
+      ? props.apps.find((a) => a.id === ruleSimForm.value.app_id) || null
+      : null
+  const effectiveDept = (ruleSimForm.value.department.trim() || selectedApp?.department || '').toLowerCase()
+  const simChars = Math.max(0, Number(ruleSimForm.value.chars) || 0)
+
+  let winner: RoutingRuleItem | null = null
+  const verdictById: Record<number, 'matched' | 'preempted' | 'unmatched' | 'disabled'> = {}
+  const preemptedByName: Record<number, string> = {}
+  let preemptedCount = 0
+
+  for (const r of sortedRoutingRules.value) {
+    if (!r.enabled) {
+      verdictById[r.id] = 'disabled'
+      continue
+    }
+    const ruleModel = (r.match_model || '*').trim().toLowerCase()
+    const modelOk = !ruleModel || ruleModel === '*' || ruleModel === simModel
+    const ruleDept = (r.match_department || '').trim().toLowerCase()
+    const deptOk = !ruleDept || ruleDept === effectiveDept
+    const appOk = r.match_app_id == null || r.match_app_id === ruleSimForm.value.app_id
+    const charsOk = !(r.min_chars > 0) || simChars >= r.min_chars
+    const toolsOk = !r.require_tools || ruleSimForm.value.has_tools
+    const mediaOk = !r.require_media || ruleSimForm.value.has_media
+
+    if (modelOk && deptOk && appOk && charsOk && toolsOk && mediaOk) {
+      if (!winner) {
+        winner = r
+        verdictById[r.id] = 'matched'
+      } else {
+        verdictById[r.id] = 'preempted'
+        preemptedByName[r.id] = winner.name
+        preemptedCount++
+      }
+    } else {
+      verdictById[r.id] = 'unmatched'
+    }
+  }
+
+  return { winner, verdictById, preemptedByName, preemptedCount }
+})
+
 const ruleStatusCounts = computed(() => {
   let enabled = 0
   let disabled = 0
@@ -264,7 +324,7 @@ const ruleStatusCounts = computed(() => {
 
 const filteredRoutingRules = computed(() => {
   const q = ruleSearchQuery.value.trim().toLowerCase()
-  return routingRules.value.filter((r) => {
+  return sortedRoutingRules.value.filter((r) => {
     if (ruleStatusFilter.value === 'enabled' && !r.enabled) return false
     if (ruleStatusFilter.value === 'disabled' && r.enabled) return false
     if (!q) return true
@@ -278,6 +338,56 @@ const filteredRoutingRules = computed(() => {
     )
   })
 })
+
+function routingRuleIndex(ruleId: number): number {
+  return sortedRoutingRules.value.findIndex((x) => x.id === ruleId)
+}
+
+async function moveRoutingRule(r: RoutingRuleItem, direction: -1 | 1) {
+  if (actionBusy.value) return
+  const list = sortedRoutingRules.value
+  const idx = list.findIndex((x) => x.id === r.id)
+  const targetIdx = idx + direction
+  if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return
+  const neighbor = list[targetIdx]
+
+  let nextSelfPriority = neighbor.priority
+  let nextNeighborPriority = r.priority
+  if (r.priority === neighbor.priority) {
+    if (direction === -1) {
+      if (r.priority > 1) {
+        nextSelfPriority = r.priority - 1
+        nextNeighborPriority = neighbor.priority
+      } else {
+        nextSelfPriority = 1
+        nextNeighborPriority = 2
+      }
+    } else {
+      if (r.priority < 999) {
+        nextSelfPriority = r.priority + 1
+        nextNeighborPriority = neighbor.priority
+      } else {
+        nextSelfPriority = 999
+        nextNeighborPriority = 998
+      }
+    }
+  }
+
+  actionBusy.value = `moveRule:${r.id}`
+  try {
+    const tasks: Promise<unknown>[] = [api.updateRoutingRule(r.id, { priority: nextSelfPriority })]
+    if (nextNeighborPriority !== neighbor.priority) {
+      tasks.push(api.updateRoutingRule(neighbor.id, { priority: nextNeighborPriority }))
+    }
+    await Promise.all(tasks)
+    emit('toast', `已调整规则「${r.name}」优先级为 P${nextSelfPriority}`, 'success')
+    await loadTabData('routing')
+  } catch (e) {
+    emit('toast', `调整优先级失败：${errMsg(e)}`, 'error')
+  } finally {
+    actionBusy.value = null
+  }
+}
 
 const hasRoutingFilter = computed(() => ruleStatusFilter.value !== 'all' || ruleSearchQuery.value.trim().length > 0)
 function resetRoutingFilters() {
@@ -887,6 +997,71 @@ async function removeDeptBudget(id: number) {
 }
 
 // ---------- Actions: #6 Approvals ----------
+const approvalModelSearch = ref('')
+
+const approvalSelectedApp = computed<VirtualKeyItem | null>(
+  () => props.apps.find((a) => a.id === approvalForm.value.app_id) ?? null
+)
+
+const approvalSelectedAppGrantedSet = computed(() => {
+  const app = approvalSelectedApp.value
+  if (!app || app.model_access_mode !== 'restricted') return new Set<string>()
+  return new Set((app.model_grants || []).filter((g) => g.enabled).map((g) => g.model_name))
+})
+
+const filteredApprovalModels = computed(() => {
+  const q = approvalModelSearch.value.trim().toLowerCase()
+  if (!q) return props.models
+  return props.models.filter((m) => m.model.toLowerCase().includes(q))
+})
+
+const approvalCurrentBudget = computed(() => Number(approvalSelectedApp.value?.budget_cny ?? 0))
+const approvalCurrentUsed = computed(() => Number(approvalSelectedApp.value?.used_cny ?? 0))
+const approvalCurrentUsedPct = computed(() => {
+  const b = approvalCurrentBudget.value
+  if (!b || b <= 0) return 0
+  return Math.min(100, Math.round((approvalCurrentUsed.value / b) * 100))
+})
+
+const approvalBudgetDelta = computed(() => {
+  const req = Number(approvalForm.value.requested_budget_cny)
+  if (!Number.isFinite(req)) return 0
+  return req - approvalCurrentBudget.value
+})
+
+const approvalBudgetTooLow = computed(() => {
+  if (approvalForm.value.request_type !== 'budget_increase' || !approvalSelectedApp.value) return false
+  const req = Number(approvalForm.value.requested_budget_cny)
+  return !Number.isFinite(req) || req <= approvalCurrentBudget.value
+})
+
+function applyBudgetQuickChip(mode: 'add50' | 'add100' | 'add500' | 'double') {
+  const base = approvalCurrentBudget.value
+  if (mode === 'add50') approvalForm.value.requested_budget_cny = Number((base + 50).toFixed(2))
+  else if (mode === 'add100') approvalForm.value.requested_budget_cny = Number((base + 100).toFixed(2))
+  else if (mode === 'add500') approvalForm.value.requested_budget_cny = Number((base + 500).toFixed(2))
+  else approvalForm.value.requested_budget_cny = Number(Math.max(10, base * 2).toFixed(2))
+}
+
+function copyApprovalSummary(a: ApprovalRequestItem) {
+  const statusLabel = a.status === 'approved' ? '已通过' : a.status === 'rejected' ? '已驳回' : '待审批'
+  const detail =
+    a.request_type === 'model_grant'
+      ? `申请开通模型：${(a.requested_models || []).join(', ')}`
+      : `申请预算提额至：¥${a.requested_budget_cny}`
+  const parts = [
+    `【OmniGate 审批工单 #${a.id} · ${statusLabel}】`,
+    `应用：${a.app_name}`,
+    detail,
+    `申请人：${a.applicant_username}`,
+    `申请理由：${a.reason || '无'}`,
+  ]
+  if (a.reviewer_username) {
+    parts.push(`审批人：${a.reviewer_username}${a.review_note ? `（意见：${a.review_note}）` : ''}`)
+  }
+  emit('copy', parts.join('\n'), `工单 #${a.id} 摘要`)
+}
+
 function toggleApprovalModel(modelName: string) {
   const list = approvalForm.value.selected_models
   const idx = list.indexOf(modelName)
@@ -910,6 +1085,10 @@ async function submitApproval() {
     (!Number.isFinite(reqBudget) || reqBudget <= 0)
   ) {
     emit('toast', '请填写大于 0 的有效目标预算金额', 'warn')
+    return
+  }
+  if (approvalBudgetTooLow.value) {
+    emit('toast', `申请目标预算须高于当前预算上限 ¥${approvalCurrentBudget.value}`, 'warn')
     return
   }
   actionBusy.value = 'submitApproval'
@@ -1132,6 +1311,22 @@ function getEffectiveMcpWhitelist(s: McpServerItem): string[] {
 function isMcpToolAllowed(s: McpServerItem, toolName: string): boolean {
   const list = getEffectiveMcpWhitelist(s)
   return list.includes('*') || list.includes(toolName)
+}
+
+function mcpAllowedCount(s: McpServerItem): number {
+  const tools = s.cached_tools || []
+  if (!tools.length) return 0
+  let cnt = 0
+  for (const t of tools) {
+    if (isMcpToolAllowed(s, t.name)) cnt++
+  }
+  return cnt
+}
+
+function mcpAllowedPct(s: McpServerItem): number {
+  const total = (s.cached_tools || []).length
+  if (!total) return 0
+  return Math.round((mcpAllowedCount(s) / total) * 100)
 }
 
 function toggleMcpToolWhitelist(s: McpServerItem, toolName: string) {
@@ -1551,8 +1746,19 @@ onMounted(() => {
 
             <div class="space-y-2.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="font-semibold og-tabular">
-                  已配置的路由规则 ({{ hasRoutingFilter ? `${filteredRoutingRules.length} / ${routingRules.length}` : routingRules.length }})
+                <div class="flex items-center gap-2 flex-wrap">
+                  <div class="font-semibold og-tabular">
+                    已配置的路由规则 ({{ hasRoutingFilter ? `${filteredRoutingRules.length} / ${routingRules.length}` : routingRules.length }})
+                  </div>
+                  <button
+                    v-if="routingRules.length"
+                    type="button"
+                    @click="ruleSimOpen = !ruleSimOpen"
+                    :class="ruleSimOpen ? 'og-badge-accent font-semibold' : 'og-btn-ghost border'"
+                    class="px-2.5 py-0.5 rounded-lg text-[11px] cursor-pointer transition"
+                  >
+                    {{ ruleSimOpen ? '收起规则命中模拟器' : '规则命中模拟器 (¥0 预演)' }}
+                  </button>
                 </div>
                 <div v-if="routingRules.length" class="flex flex-wrap items-center gap-2">
                   <div class="inline-flex items-center gap-1">
@@ -1582,6 +1788,82 @@ onMounted(() => {
                   </div>
                 </div>
               </div>
+
+              <!-- Collapsible Routing Rule Hit Simulator (R7-UE-06) -->
+              <div v-if="ruleSimOpen && routingRules.length" class="og-surface border rounded-xl p-3.5 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-semibold flex items-center gap-1.5">
+                    <span>规则命中模拟器 (¥0 预演)</span>
+                    <span class="og-badge-success px-1.5 py-0 rounded font-mono text-[10px]">按优先级实时评估</span>
+                  </div>
+                  <span class="og-muted text-[11px]">下方规则卡片会实时标记「✓ 当前命中 / 被更高优先级抢占 / 未匹配」</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div>
+                    <label class="block og-muted mb-1 text-[11px]">模拟请求模型</label>
+                    <input
+                      v-model="ruleSimForm.model"
+                      list="hub-rule-models"
+                      autocomplete="off"
+                      placeholder="如：auto-route"
+                      class="og-input w-full border rounded-lg px-2.5 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 text-[11px]">模拟应用</label>
+                    <select v-model="ruleSimForm.app_id" class="og-input w-full border rounded-lg px-2.5 py-1 cursor-pointer">
+                      <option :value="null">不指定应用</option>
+                      <option v-for="a in apps" :key="a.id" :value="a.id">
+                        {{ a.name }}{{ a.department ? ` (${a.department})` : '' }}
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 text-[11px]">模拟部门 (留空取应用部门)</label>
+                    <input
+                      v-model="ruleSimForm.department"
+                      autocomplete="off"
+                      placeholder="如：AI产品部"
+                      class="og-input w-full border rounded-lg px-2.5 py-1"
+                    />
+                  </div>
+                  <div>
+                    <label class="block og-muted mb-1 text-[11px]">模拟输入字数</label>
+                    <input
+                      v-model.number="ruleSimForm.chars"
+                      type="number"
+                      min="0"
+                      class="og-input w-full border rounded-lg px-2.5 py-1 font-mono og-tabular"
+                    />
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div class="flex items-center gap-4">
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input v-model="ruleSimForm.has_tools" type="checkbox" />
+                      <span>请求含 Tools</span>
+                    </label>
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input v-model="ruleSimForm.has_media" type="checkbox" />
+                      <span>请求含图片/媒体</span>
+                    </label>
+                  </div>
+                  <div
+                    v-if="ruleSimEvaluation.winner"
+                    class="og-badge-success px-2.5 py-1 rounded-lg text-[11px] flex items-center gap-1.5 flex-wrap"
+                  >
+                    <span class="font-semibold">✓ 命中：{{ ruleSimEvaluation.winner.name }} (P{{ ruleSimEvaluation.winner.priority }})</span>
+                    <span class="font-mono">→ {{ ruleSimEvaluation.winner.target_models.join(' → ') }}</span>
+                    <span v-if="ruleSimEvaluation.preemptedCount > 0" class="opacity-85">
+                      （另有 {{ ruleSimEvaluation.preemptedCount }} 条低优规则被抢占）
+                    </span>
+                  </div>
+                  <div v-else class="og-card border px-2.5 py-1 rounded-lg text-[11px] og-muted">
+                    未命中任何启用规则，将按默认模型路由执行
+                  </div>
+                </div>
+              </div>
+
               <div v-if="!routingRules.length" class="og-surface border rounded-xl p-5 text-center og-muted">
                 暂无自定义规则。点击上方「填入示例」再点「添加规则」即可体验。
               </div>
@@ -1594,34 +1876,109 @@ onMounted(() => {
               <div
                 v-for="r in filteredRoutingRules"
                 :key="r.id"
-                :class="editingRuleId === r.id ? 'og-card-selected' : ''"
-                class="og-card border rounded-xl px-4 py-3 flex items-center justify-between gap-3"
+                :class="[
+                  editingRuleId === r.id ? 'og-card-selected' : '',
+                  !r.enabled ? 'opacity-65 border-dashed' : '',
+                  ruleSimOpen && ruleSimEvaluation.verdictById[r.id] === 'matched'
+                    ? 'border-[var(--og-success-border)]'
+                    : '',
+                ]"
+                class="og-card border rounded-xl p-3.5 space-y-2.5 transition"
               >
-                <div class="space-y-1 min-w-0">
-                  <div class="flex items-center gap-2 flex-wrap">
-                    <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">P{{ r.priority }}</span>
-                    <span class="font-semibold">{{ r.name }}</span>
-                    <span class="og-muted">匹配模型: <span class="font-mono">{{ r.match_model }}</span></span>
-                    <span v-if="r.match_department" class="og-surface border px-1.5 py-0.5 rounded">部门={{ r.match_department }}</span>
-                    <span v-if="r.match_app_id" class="og-surface border px-1.5 py-0.5 rounded">应用={{ apps.find((a) => a.id === r.match_app_id)?.name || ('#' + r.match_app_id) }}</span>
-                    <span v-if="r.min_chars > 0" class="og-surface border px-1.5 py-0.5 rounded">字数≥{{ r.min_chars }}</span>
-                    <span v-if="r.require_tools" class="og-badge-warn px-1.5 py-0.5 rounded">Tools</span>
-                    <span v-if="r.require_media" class="og-badge-warn px-1.5 py-0.5 rounded">Media</span>
-                  </div>
-                  <div class="flex items-center gap-1.5 flex-wrap text-[11px]">
-                    <span class="og-muted">有序降级链：</span>
-                    <template v-for="(m, idx) in r.target_models" :key="m + idx">
-                      <span class="og-code px-2 py-0.5 rounded font-mono">{{ m }}</span>
-                      <span v-if="idx < r.target_models.length - 1" class="og-muted">→</span>
+                <!-- Tier 1: Header (Priority, Name, Status, Sim Verdict, Reorder & Actions) -->
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <div class="flex items-center gap-2 flex-wrap min-w-0">
+                    <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">P{{ r.priority }}</span>
+                    <span class="font-semibold text-xs">{{ r.name }}</span>
+                    <span
+                      :class="r.enabled ? 'og-badge-success' : 'og-surface border og-muted'"
+                      class="px-1.5 py-0 rounded text-[10px]"
+                    >
+                      {{ r.enabled ? '启用中' : '已停用' }}
+                    </span>
+                    <template v-if="ruleSimOpen">
+                      <span
+                        v-if="ruleSimEvaluation.verdictById[r.id] === 'matched'"
+                        class="og-badge-success px-2 py-0 rounded-full text-[10px] font-semibold"
+                      >
+                        ✓ 当前命中
+                      </span>
+                      <span
+                        v-else-if="ruleSimEvaluation.verdictById[r.id] === 'preempted'"
+                        class="og-badge-warn px-2 py-0 rounded-full text-[10px] font-medium"
+                        :title="`已被更高优先级规则「${ruleSimEvaluation.preemptedByName[r.id]}」抢占`"
+                      >
+                        被更高优先级抢占
+                      </span>
+                      <span
+                        v-else-if="ruleSimEvaluation.verdictById[r.id] === 'unmatched'"
+                        class="og-surface border og-muted px-2 py-0 rounded-full text-[10px]"
+                      >
+                        未匹配
+                      </span>
                     </template>
                   </div>
+                  <div v-if="canManagePlugins" class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      :disabled="actionBusy !== null || hasRoutingFilter || routingRuleIndex(r.id) <= 0"
+                      @click="moveRoutingRule(r, -1)"
+                      :title="hasRoutingFilter ? '清空筛选后可调整优先级顺序' : '提高优先级（上移）'"
+                      aria-label="上移优先级"
+                      class="og-btn-ghost border px-1.5 py-1 rounded-lg font-mono cursor-pointer disabled:opacity-40"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="actionBusy !== null || hasRoutingFilter || routingRuleIndex(r.id) >= sortedRoutingRules.length - 1"
+                      @click="moveRoutingRule(r, 1)"
+                      :title="hasRoutingFilter ? '清空筛选后可调整优先级顺序' : '降低优先级（下移）'"
+                      aria-label="下移优先级"
+                      class="og-btn-ghost border px-1.5 py-1 rounded-lg font-mono cursor-pointer disabled:opacity-40"
+                    >
+                      ↓
+                    </button>
+                    <button type="button" :disabled="actionBusy !== null" @click="startEditRoutingRule(r)" class="og-btn-ghost border px-2 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
+                    <button type="button" :disabled="actionBusy !== null" @click="toggleRoutingRule(r)" :class="r.enabled ? 'og-badge-success' : 'og-surface border'" class="px-2 py-1 rounded-lg cursor-pointer disabled:opacity-50">
+                      {{ r.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button type="button" :disabled="actionBusy !== null" @click="removeRoutingRule(r.id)" class="og-badge-danger px-2 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
+                  </div>
                 </div>
-                <div v-if="canManagePlugins" class="flex items-center gap-1.5 shrink-0">
-                  <button type="button" :disabled="actionBusy !== null" @click="startEditRoutingRule(r)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
-                  <button type="button" :disabled="actionBusy !== null" @click="toggleRoutingRule(r)" :class="r.enabled ? 'og-badge-success' : 'og-surface border'" class="px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">
-                    {{ r.enabled ? '启用中' : '已停用' }}
-                  </button>
-                  <button type="button" :disabled="actionBusy !== null" @click="removeRoutingRule(r.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
+
+                <!-- Tier 2: IF Condition Pills -->
+                <div class="og-surface border rounded-lg px-2.5 py-2 flex items-center gap-1.5 flex-wrap text-[11px]">
+                  <span class="og-badge-info px-1.5 py-0 rounded font-mono text-[10px] font-bold">IF</span>
+                  <span class="og-card border px-2 py-0.5 rounded font-mono">
+                    模型 = {{ r.match_model === '*' ? '任意 (*)' : r.match_model }}
+                  </span>
+                  <span v-if="r.match_department" class="og-badge-violet px-2 py-0.5 rounded">
+                    部门 = {{ r.match_department }}
+                  </span>
+                  <span v-if="r.match_app_id" class="og-badge-info px-2 py-0.5 rounded">
+                    应用 = {{ apps.find((a) => a.id === r.match_app_id)?.name || ('#' + r.match_app_id) }}
+                  </span>
+                  <span v-if="r.min_chars > 0" class="og-card border px-2 py-0.5 rounded font-mono">
+                    字数 ≥ {{ r.min_chars }}
+                  </span>
+                  <span v-if="r.require_tools" class="og-badge-warn px-2 py-0.5 rounded font-medium">含 Tools</span>
+                  <span v-if="r.require_media" class="og-badge-warn px-2 py-0.5 rounded font-medium">含图片/媒体</span>
+                </div>
+
+                <!-- Tier 3: THEN Ordered Fallback Chain Chips -->
+                <div class="flex items-center gap-1.5 flex-wrap text-[11px]">
+                  <span class="og-badge-accent px-1.5 py-0 rounded font-mono text-[10px] font-bold">THEN</span>
+                  <template v-for="(m, idx) in r.target_models" :key="m + idx">
+                    <span
+                      :class="idx === 0 ? 'og-badge-accent font-semibold' : 'og-code border'"
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono"
+                    >
+                      <span class="text-[10px] opacity-80">{{ idx + 1 }}</span>
+                      <span>{{ m }}</span>
+                    </span>
+                    <span v-if="idx < r.target_models.length - 1" class="og-muted">→</span>
+                  </template>
                 </div>
               </div>
             </div>
@@ -1736,7 +2093,7 @@ onMounted(() => {
                   />
                   <div
                     v-if="d.soft_budget_pct && d.soft_budget_pct > 0"
-                    class="absolute top-0 bottom-0 w-0.5 bg-amber-500 z-[1]"
+                    class="absolute top-0 bottom-0 w-[2px] bg-[var(--og-text)] ring-1 ring-[var(--og-card)] z-[2]"
                     :style="{ left: `${Math.min(99, d.soft_budget_pct)}%` }"
                     :title="`软上限降级阈值：${d.soft_budget_pct}%`"
                   />
@@ -1782,50 +2139,170 @@ onMounted(() => {
               </div>
             </div>
 
-            <form v-if="canSubmitApprovals !== false" autocomplete="off" @submit.prevent="submitApproval" class="og-surface border rounded-xl p-4 space-y-3">
+            <form v-if="canSubmitApprovals !== false" autocomplete="off" @submit.prevent="submitApproval" class="og-surface border rounded-xl p-4 space-y-3.5">
               <div class="font-semibold">发起新申请单</div>
-              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+
+              <!-- 2-Card Request Type Selector (R7-UI-06) -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  @click="approvalForm.request_type = 'model_grant'"
+                  :class="approvalForm.request_type === 'model_grant' ? 'og-card-selected' : 'og-card og-row-hover'"
+                  class="border rounded-xl p-3 text-left cursor-pointer transition space-y-1"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-xs">申请开通新模型权限</span>
+                    <span
+                      :class="approvalForm.request_type === 'model_grant' ? 'og-badge-accent' : 'og-surface border og-muted'"
+                      class="px-1.5 py-0 rounded text-[10px] font-mono"
+                    >
+                      model_grant
+                    </span>
+                  </div>
+                  <div class="og-muted text-[11px] leading-snug">
+                    为白名单受限应用申请追加逻辑模型访问授权，审批通过自动写入模型白名单。
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  @click="approvalForm.request_type = 'budget_increase'"
+                  :class="approvalForm.request_type === 'budget_increase' ? 'og-card-selected' : 'og-card og-row-hover'"
+                  class="border rounded-xl p-3 text-left cursor-pointer transition space-y-1"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-xs">申请提升应用预算上限</span>
+                    <span
+                      :class="approvalForm.request_type === 'budget_increase' ? 'og-badge-accent' : 'og-surface border og-muted'"
+                      class="px-1.5 py-0 rounded text-[10px] font-mono"
+                    >
+                      budget_increase
+                    </span>
+                  </div>
+                  <div class="og-muted text-[11px] leading-snug">
+                    提高应用周期或总额预算封顶，审批通过自动扩容，无需手工修改应用配置。
+                  </div>
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label class="block og-muted mb-1">申请类型</label>
-                  <select v-model="approvalForm.request_type" class="og-input w-full border rounded-lg px-2.5 py-1.5">
-                    <option value="model_grant">申请开通新模型权限</option>
-                    <option value="budget_increase">申请提升应用预算上限</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="block og-muted mb-1">目标应用 *</label>
-                  <select v-model.number="approvalForm.app_id" class="og-input w-full border rounded-lg px-2.5 py-1.5">
+                  <label class="block og-muted mb-1">目标应用 <span class="og-required">*</span></label>
+                  <select v-model.number="approvalForm.app_id" class="og-input w-full border rounded-lg px-2.5 py-1.5 cursor-pointer">
                     <option v-if="!apps.length" :value="0">暂无可选应用</option>
-                    <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }} (当前 ¥{{ a.budget_cny }})</option>
+                    <option v-for="a in apps" :key="a.id" :value="a.id">
+                      {{ a.name }} (当前 ¥{{ a.budget_cny }} · {{ a.model_access_mode === 'restricted' ? '白名单模式' : '全量模型' }})
+                    </option>
                   </select>
                 </div>
-                <div v-if="approvalForm.request_type === 'budget_increase'">
-                  <label class="block og-muted mb-1">申请提升至（元）*</label>
-                  <input v-model.number="approvalForm.requested_budget_cny" type="number" min="0.01" step="any" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
-                </div>
-                <div :class="approvalForm.request_type === 'model_grant' ? 'sm:col-span-2' : ''">
+                <div>
                   <label class="block og-muted mb-1">申请理由</label>
-                  <input v-model="approvalForm.reason" autocomplete="off" placeholder="如：新业务上线需要扩量" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
+                  <input v-model="approvalForm.reason" autocomplete="off" placeholder="如：新业务上线需要扩量 / 接入多模态能力" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
                 </div>
               </div>
-              <div v-if="approvalForm.request_type === 'model_grant'" class="space-y-1.5">
-                <label class="block og-muted">点击勾选需要开通的模型 *（已选 {{ approvalForm.selected_models.length }} 个）</label>
+
+              <!-- Budget Increase Context Bar + Quick Chips + Preview (R7-UE-10) -->
+              <div v-if="approvalForm.request_type === 'budget_increase'" class="og-card border rounded-xl p-3 space-y-2.5">
+                <div v-if="approvalSelectedApp" class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] og-tabular">
+                    <span class="font-medium">
+                      {{ approvalSelectedApp.name }} 当前预算水位
+                      <span class="og-muted font-normal">({{ BUDGET_PERIOD_LABELS[approvalSelectedApp.budget_period || 'total'] || '累计总额' }})</span>
+                    </span>
+                    <span class="font-mono">
+                      已用 <strong>¥{{ approvalCurrentUsed.toFixed(2) }}</strong> / 上限 <strong>¥{{ approvalCurrentBudget }}</strong>
+                      ({{ approvalCurrentUsedPct }}%)
+                    </span>
+                  </div>
+                  <div class="h-1.5 w-full rounded-full overflow-hidden og-surface-2">
+                    <div
+                      class="h-full rounded-full transition-all"
+                      :class="approvalCurrentUsedPct >= 90 ? 'bg-rose-500' : approvalCurrentUsedPct >= 70 ? 'bg-amber-500' : 'bg-indigo-500'"
+                      :style="{ width: `${approvalCurrentUsedPct}%` }"
+                    />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                  <div>
+                    <label class="block og-muted mb-1">申请提升至（元）<span class="og-required">*</span></label>
+                    <input
+                      v-model.number="approvalForm.requested_budget_cny"
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      :class="approvalBudgetTooLow ? 'og-input-error' : ''"
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular"
+                    />
+                  </div>
+                  <div class="space-y-1">
+                    <div class="og-muted text-[11px]">快捷增量预设：</div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button type="button" @click="applyBudgetQuickChip('add50')" class="og-btn-ghost border px-2 py-1 rounded-lg font-mono text-[11px] cursor-pointer">+¥50</button>
+                      <button type="button" @click="applyBudgetQuickChip('add100')" class="og-btn-ghost border px-2 py-1 rounded-lg font-mono text-[11px] cursor-pointer">+¥100</button>
+                      <button type="button" @click="applyBudgetQuickChip('add500')" class="og-btn-ghost border px-2 py-1 rounded-lg font-mono text-[11px] cursor-pointer">+¥500</button>
+                      <button type="button" @click="applyBudgetQuickChip('double')" class="og-badge-accent px-2 py-1 rounded-lg font-mono text-[11px] cursor-pointer">翻倍 ×2</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="approvalSelectedApp" class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t og-border text-[11px]">
+                  <span v-if="approvalBudgetTooLow" class="font-medium" style="color: var(--og-danger-text)">
+                    申请预算 ¥{{ approvalForm.requested_budget_cny || 0 }} 须高于当前预算上限 ¥{{ approvalCurrentBudget }}
+                  </span>
+                  <span v-else class="og-badge-success px-2.5 py-0.5 rounded-lg font-mono og-tabular">
+                    变更预览：¥{{ approvalCurrentBudget }} → ¥{{ approvalForm.requested_budget_cny }} (+¥{{ approvalBudgetDelta.toFixed(2) }})
+                  </span>
+                </div>
+              </div>
+
+              <!-- Model Grant Selector with All-Mode Notice & Search Box (R7-UE-10) -->
+              <div v-if="approvalForm.request_type === 'model_grant'" class="space-y-2">
+                <div
+                  v-if="approvalSelectedApp && approvalSelectedApp.model_access_mode === 'all'"
+                  class="og-callout-info rounded-xl px-3 py-2 text-[11px] leading-relaxed"
+                >
+                  提示：应用「<strong>{{ approvalSelectedApp.name }}</strong>」当前为<strong>全量模型放行 (all)</strong> 模式，已可直接调用全部已启用模型；通常仅「白名单受限模式」的应用才需要提交模型开通申请。
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="block og-muted">点击勾选需要开通的模型 <span class="og-required">*</span>（已选 {{ approvalForm.selected_models.length }} 个）</label>
+                  <div v-if="models.length" class="og-search-box w-full sm:w-56">
+                    <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                    <input
+                      v-model="approvalModelSearch"
+                      placeholder="搜索逻辑模型名..."
+                      class="og-input w-full border rounded-lg py-1 text-[11px] font-mono"
+                    />
+                    <button v-if="approvalModelSearch" type="button" aria-label="清空模型搜索" @click="approvalModelSearch = ''" class="og-search-clear">✕</button>
+                  </div>
+                </div>
                 <div v-if="!models.length" class="og-muted text-[11px]">当前暂无已启用的逻辑模型，请先在左侧「模型管理」添加模型。</div>
-                <div v-else class="flex flex-wrap gap-1.5">
+                <div v-else-if="!filteredApprovalModels.length" class="og-muted text-[11px] py-2">未找到匹配「{{ approvalModelSearch }}」的模型</div>
+                <div v-else class="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto pr-1">
                   <button
-                    v-for="m in models"
+                    v-for="m in filteredApprovalModels"
                     :key="m.model"
                     type="button"
                     @click="toggleApprovalModel(m.model)"
                     :class="approvalForm.selected_models.includes(m.model) ? 'og-badge-accent font-semibold' : 'og-card border og-muted'"
-                    class="px-2.5 py-1 rounded-lg font-mono cursor-pointer"
+                    class="px-2.5 py-1 rounded-lg font-mono cursor-pointer inline-flex items-center gap-1"
                   >
-                    {{ approvalForm.selected_models.includes(m.model) ? '✓ ' : '+ ' }}{{ m.model }}
+                    <span>{{ approvalForm.selected_models.includes(m.model) ? '✓' : '+' }}</span>
+                    <span>{{ m.model }}</span>
+                    <span
+                      v-if="approvalSelectedAppGrantedSet.has(m.model)"
+                      class="og-badge-success px-1 py-0 rounded text-[9px]"
+                    >
+                      已授权
+                    </span>
                   </button>
                 </div>
               </div>
               <div class="flex justify-end">
-                <button type="submit" :disabled="actionBusy === 'submitApproval' || !apps.length" class="og-btn-primary px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
+                <button
+                  type="submit"
+                  :disabled="actionBusy === 'submitApproval' || !apps.length || approvalBudgetTooLow"
+                  class="og-btn-primary px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50"
+                >
                   {{ actionBusy === 'submitApproval' ? '提交中...' : '提交审批单' }}
                 </button>
               </div>
@@ -1881,32 +2358,80 @@ onMounted(() => {
                   重置筛选
                 </button>
               </div>
-              <div v-for="a in filteredApprovals" :key="a.id" class="og-card border rounded-xl px-4 py-3 space-y-2">
-                <div class="flex items-center justify-between gap-3 flex-wrap">
-                  <div class="space-y-1 min-w-0">
+              <div
+                v-for="a in filteredApprovals"
+                :key="a.id"
+                class="og-card border border-l-[3px] rounded-xl px-4 py-3 space-y-2"
+                :style="{
+                  borderLeftColor:
+                    a.status === 'approved'
+                      ? 'var(--og-success-text)'
+                      : a.status === 'rejected'
+                        ? 'var(--og-danger-text)'
+                        : 'var(--og-warn-text)',
+                }"
+              >
+                <div class="flex items-start justify-between gap-3 flex-wrap">
+                  <div class="space-y-1.5 min-w-0 flex-1">
                     <div class="flex items-center gap-2 flex-wrap">
-                      <span :class="a.status === 'approved' ? 'og-badge-success' : a.status === 'rejected' ? 'og-badge-danger' : 'og-badge-warn'" class="px-2 py-0.5 rounded text-[10px]">
+                      <span :class="a.status === 'approved' ? 'og-badge-success' : a.status === 'rejected' ? 'og-badge-danger' : 'og-badge-warn'" class="px-2 py-0.5 rounded text-[10px] font-semibold">
                         {{ a.status === 'approved' ? '已通过' : a.status === 'rejected' ? '已驳回' : '待审批' }}
                       </span>
                       <span class="font-semibold">{{ a.app_name }}</span>
-                      <span class="og-muted">· {{ a.request_type === 'model_grant' ? `申请模型: ${a.requested_models.join(', ')}` : `提额至 ¥${a.requested_budget_cny}` }}</span>
+                      <span class="og-muted font-mono text-[10px]">#{{ a.id }}</span>
+                      <span
+                        v-if="a.request_type === 'budget_increase'"
+                        class="og-badge-accent px-2 py-0.5 rounded font-mono text-[11px] font-semibold"
+                      >
+                        提额至 ¥{{ a.requested_budget_cny }}
+                      </span>
                     </div>
-                    <div class="og-muted text-[11px]">
-                      申请人：{{ a.applicant_username }} · 理由：{{ a.reason || '无' }} · {{ formatTime(a.created_at) }}
-                      <span v-if="a.reviewer_username"> · 审批人：{{ a.reviewer_username }}</span>
-                      <span v-if="a.review_note"> · 意见：{{ a.review_note }}</span>
+
+                    <div v-if="a.request_type === 'model_grant'" class="flex items-center gap-1.5 flex-wrap">
+                      <span class="og-muted text-[11px]">申请模型：</span>
+                      <span
+                        v-for="mName in a.requested_models"
+                        :key="mName"
+                        class="og-code border px-2 py-0.5 rounded font-mono text-[11px]"
+                      >
+                        {{ mName }}
+                      </span>
+                    </div>
+
+                    <div
+                      v-if="a.reason"
+                      class="og-surface border-l-2 rounded-r-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+                      style="border-left-color: var(--og-border-strong)"
+                    >
+                      {{ a.reason }}
+                    </div>
+
+                    <div class="og-muted text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span>申请人：{{ a.applicant_username }}</span>
+                      <span>· {{ formatTime(a.created_at) }}</span>
+                      <span v-if="a.reviewer_username">· 审批人：{{ a.reviewer_username }}</span>
+                      <span v-if="a.review_note">· 意见：{{ a.review_note }}</span>
                     </div>
                   </div>
-                  <div v-if="a.status === 'pending' && (a.can_review_this ?? canReviewApprovals)" class="flex items-center gap-1.5 shrink-0">
-                    <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="reviewApproval(a, 'approve')" class="og-badge-success px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">批准并生效</button>
-                    <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="startRejectApproval(a)" class="og-badge-danger px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">驳回</button>
+                  <div class="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      @click="copyApprovalSummary(a)"
+                      class="og-btn-ghost border px-2.5 py-1 rounded-lg text-[11px] cursor-pointer"
+                    >
+                      复制摘要
+                    </button>
+                    <template v-if="a.status === 'pending' && (a.can_review_this ?? canReviewApprovals)">
+                      <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="reviewApproval(a, 'approve')" class="og-badge-success px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">批准并生效</button>
+                      <button type="button" :disabled="actionBusy === `review:${a.id}`" @click="startRejectApproval(a)" class="og-badge-danger px-3 py-1 rounded-lg cursor-pointer disabled:opacity-50">驳回</button>
+                    </template>
+                    <span
+                      v-else-if="a.status === 'pending' && canReviewApprovals && a.can_review_this === false"
+                      class="og-surface border og-muted px-2.5 py-1 rounded-lg text-[11px] shrink-0"
+                    >
+                      {{ a.cannot_review_reason || '待他人审批' }}
+                    </span>
                   </div>
-                  <span
-                    v-else-if="a.status === 'pending' && canReviewApprovals && a.can_review_this === false"
-                    class="og-surface border og-muted px-2.5 py-1 rounded-lg text-[11px] shrink-0"
-                  >
-                    {{ a.cannot_review_reason || '待他人审批' }}
-                  </span>
                 </div>
                 <form
                   v-if="rejectingApprovalId === a.id"
@@ -2136,16 +2661,31 @@ onMounted(() => {
               <div v-if="!mcpServers.length" class="og-surface border rounded-xl p-6 text-center og-muted">
                 暂未托管 MCP 服务。可先点上方「填入示例」了解填写格式。
               </div>
-              <div v-for="s in mcpServers" :key="s.id" :class="editingMcpId === s.id ? 'og-card-selected' : ''" class="og-card border rounded-xl p-4 space-y-2">
-                <div class="flex items-center justify-between gap-2 flex-wrap">
-                  <div>
+              <div v-for="s in mcpServers" :key="s.id" :class="editingMcpId === s.id ? 'og-card-selected' : ''" class="og-card border rounded-xl p-4 space-y-2.5">
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                  <div class="min-w-0 flex-1 space-y-1.5">
                     <div class="font-semibold text-sm flex items-center gap-2 flex-wrap">
                       <span>{{ s.title }}</span>
                       <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">{{ s.endpoint_path }}</span>
                       <span :class="s.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded text-[10px]">{{ s.enabled ? '已启用' : '已停用' }}</span>
-                      <span class="og-muted font-mono text-[11px]">累计调用 {{ s.call_count }} 次</span>
+                      <span
+                        :class="s.has_auth_header ? 'og-badge-success' : 'og-surface og-muted border'"
+                        class="px-1.5 py-0.5 rounded text-[10px]"
+                      >
+                        {{ s.has_auth_header ? '已加密鉴权' : '无鉴权' }}
+                      </span>
+                      <span class="og-badge-info px-1.5 py-0.5 rounded font-mono text-[10px]">{{ s.transport || 'streamable_http' }}</span>
+                      <span class="og-muted font-mono text-[11px] og-tabular">累计调用 {{ s.call_count }} 次</span>
                     </div>
-                    <div class="og-muted text-[11px] font-mono mt-0.5 break-all">上游：{{ s.upstream_url }} · 协议：{{ s.transport || 'streamable_http' }} · 白名单：{{ s.allowed_tools.join(', ') }}</div>
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="og-muted text-[11px] shrink-0">上游地址</span>
+                      <code
+                        class="og-code border rounded-md px-2 py-0.5 font-mono text-[11px] truncate max-w-full block"
+                        :title="s.upstream_url"
+                      >
+                        {{ s.upstream_url }}
+                      </code>
+                    </div>
                   </div>
                   <div class="flex items-center gap-1.5 flex-wrap shrink-0">
                     <button
@@ -2205,29 +2745,60 @@ onMounted(() => {
                       </button>
                     </template>
                   </div>
+                  <span class="og-muted font-mono text-[10px]">白名单规则：{{ s.allowed_tools.join(', ') }}</span>
                 </div>
-                <!-- Interactive Clickable Whitelist Tool Chips (UE-09) -->
-                <div v-if="s.cached_tools.length" class="space-y-2 pt-1">
-                  <div class="flex items-center justify-between gap-2 text-[11px] og-muted">
-                    <span>
-                      已探测工具 ({{ s.cached_tools.length }})
-                      <template v-if="canManagePlugins"> · 点击工具芯片即可切换放行/拦截白名单</template>
-                    </span>
-                    <span v-if="mcpWhitelistDrafts[s.id]" class="og-badge-warn px-1.5 py-0 rounded text-[10px]">白名单待保存</span>
+                <!-- 3-Col Tool Description Card Matrix + Allowed Progress Bar (R7-UI-07) -->
+                <div v-if="s.cached_tools.length" class="space-y-2.5 pt-1">
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2 text-[11px] og-tabular">
+                      <span class="og-muted">
+                        已放行 <strong style="color: var(--og-text)">{{ mcpAllowedCount(s) }}</strong> / {{ s.cached_tools.length }} 个探测工具 ({{ mcpAllowedPct(s) }}%)
+                        <template v-if="canManagePlugins"> · 点击卡片切换放行/拦截</template>
+                      </span>
+                      <span v-if="mcpWhitelistDrafts[s.id]" class="og-badge-warn px-1.5 py-0 rounded text-[10px]">白名单待保存</span>
+                    </div>
+                    <div class="h-1.5 w-full rounded-full overflow-hidden og-surface-2">
+                      <div
+                        class="h-full rounded-full transition-all"
+                        :style="{
+                          width: `${mcpAllowedPct(s)}%`,
+                          backgroundColor: mcpAllowedPct(s) === 0 ? 'var(--og-danger-text)' : 'var(--og-success-text)',
+                        }"
+                      />
+                    </div>
                   </div>
-                  <div class="flex flex-wrap gap-1.5">
+                  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                     <button
                       v-for="t in s.cached_tools"
                       :key="t.name"
                       type="button"
                       :disabled="!canManagePlugins"
                       @click="toggleMcpToolWhitelist(s, t.name)"
-                      :title="`${t.description || t.name}（当前：${isMcpToolAllowed(s, t.name) ? '已放行' : '已拦截'}）`"
-                      :class="isMcpToolAllowed(s, t.name) ? 'og-badge-success' : 'og-surface og-muted border line-through opacity-75'"
-                      class="px-2 py-0.5 rounded-md font-mono text-[11px] cursor-pointer disabled:cursor-default transition inline-flex items-center gap-1"
+                      :class="
+                        isMcpToolAllowed(s, t.name)
+                          ? 'og-card border-[var(--og-success-border)] og-row-hover'
+                          : 'og-surface border-dashed opacity-75'
+                      "
+                      class="border rounded-xl p-2.5 text-left space-y-1 cursor-pointer disabled:cursor-default transition"
                     >
-                      <span>{{ isMcpToolAllowed(s, t.name) ? '✓' : '✕' }}</span>
-                      <span>{{ t.name }}</span>
+                      <div class="flex items-center justify-between gap-1.5">
+                        <span
+                          class="font-mono font-semibold text-[11px] truncate"
+                          :class="!isMcpToolAllowed(s, t.name) ? 'line-through og-muted' : ''"
+                          :title="t.name"
+                        >
+                          {{ t.name }}
+                        </span>
+                        <span
+                          :class="isMcpToolAllowed(s, t.name) ? 'og-badge-success' : 'og-badge-danger'"
+                          class="px-1.5 py-0 rounded text-[10px] font-medium shrink-0"
+                        >
+                          {{ isMcpToolAllowed(s, t.name) ? '✓ 放行' : '✕ 拦截' }}
+                        </span>
+                      </div>
+                      <div class="og-muted text-[11px] leading-snug line-clamp-2" :title="t.description || t.name">
+                        {{ t.description || '暂无工具描述' }}
+                      </div>
                     </button>
                   </div>
                   <div v-if="mcpWhitelistDrafts[s.id] && canManagePlugins" class="og-surface border rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">

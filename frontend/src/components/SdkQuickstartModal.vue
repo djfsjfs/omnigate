@@ -20,11 +20,13 @@ const props = defineProps<{
   modelMetaMap?: Record<string, SdkModelMeta>
   initialModel?: string
   initialTab?: string
+  canUseTester?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'copy', text: string, label: string): void
+  (e: 'open-playground', payload: { model: string }): void
 }>()
 
 type SdkTab = 'python' | 'node' | 'responses' | 'anthropic' | 'realtime' | 'multimodal' | 'curl'
@@ -359,8 +361,23 @@ curl -X POST "${origin}/v1/embeddings" \\
 const currentTabMeta = computed(() => SDK_TABS.find((t) => t.id === tab.value) || SDK_TABS[0])
 const codeLineCount = computed(() => code.value.split('\n').length)
 
+const envSnippet = computed(() => {
+  const lines = [
+    `OPENAI_BASE_URL=${cleanOrigin.value}/v1`,
+    `OPENAI_API_KEY=${effectiveKey.value}`,
+    `OPENAI_MODEL=${selectedModel.value || 'chat-fast'}`,
+  ]
+  if (includeGovernanceHeaders.value) {
+    lines.push('OMNIGATE_USER=emp_10086')
+    lines.push('OMNIGATE_TAGS=project:crm,env:prod')
+  }
+  return lines.join('\n')
+})
+
 const copied = ref(false)
+const copiedEnv = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
+let copiedEnvTimer: ReturnType<typeof setTimeout> | null = null
 
 function copyCode() {
   emit('copy', code.value, '接入代码')
@@ -372,10 +389,24 @@ function copyCode() {
   }, 1500)
 }
 
+function copyEnv() {
+  emit('copy', envSnippet.value, '.env 配置')
+  copiedEnv.value = true
+  if (copiedEnvTimer) clearTimeout(copiedEnvTimer)
+  copiedEnvTimer = setTimeout(() => {
+    copiedEnv.value = false
+    copiedEnvTimer = null
+  }, 1500)
+}
+
 onUnmounted(() => {
   if (copiedTimer) {
     clearTimeout(copiedTimer)
     copiedTimer = null
+  }
+  if (copiedEnvTimer) {
+    clearTimeout(copiedEnvTimer)
+    copiedEnvTimer = null
   }
 })
 </script>
@@ -395,7 +426,17 @@ onUnmounted(() => {
           <h3 id="og-sdk-guide-title" class="font-semibold text-sm truncate">快速接入代码 · {{ appName }}</h3>
           <div class="og-muted mt-0.5">原生兼容 OpenAI（Chat / Responses / Embeddings / Media / Realtime WS）与 Anthropic 协议，修改 base_url 即可零改造接入。</div>
         </div>
-        <button type="button" aria-label="关闭接入代码引导" @click="$emit('close')" class="og-icon-btn">✕</button>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            v-if="canUseTester"
+            type="button"
+            @click="$emit('open-playground', { model: selectedModel || 'chat-fast' })"
+            class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+          >
+            去在线调试实测 →
+          </button>
+          <button type="button" aria-label="关闭接入代码引导" @click="$emit('close')" class="og-icon-btn">✕</button>
+        </div>
       </div>
 
       <div class="p-5 overflow-y-auto flex-1 space-y-3.5">
@@ -520,6 +561,14 @@ onUnmounted(() => {
         </span>
         <div class="flex items-center gap-2">
           <button type="button" @click="$emit('close')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">关闭</button>
+          <button
+            type="button"
+            @click="copyEnv"
+            class="og-btn-ghost px-3.5 py-1.5 rounded-lg border font-medium cursor-pointer"
+            :style="copiedEnv ? 'color: var(--og-success-text)' : ''"
+          >
+            {{ copiedEnv ? '✓ 已复制 .env' : '复制 .env' }}
+          </button>
           <button
             type="button"
             @click="copyCode"

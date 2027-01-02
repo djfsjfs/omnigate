@@ -115,8 +115,22 @@ function healthScoreBadgeClass(score: number): string {
   return 'og-badge-danger'
 }
 
+function healthBarColor(score: number): string {
+  if (score >= 0.8) return 'var(--og-success-text)'
+  if (score >= 0.5) return 'var(--og-warn-text)'
+  return 'var(--og-danger-text)'
+}
+
 // #1 Adaptive Routing & #2 Shadow Traffic
 const adaptiveNodes = ref<AdaptiveNodeMetric[]>([])
+const adaptiveTotalHealthScore = computed(() =>
+  adaptiveNodes.value.reduce((sum, n) => sum + Math.max(0, Number(n.health_score) || 0), 0)
+)
+function adaptiveRelativeWeightPct(score: number): number {
+  const total = adaptiveTotalHealthScore.value
+  if (total <= 0) return adaptiveNodes.value.length ? Math.round(100 / adaptiveNodes.value.length) : 0
+  return Math.round((Math.max(0, Number(score) || 0) / total) * 100)
+}
 const shadowItems = ref<ShadowCompareItem[]>([])
 const shadowByPair = ref<ShadowPairSummary[]>([])
 const shadowCfg = ref<ShadowConfigItem>({
@@ -1228,26 +1242,61 @@ defineExpose({
         </div>
       </div>
       <div v-if="!adaptiveNodes.length" class="og-muted py-2">暂无近 5 分钟上游节点采样数据，发起几次调用后即可看到实时 EWMA / P95 延迟与健康分。</div>
-      <div v-else class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div v-for="n in adaptiveNodes" :key="n.provider_model_id" class="og-card border rounded-xl p-3 space-y-1 og-tabular">
-          <div class="font-mono font-semibold truncate" :title="n.label">{{ n.label }}</div>
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="og-muted">EWMA / P95</span>
-            <span class="font-mono font-semibold">{{ n.ewma_ms }}ms / {{ n.p95_ms }}ms</span>
-          </div>
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="og-muted">错误率 / 样本</span>
-            <span
-              class="font-mono"
-              :class="n.error_rate > 0 ? 'font-semibold' : ''"
-              :style="n.error_rate > 0 ? 'color: var(--og-danger-text)' : ''"
-            >
-              {{ n.error_rate }}% ({{ n.samples }})
-            </span>
-          </div>
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="og-muted">动态健康分</span>
-            <span :class="healthScoreBadgeClass(n.health_score)" class="px-1.5 py-0.5 rounded font-mono font-semibold">{{ n.health_score }}</span>
+      <div v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div
+          v-for="n in adaptiveNodes"
+          :key="n.provider_model_id"
+          class="og-card border rounded-xl overflow-hidden flex flex-col og-tabular"
+        >
+          <div class="h-0.5 w-full" :style="{ backgroundColor: healthBarColor(n.health_score) }" />
+          <div class="p-3 space-y-2.5 flex-1">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-mono font-semibold truncate" :title="n.label">{{ n.label }}</div>
+                <div class="og-muted text-[10px] mt-0.5">近 5 分钟样本 {{ n.samples }} 次</div>
+              </div>
+              <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold shrink-0" title="基于当前滑窗健康分计算的相对流量权重">
+                权重 {{ adaptiveRelativeWeightPct(n.health_score) }}%
+              </span>
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="og-muted">动态健康分</span>
+                <span :class="healthScoreBadgeClass(n.health_score)" class="px-1.5 py-0 rounded font-mono font-semibold text-[10px]">
+                  {{ n.health_score }}
+                </span>
+              </div>
+              <div class="h-1.5 w-full rounded-full overflow-hidden og-surface-2">
+                <div
+                  class="h-full rounded-full transition-all"
+                  :style="{
+                    width: `${Math.max(4, Math.min(100, Math.round((Number(n.health_score) || 0) * 100)))}%`,
+                    backgroundColor: healthBarColor(n.health_score),
+                  }"
+                />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-3 gap-1.5 text-center">
+              <div class="og-surface border rounded-lg py-1.5 px-1">
+                <div class="og-muted text-[10px]">EWMA</div>
+                <div class="font-mono font-semibold text-[11px] mt-0.5">{{ n.ewma_ms }}ms</div>
+              </div>
+              <div class="og-surface border rounded-lg py-1.5 px-1">
+                <div class="og-muted text-[10px]">P95</div>
+                <div class="font-mono font-semibold text-[11px] mt-0.5">{{ n.p95_ms }}ms</div>
+              </div>
+              <div class="og-surface border rounded-lg py-1.5 px-1">
+                <div class="og-muted text-[10px]">错误率</div>
+                <div
+                  class="font-mono font-semibold text-[11px] mt-0.5"
+                  :style="n.error_rate > 0 ? 'color: var(--og-danger-text)' : 'color: var(--og-success-text)'"
+                >
+                  {{ n.error_rate }}%
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
