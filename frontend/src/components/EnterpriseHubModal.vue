@@ -1310,9 +1310,9 @@ onMounted(() => {
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-enterprise-hub-title"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[3px] p-3 sm:p-5 text-xs"
+    class="fixed inset-0 z-50 flex items-center justify-center og-backdrop p-3 sm:p-5 text-xs"
   >
-    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-6xl h-[92vh] sm:h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+    <div class="og-card og-modal-panel border rounded-2xl w-full max-w-6xl h-[92vh] sm:h-[88vh] flex flex-col overflow-hidden">
       <!-- Top Header -->
       <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-3 shrink-0">
         <div>

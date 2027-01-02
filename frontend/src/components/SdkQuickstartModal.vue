@@ -387,7 +387,7 @@ onUnmounted(() => {
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-sdk-guide-title"
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs"
+    class="fixed inset-0 z-50 flex items-center justify-center og-backdrop p-4 text-xs"
   >
     <div class="og-card og-modal-panel border rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden">
       <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3 shrink-0">

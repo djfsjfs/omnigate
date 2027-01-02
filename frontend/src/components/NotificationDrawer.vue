@@ -316,9 +316,9 @@ onMounted(() => {
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-notif-drawer-title"
-    class="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-[3px] text-xs"
+    class="fixed inset-0 z-50 flex justify-end og-backdrop text-xs"
   >
-    <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l shadow-2xl flex flex-col">
+    <div class="og-drawer-panel og-card w-full max-w-xl h-full border-l flex flex-col">
       <!-- Header -->
       <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2">

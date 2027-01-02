@@ -13,9 +13,6 @@ export default defineConfig({
           if (id.includes('node_modules/vue') || id.includes('node_modules/@vue')) {
             return 'vendor-vue'
           }
-          if (id.includes('/src/components/') || id.includes('\\src\\components\\')) {
-            return 'ui-components'
-          }
           return undefined
         },
       },

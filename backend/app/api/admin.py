@@ -2764,6 +2764,19 @@ async def reset_app_budget(
 # ==================== LOGS & STATS ====================
 
 
+def _to_local_csv_dt(dt: datetime | None, tz_delta: timedelta) -> datetime | None:
+    if dt is None:
+        return None
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone(tz_delta))
+
+
+def _safe_csv_cell(val: Any) -> Any:
+    if isinstance(val, str) and val and (val[0] in ("\t", "\r", "\n") or val.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")):
+        return "'" + val
+    return val
+
+
 async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> set[str] | None:
     if principal.is_super_admin or principal.data_scope == "all":
         return None
@@ -2779,26 +2792,18 @@ async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> se
     return allowed
 
 
-@router.get("/logs")
-async def list_logs(
-    tag: str = Query(default="all"),
-    status: str = Query(default="all"),  # all | ok | error
-    status_code: int | None = Query(default=None, ge=100, le=599),
-    task_phase: str = Query(default="all"),  # all | async | sync
-    q: str = Query(default=""),
-    model: str = Query(default=""),
-    plugin: str = Query(default=""),
-    hours: int | None = Query(default=None, ge=1, le=720),
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    paginated: bool = Query(default=False),
-    principal: AuthPrincipal = Depends(require_perm("logs:read")),
-    db: AsyncSession = Depends(get_db),
-) -> Any:
-    allowed_keys = await _visible_key_filters(db, principal)
-    if allowed_keys is not None and not allowed_keys:
-        return {"items": [], "total": 0, "limit": limit, "offset": offset} if paginated else []
-
+async def _build_audit_log_filters(
+    *,
+    allowed_keys: set[str] | None,
+    q: str = "",
+    tag: str = "all",
+    status: str = "all",
+    status_code: int | None = None,
+    task_phase: str = "all",
+    model: str = "",
+    plugin: str = "",
+    hours: int | None = None,
+) -> list[Any]:
     filters: list[Any] = []
     if allowed_keys is not None:
         filters.append(AuditLog.key_value.in_(allowed_keys))
@@ -2818,7 +2823,7 @@ async def list_logs(
         filters.append(or_(AuditLog.async_task_id == "", AuditLog.async_task_id.is_(None)))
     if model.strip():
         filters.append(AuditLog.logical_model == model.strip())
-    if hours is not None:
+    if hours is not None and hours > 0:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         filters.append(AuditLog.created_at >= cutoff)
     plugin_clean = plugin.strip()
@@ -2853,42 +2858,201 @@ async def list_logs(
         if doc_q_rids:
             q_clauses.append(AuditLog.request_id.in_(doc_q_rids))
         filters.append(or_(*q_clauses))
+    return filters
+
+
+def _serialize_audit_log_row(row: AuditLog, trace_map: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "request_id": row.request_id,
+        "key_value": _mask_app_key(row.key_value),
+        "logical_model": row.logical_model,
+        "provider_name": row.provider_name,
+        "provider_key_label": row.provider_key_label,
+        "status_code": row.status_code,
+        "tags": [t for t in row.tags.split(",") if t],
+        "ttft_ms": row.ttft_ms,
+        "total_ms": row.total_ms,
+        "prompt_tokens": row.prompt_tokens,
+        "completion_tokens": row.completion_tokens,
+        "cached_tokens": int(getattr(row, "cached_tokens", 0) or 0),
+        "cache_write_tokens": int(getattr(row, "cache_write_tokens", 0) or 0),
+        "free_tokens_consumed": int(getattr(row, "free_tokens_consumed", 0) or 0),
+        "cost_cny": round(row.cost_cny, 6),
+        "department": getattr(row, "department", "") or "默认部门",
+        "caller_user": getattr(row, "caller_user", "") or "",
+        "caller_trace_id": getattr(row, "caller_trace_id", "") or "",
+        "cost_tags": [t for t in (getattr(row, "cost_tags", "") or "").split(",") if t],
+        "prompt_preview": row.prompt_preview,
+        "payload_uri": getattr(row, "payload_uri", "") or "",
+        "trace_ref": getattr(row, "trace_ref", "") or "",
+        "async_task_id": getattr(row, "async_task_id", "") or "",
+        "task_phase": getattr(row, "task_phase", "sync") or "sync",
+        "plugin_trace": trace_map.get(row.request_id, []),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+@router.get("/logs/export")
+async def export_audit_logs(
+    format: str = Query(default="csv"),  # csv | json
+    tag: str = Query(default="all"),
+    status: str = Query(default="all"),  # all | ok | error
+    status_code: int | None = Query(default=None, ge=100, le=599),
+    task_phase: str = Query(default="all"),  # all | async | sync
+    q: str = Query(default=""),
+    model: str = Query(default=""),
+    plugin: str = Query(default=""),
+    hours: int | None = Query(default=None, ge=1, le=720),
+    max_rows: int = Query(default=2000, ge=1, le=5000),
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    allowed_keys = await _visible_key_filters(db, principal)
+    if allowed_keys is not None and not allowed_keys:
+        rows: list[AuditLog] = []
+    else:
+        filters = await _build_audit_log_filters(
+            allowed_keys=allowed_keys,
+            q=q,
+            tag=tag,
+            status=status,
+            status_code=status_code,
+            task_phase=task_phase,
+            model=model,
+            plugin=plugin,
+            hours=hours,
+        )
+        stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).limit(max_rows + 1)
+        rows = list((await db.execute(stmt)).scalars().all())
+
+    truncated = len(rows) > max_rows
+    if truncated:
+        rows = rows[:max_rows]
+
+    fmt = (format or "csv").strip().lower()
+    if fmt == "json":
+        trace_map = await log_storage.load_audit_traces(rows) if rows else {}
+        items = [_serialize_audit_log_row(row, trace_map) for row in rows]
+        json_bytes = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=json_bytes,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="omnigate-audit-logs.json"',
+                "X-OmniGate-Truncated": "true" if truncated else "false",
+            },
+        )
+
+    tz_offset_h = int(settings.omnigate_timezone_offset_hours)
+    tz_label = f"UTC{tz_offset_h:+d}"
+    tz_delta = timedelta(hours=tz_offset_h)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            f"时间({tz_label})",
+            "Request ID",
+            "HTTP 状态",
+            "任务阶段",
+            "异步任务 ID",
+            "应用 Key(脱敏)",
+            "部门(成本中心)",
+            "调用用户",
+            "业务 Trace ID",
+            "对外模型",
+            "命中供应商",
+            "API Key 标签",
+            "首字延迟(ms)",
+            "总耗时(ms)",
+            "输入 Tokens",
+            "输出 Tokens",
+            "缓存命中 Tokens",
+            "缓存写入 Tokens",
+            "免费额度抵扣 Tokens",
+            "费用(CNY)",
+            "标签",
+            "成本标签",
+            "Prompt 摘要",
+        ]
+    )
+    for r in rows:
+        local_dt = _to_local_csv_dt(r.created_at, tz_delta)
+        writer.writerow(
+            [
+                local_dt.strftime("%Y-%m-%d %H:%M:%S") if local_dt else "",
+                _safe_csv_cell(r.request_id),
+                r.status_code,
+                _safe_csv_cell(getattr(r, "task_phase", "sync") or "sync"),
+                _safe_csv_cell(getattr(r, "async_task_id", "") or ""),
+                _safe_csv_cell(_mask_app_key(r.key_value)),
+                _safe_csv_cell(getattr(r, "department", "") or "默认部门"),
+                _safe_csv_cell(getattr(r, "caller_user", "") or ""),
+                _safe_csv_cell(getattr(r, "caller_trace_id", "") or ""),
+                _safe_csv_cell(r.logical_model),
+                _safe_csv_cell(r.provider_name),
+                _safe_csv_cell(r.provider_key_label),
+                r.ttft_ms,
+                r.total_ms,
+                r.prompt_tokens,
+                r.completion_tokens,
+                int(getattr(r, "cached_tokens", 0) or 0),
+                int(getattr(r, "cache_write_tokens", 0) or 0),
+                int(getattr(r, "free_tokens_consumed", 0) or 0),
+                f"{float(r.cost_cny or 0.0):.6f}",
+                _safe_csv_cell(r.tags),
+                _safe_csv_cell(getattr(r, "cost_tags", "") or ""),
+                _safe_csv_cell(r.prompt_preview),
+            ]
+        )
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="omnigate-audit-logs.csv"',
+            "X-OmniGate-Truncated": "true" if truncated else "false",
+        },
+    )
+
+
+@router.get("/logs")
+async def list_logs(
+    tag: str = Query(default="all"),
+    status: str = Query(default="all"),  # all | ok | error
+    status_code: int | None = Query(default=None, ge=100, le=599),
+    task_phase: str = Query(default="all"),  # all | async | sync
+    q: str = Query(default=""),
+    model: str = Query(default=""),
+    plugin: str = Query(default=""),
+    hours: int | None = Query(default=None, ge=1, le=720),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
+    db: AsyncSession = Depends(get_db),
+) -> Any:
+    allowed_keys = await _visible_key_filters(db, principal)
+    if allowed_keys is not None and not allowed_keys:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset} if paginated else []
+
+    filters = await _build_audit_log_filters(
+        allowed_keys=allowed_keys,
+        q=q,
+        tag=tag,
+        status=status,
+        status_code=status_code,
+        task_phase=task_phase,
+        model=model,
+        plugin=plugin,
+        hours=hours,
+    )
 
     stmt = select(AuditLog).where(*filters).order_by(desc(AuditLog.id)).offset(offset).limit(limit)
     rows = (await db.execute(stmt)).scalars().all()
     trace_map = await log_storage.load_audit_traces(rows)
-    items = [
-        {
-            "id": row.id,
-            "request_id": row.request_id,
-            "key_value": _mask_app_key(row.key_value),
-            "logical_model": row.logical_model,
-            "provider_name": row.provider_name,
-            "provider_key_label": row.provider_key_label,
-            "status_code": row.status_code,
-            "tags": [t for t in row.tags.split(",") if t],
-            "ttft_ms": row.ttft_ms,
-            "total_ms": row.total_ms,
-            "prompt_tokens": row.prompt_tokens,
-            "completion_tokens": row.completion_tokens,
-            "cached_tokens": int(getattr(row, "cached_tokens", 0) or 0),
-            "cache_write_tokens": int(getattr(row, "cache_write_tokens", 0) or 0),
-            "free_tokens_consumed": int(getattr(row, "free_tokens_consumed", 0) or 0),
-            "cost_cny": round(row.cost_cny, 6),
-            "department": getattr(row, "department", "") or "默认部门",
-            "caller_user": getattr(row, "caller_user", "") or "",
-            "caller_trace_id": getattr(row, "caller_trace_id", "") or "",
-            "cost_tags": [t for t in (getattr(row, "cost_tags", "") or "").split(",") if t],
-            "prompt_preview": row.prompt_preview,
-            "payload_uri": getattr(row, "payload_uri", "") or "",
-            "trace_ref": getattr(row, "trace_ref", "") or "",
-            "async_task_id": getattr(row, "async_task_id", "") or "",
-            "task_phase": getattr(row, "task_phase", "sync") or "sync",
-            "plugin_trace": trace_map.get(row.request_id, []),
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        }
-        for row in rows
-    ]
+    items = [_serialize_audit_log_row(row, trace_map) for row in rows]
     if not paginated:
         return items
     total = (await db.scalar(select(func.count(AuditLog.id)).where(*filters))) or 0
@@ -3698,13 +3862,6 @@ async def delete_prompt(
 # ==================== BILLING CSV EXPORT ====================
 
 
-def _to_local_csv_dt(dt: datetime | None, tz_delta: timedelta) -> datetime | None:
-    if dt is None:
-        return None
-    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    return aware.astimezone(timezone(tz_delta))
-
-
 @router.get("/billing/export")
 async def export_billing_csv(
     days: int | None = Query(default=30, ge=1, le=365),
@@ -3762,10 +3919,6 @@ async def export_billing_csv(
     tz_delta = timedelta(hours=tz_offset_h)
     buf = io.StringIO()
     writer = csv.writer(buf)
-    def _safe_csv_cell(val: Any) -> Any:
-        if isinstance(val, str) and val and (val[0] in ("\t", "\r", "\n") or val.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")):
-            return "'" + val
-        return val
 
     writer.writerow(
         [
@@ -4533,17 +4686,48 @@ async def delete_admin_user(
     return {"ok": True, "deleted_id": user_id}
 
 
+def _build_admin_audit_filters(
+    resource_type: str = "all",
+    q: str = "",
+    hours: int = 0,
+) -> list[Any]:
+    filters: list[Any] = []
+    res_clean = (resource_type or "").strip()
+    if res_clean and res_clean != "all":
+        filters.append(AdminAuditLog.resource_type == res_clean)
+    q_clean = (q or "").strip()
+    if q_clean:
+        escaped_q = q_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped_q}%"
+        filters.append(
+            or_(
+                AdminAuditLog.actor_username.ilike(like_pat, escape="\\"),
+                AdminAuditLog.action.ilike(like_pat, escape="\\"),
+                AdminAuditLog.resource_name.ilike(like_pat, escape="\\"),
+                AdminAuditLog.detail.ilike(like_pat, escape="\\"),
+                AdminAuditLog.client_ip.ilike(like_pat, escape="\\"),
+            )
+        )
+    if hours and hours > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        filters.append(AdminAuditLog.created_at >= cutoff)
+    return filters
+
+
 @router.get("/admin-audit-logs", dependencies=[Depends(require_perm("admin_audit:read"))])
 async def list_admin_audit_logs(
     resource_type: str = Query(default="all"),
+    q: str = Query(default=""),
+    hours: int = Query(default=0, ge=0, le=8760),
     limit: int = Query(default=100, ge=1, le=300),
+    offset: int = Query(default=0, ge=0),
+    paginated: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
-) -> list[dict[str, Any]]:
-    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(limit)
-    if resource_type and resource_type != "all":
-        stmt = stmt.where(AdminAuditLog.resource_type == resource_type)
+) -> Any:
+    filters = _build_admin_audit_filters(resource_type=resource_type, q=q, hours=hours)
+    stmt = select(AdminAuditLog).where(*filters).order_by(desc(AdminAuditLog.id)).offset(offset).limit(limit)
     rows = (await db.execute(stmt)).scalars().all()
-    return [
+    items = [
         {
             "id": r.id,
             "actor_username": r.actor_username,
@@ -4557,17 +4741,22 @@ async def list_admin_audit_logs(
         }
         for r in rows
     ]
+    if not paginated:
+        return items
+    total = (await db.scalar(select(func.count(AdminAuditLog.id)).where(*filters))) or 0
+    return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
 @router.get("/admin-audit-logs/export", dependencies=[Depends(require_perm("admin_audit:read"))])
 async def export_admin_audit_csv(
     resource_type: str = Query(default="all"),
+    q: str = Query(default=""),
+    hours: int = Query(default=0, ge=0, le=8760),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     max_rows = 2000
-    stmt = select(AdminAuditLog).order_by(desc(AdminAuditLog.id)).limit(max_rows + 1)
-    if resource_type and resource_type != "all":
-        stmt = stmt.where(AdminAuditLog.resource_type == resource_type)
+    filters = _build_admin_audit_filters(resource_type=resource_type, q=q, hours=hours)
+    stmt = select(AdminAuditLog).where(*filters).order_by(desc(AdminAuditLog.id)).limit(max_rows + 1)
     rows = list((await db.execute(stmt)).scalars().all())
     truncated = len(rows) > max_rows
     if truncated:
@@ -4576,11 +4765,6 @@ async def export_admin_audit_csv(
     tz_offset_h = int(settings.omnigate_timezone_offset_hours)
     tz_label = f"UTC{tz_offset_h:+d}"
     tz_delta = timedelta(hours=tz_offset_h)
-
-    def _safe_csv_cell(val: Any) -> Any:
-        if isinstance(val, str) and val and (val[0] in ("\t", "\r", "\n") or val.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")):
-            return "'" + val
-        return val
 
     buf = io.StringIO()
     writer = csv.writer(buf)
