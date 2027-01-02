@@ -312,7 +312,12 @@ class SemanticCachePlugin(BasePlugin):
             if adapter.preset.requires_api_key and not api_secret:
                 return [], 0.0
 
-            url = adapter.embeddings_endpoint(prov, pm.upstream_model)
+            url = adapter.resolve_endpoint(
+                prov,
+                "embeddings",
+                pm.upstream_model,
+                model_override=getattr(pm, "upstream_endpoint_override", "") or "",
+            )
             await validate_upstream_base_url_async(url, prov.adapter_type)
             headers = adapter.build_headers(prov, api_secret)
             resp = await get_http_client().post(

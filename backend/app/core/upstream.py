@@ -285,7 +285,13 @@ async def _call_single_candidate_non_stream(cand: RouteCandidate, ctx: PluginCon
         c_tok = estimate_tokens(reply) + estimate_tokens(ctx.response_reasoning)
         return reply, p_tok, max(1, c_tok)
 
-    url = adapter.chat_endpoint(prov, cand.provider_model.upstream_model, stream=False)
+    url = adapter.resolve_endpoint(
+        prov,
+        "chat",
+        cand.provider_model.upstream_model,
+        model_override=getattr(cand.provider_model, "upstream_endpoint_override", "") or "",
+        stream=False,
+    )
     try:
         await validate_upstream_base_url_async(url, prov.adapter_type)
     except HTTPException as exc:
@@ -509,7 +515,13 @@ async def _stream_single_candidate(cand: RouteCandidate, ctx: PluginContext) -> 
             if ctx.completion_tokens == 0 and mock_collected > 0:
                 ctx.completion_tokens = max(1, mock_collected // 2)
 
-    url = adapter.chat_endpoint(prov, cand.provider_model.upstream_model, stream=True)
+    url = adapter.resolve_endpoint(
+        prov,
+        "chat",
+        cand.provider_model.upstream_model,
+        model_override=getattr(cand.provider_model, "upstream_endpoint_override", "") or "",
+        stream=True,
+    )
     try:
         await validate_upstream_base_url_async(url, prov.adapter_type)
     except HTTPException as exc:

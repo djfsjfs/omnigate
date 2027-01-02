@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -24,6 +25,168 @@ _BLOCKED_TRANSPORT_HEADERS = {
 }
 
 
+ENDPOINT_CAPABILITIES: tuple[str, ...] = (
+    "chat",
+    "embeddings",
+    "images",
+    "audio_speech",
+    "audio_transcriptions",
+    "realtime_ws",
+    "videos",
+)
+VALID_ENDPOINT_CAPABILITIES: frozenset[str] = frozenset(ENDPOINT_CAPABILITIES)
+MAX_ENDPOINT_OVERRIDE_LEN = 500
+_SCHEME_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_BRACE_PLACEHOLDER_RE = re.compile(r"\{[^}]*\}")
+
+
+def safe_encode_model_placeholder(upstream_model: str) -> str:
+    """Safely percent-encode `{model}` substitutions while preserving readable IDs like `qwen2.5:7b`."""
+    from urllib.parse import quote
+
+    raw = (upstream_model or "").strip()
+    if raw == ".":
+        return "%2E"
+    if raw == "..":
+        return "%2E%2E"
+    return quote(raw, safe="-_.:")
+
+
+def _has_dot_segments(path: str) -> bool:
+    from urllib.parse import unquote
+
+    for seg in (path or "").split("/"):
+        decoded = unquote(seg)
+        if seg in {".", ".."} or decoded in {".", ".."}:
+            return True
+    return False
+
+
+def validate_endpoint_override(raw: str | None, *, capability: str = "") -> str:
+    """
+    Validate and normalize a single Provider or Model endpoint override string.
+    Accepts:
+      - "" (empty -> falls back to lower tier)
+      - Origin-relative path: `/api-ws/v1/realtime` (replaces base_url path on same origin)
+      - Relative suffix path: `custom/videos` or `./custom/videos` (appends to base_url path)
+      - Absolute URL: `https://...` / `http://...` (and `wss://` / `ws://` for realtime_ws or model-level)
+    Blocks control chars, whitespace, backslashes, fragments, userinfo `@`, `//`, dot-segments,
+    unknown `{...}` placeholders, and `{model}` inside host/scheme.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) > MAX_ENDPOINT_OVERRIDE_LEN:
+        raise ValueError(f"端点覆盖地址长度不能超过 {MAX_ENDPOINT_OVERRIDE_LEN} 个字符")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s) or any(ch.isspace() for ch in s):
+        raise ValueError("端点覆盖路径不允许包含空白或控制字符")
+    if "\\" in s or "#" in s:
+        raise ValueError("端点覆盖路径不允许包含反斜杠或 # 片段")
+    if s.startswith("//"):
+        raise ValueError("端点覆盖路径不允许使用协议相对地址 (//host/...)")
+
+    placeholders = _BRACE_PLACEHOLDER_RE.findall(s)
+    for ph in placeholders:
+        if ph != "{model}":
+            raise ValueError(f"端点覆盖仅支持 {{model}} 占位符，不支持：{ph}")
+    stripped_ph = s.replace("{model}", "")
+    if "{" in stripped_ph or "}" in stripped_ph:
+        raise ValueError("端点覆盖包含未闭合的花括号占位符")
+
+    cap = (capability or "").strip().lower()
+    if _SCHEME_PREFIX_RE.match(s):
+        lower = s.lower()
+        if cap == "realtime_ws":
+            allowed = ("ws://", "wss://", "http://", "https://")
+        elif cap in VALID_ENDPOINT_CAPABILITIES:
+            allowed = ("http://", "https://")
+        else:
+            allowed = ("http://", "https://", "ws://", "wss://")
+        if not lower.startswith(allowed):
+            raise ValueError(f"端点覆盖协议不受支持，仅允许 {' / '.join(p.rstrip(':/') for p in allowed)}")
+        parsed = urlsplit(s)
+        if not parsed.netloc:
+            raise ValueError("完整 URL 端点覆盖缺少有效主机名")
+        if "{model}" in parsed.scheme or "{model}" in parsed.netloc:
+            raise ValueError("{model} 占位符仅允许出现在路径或查询参数中，禁止出现在协议或域名中")
+        if "@" in parsed.netloc:
+            raise ValueError("完整 URL 端点覆盖不允许包含 userinfo (@) 凭据段")
+        if _has_dot_segments(parsed.path):
+            raise ValueError("端点覆盖路径不允许包含 . 或 .. 跳转段")
+    else:
+        path_only = s.split("?", 1)[0]
+        if _has_dot_segments(path_only):
+            raise ValueError("端点覆盖路径不允许包含 . 或 .. 跳转段")
+    return s
+
+
+def parse_endpoint_overrides(raw: str | dict[str, Any] | None) -> dict[str, str]:
+    """Safely parse Provider.endpoint_overrides_json into a clean {capability: override_str} map."""
+    obj: Any = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in obj.items():
+        ck = str(k or "").strip().lower()
+        if ck not in VALID_ENDPOINT_CAPABILITIES:
+            continue
+        sv = str(v or "").strip() if v is not None else ""
+        if sv:
+            out[ck] = sv
+    return out
+
+
+def validate_endpoint_overrides_map(raw: str | dict[str, Any] | None) -> dict[str, str]:
+    """Strict validator for Provider.endpoint_overrides save paths."""
+    obj: Any = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"endpoint_overrides JSON 格式无效：{exc}") from exc
+    if obj is None:
+        return {}
+    if not isinstance(obj, dict):
+        raise ValueError("endpoint_overrides 必须是 JSON 对象")
+    out: dict[str, str] = {}
+    for k, v in obj.items():
+        ck = str(k or "").strip().lower()
+        if ck not in VALID_ENDPOINT_CAPABILITIES:
+            raise ValueError(
+                f"不支持的多模态端点键 '{ck}'，允许的键：{', '.join(ENDPOINT_CAPABILITIES)}"
+            )
+        sv = validate_endpoint_override(None if v is None else str(v), capability=ck)
+        if sv:
+            out[ck] = sv
+    return out
+
+
+def _merge_query_strings(base_query: str, override_query: str) -> str:
+    """Merge query parameters so override keys replace matching base keys cleanly without duplicates."""
+    from urllib.parse import parse_qsl, urlencode
+
+    if not base_query:
+        return override_query
+    if not override_query:
+        return base_query
+    base_pairs = parse_qsl(base_query, keep_blank_values=True)
+    ov_pairs = parse_qsl(override_query, keep_blank_values=True)
+    ov_keys = {k.lower() for k, _ in ov_pairs}
+    merged = [(k, v) for k, v in base_pairs if k.lower() not in ov_keys] + ov_pairs
+    return urlencode(merged, doseq=True)
+
+
 def breaker_key_for_api_key(provider_name: str, key_label: str) -> str:
     return f"{provider_name}::{key_label}"
 
@@ -39,6 +202,7 @@ class ProviderPreset:
     default_price_out: float
     description: str
     default_headers: dict[str, str] = field(default_factory=dict)
+    endpoint_hints: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +215,7 @@ class ProviderPreset:
             "default_price_out": self.default_price_out,
             "description": self.description,
             "default_headers": self.default_headers,
+            "endpoint_hints": self.endpoint_hints,
         }
 
 
@@ -117,14 +282,17 @@ class BaseProviderAdapter:
     def embeddings_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._append_endpoint(provider.base_url, "/embeddings")
 
-    def images_endpoint(self, provider: Provider) -> str:
+    def images_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._append_endpoint(provider.base_url, "/images/generations")
 
-    def audio_speech_endpoint(self, provider: Provider) -> str:
+    def audio_speech_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._append_endpoint(provider.base_url, "/audio/speech")
 
-    def audio_transcriptions_endpoint(self, provider: Provider) -> str:
+    def audio_transcriptions_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._append_endpoint(provider.base_url, "/audio/transcriptions")
+
+    def videos_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._append_endpoint(provider.base_url, "/videos/generations")
 
     def realtime_ws_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         from urllib.parse import quote
@@ -137,6 +305,120 @@ class BaseProviderAdapter:
             model_q = f"model={quote(upstream_model, safe='')}"
             q = f"{q}&{model_q}" if q else model_q
         return urlunsplit((ws_scheme, parts.netloc, parts.path, q, ""))
+
+    def _default_endpoint(
+        self,
+        provider: Provider,
+        capability: str,
+        upstream_model: str = "",
+        *,
+        stream: bool = False,
+    ) -> str:
+        if capability == "chat":
+            return self.chat_endpoint(provider, upstream_model, stream=stream)
+        if capability == "embeddings":
+            return self.embeddings_endpoint(provider, upstream_model)
+        if capability == "images":
+            return self.images_endpoint(provider, upstream_model)
+        if capability == "audio_speech":
+            return self.audio_speech_endpoint(provider, upstream_model)
+        if capability == "audio_transcriptions":
+            return self.audio_transcriptions_endpoint(provider, upstream_model)
+        if capability == "realtime_ws":
+            return self.realtime_ws_endpoint(provider, upstream_model)
+        if capability == "videos":
+            return self.videos_endpoint(provider, upstream_model)
+        return self.chat_endpoint(provider, upstream_model, stream=stream)
+
+    def resolve_endpoint(
+        self,
+        provider: Provider,
+        capability: str,
+        upstream_model: str = "",
+        *,
+        model_override: str = "",
+        stream: bool = False,
+    ) -> str:
+        """
+        3-tier upstream URL resolution:
+          Tier 1: ProviderModel.upstream_endpoint_override (highest)
+          Tier 2: Provider.endpoint_overrides_json[capability]
+          Tier 3: Built-in adapter default endpoint
+        """
+        from urllib.parse import parse_qsl, quote
+
+        cap = (capability or "chat").strip().lower()
+        raw_ov = (model_override or "").strip()
+        if not raw_ov:
+            prov_ov = parse_endpoint_overrides(getattr(provider, "endpoint_overrides_json", None))
+            raw_ov = prov_ov.get(cap, "")
+        if not raw_ov:
+            return self._default_endpoint(provider, cap, upstream_model, stream=stream)
+
+        clean_ov = validate_endpoint_override(raw_ov, capability=cap)
+        had_model_ph = "{model}" in clean_ov
+        if had_model_ph:
+            encoded_m = safe_encode_model_placeholder(upstream_model)
+            resolved_ov = clean_ov.replace("{model}", encoded_m)
+        else:
+            resolved_ov = clean_ov
+
+        lower_ov = resolved_ov.lower()
+        if lower_ov.startswith(("http://", "https://", "ws://", "wss://")):
+            ov_parts = urlsplit(resolved_ov)
+            scheme = ov_parts.scheme.lower()
+            netloc = ov_parts.netloc
+            path = ov_parts.path
+            query = ov_parts.query
+        elif resolved_ov.startswith("/"):
+            base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+            base_parts = urlsplit(base)
+            ov_parts = urlsplit(resolved_ov)
+            scheme = base_parts.scheme.lower()
+            netloc = base_parts.netloc
+            path = ov_parts.path
+            query = _merge_query_strings(base_parts.query, ov_parts.query)
+        else:
+            rel = resolved_ov
+            while rel.startswith("./"):
+                rel = rel[2:]
+            base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+            base_parts = urlsplit(base)
+            ov_parts = urlsplit(rel)
+            scheme = base_parts.scheme.lower()
+            netloc = base_parts.netloc
+            path = (base_parts.path or "").rstrip("/") + "/" + ov_parts.path.lstrip("/")
+            query = _merge_query_strings(base_parts.query, ov_parts.query)
+
+        if cap == "realtime_ws":
+            if scheme == "https":
+                scheme = "wss"
+            elif scheme == "http":
+                scheme = "ws"
+            if upstream_model and not had_model_ph:
+                existing_keys = {k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}
+                if "model" not in existing_keys:
+                    model_q = f"model={quote(upstream_model.strip(), safe='')}"
+                    query = f"{query}&{model_q}" if query else model_q
+
+        return urlunsplit((scheme, netloc, path, query, ""))
+
+    def default_endpoints_map(self, provider: Provider, upstream_model: str = "{model}") -> dict[str, str]:
+        """Compute default (Tier 3) endpoints for every capability for UI placeholders & previews."""
+        out: dict[str, str] = {}
+        for cap in ENDPOINT_CAPABILITIES:
+            out[cap] = self._default_endpoint(provider, cap, upstream_model)
+        return out
+
+    def effective_endpoints_map(self, provider: Provider, upstream_model: str = "", model_override: str = "") -> dict[str, str]:
+        """Compute effective resolved endpoints across all capabilities for a model."""
+        out: dict[str, str] = {}
+        for cap in ENDPOINT_CAPABILITIES:
+            try:
+                out[cap] = self.resolve_endpoint(provider, cap, upstream_model, model_override=model_override)
+            except ValueError:
+                out[cap] = self._default_endpoint(provider, cap, upstream_model)
+        return out
 
     def is_mock_mode(self, provider: Provider) -> bool:
         return provider.adapter_type == "mock"
@@ -240,8 +522,31 @@ class AliyunDashScopeAdapter(BaseProviderAdapter):
         suggested_models=["qwen-max", "qwen-plus", "qwen-turbo", "qwen-long"],
         default_price_in=2.0,
         default_price_out=6.0,
-        description="阿里云百炼 OpenAI 兼容接口（可按模型绑定不同业务 Key 或走 Key 池）",
+        description="阿里云百炼 OpenAI 兼容接口（内置 Qwen Realtime WS 路径映射，支持多模态独立端点覆盖）",
+        endpoint_hints={
+            "realtime_ws": "/api-ws/v1/realtime",
+            "images": "/api/v1/services/aigc/text2image/image-synthesis",
+            "videos": "/api/v1/services/aigc/video-generation/video-synthesis",
+        },
     )
+
+    def realtime_ws_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        from urllib.parse import parse_qsl, quote
+
+        base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        host = (parts.hostname or "").lower()
+        path_l = (parts.path or "").lower()
+        if host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"} or "/compatible-mode" in path_l:
+            ws_scheme = "wss" if parts.scheme.lower() == "https" else "ws"
+            q = parts.query
+            if upstream_model:
+                existing_keys = {k.lower() for k, _ in parse_qsl(q, keep_blank_values=True)}
+                if "model" not in existing_keys:
+                    model_q = f"model={quote(upstream_model.strip(), safe='')}"
+                    q = f"{q}&{model_q}" if q else model_q
+            return urlunsplit((ws_scheme, parts.netloc, "/api-ws/v1/realtime", q, ""))
+        return super().realtime_ws_endpoint(provider, upstream_model)
 
 
 class ZhipuAdapter(BaseProviderAdapter):
@@ -280,6 +585,9 @@ class VolcengineAdapter(BaseProviderAdapter):
         default_price_in=0.8,
         default_price_out=2.0,
         description="火山方舟 OpenAI 兼容接口（支持模型 ID 或接入点 ep-xxx）",
+        endpoint_hints={
+            "videos": "/api/v3/contents/generations/tasks",
+        },
     )
 
 
@@ -349,6 +657,31 @@ class AzureOpenAIAdapter(BaseProviderAdapter):
 
     def embeddings_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
         return self._azure_deployment_url(provider, upstream_model, "/embeddings")
+
+    def images_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/images/generations") if upstream_model else super().images_endpoint(provider)
+
+    def audio_speech_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/audio/speech") if upstream_model else super().audio_speech_endpoint(provider)
+
+    def audio_transcriptions_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/audio/transcriptions") if upstream_model else super().audio_transcriptions_endpoint(provider)
+
+    def videos_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        return self._azure_deployment_url(provider, upstream_model, "/videos/generations") if upstream_model else super().videos_endpoint(provider)
+
+    def realtime_ws_endpoint(self, provider: Provider, upstream_model: str = "") -> str:
+        from urllib.parse import parse_qsl, urlencode
+
+        base = self.normalize_base_url(provider.base_url or self.preset.default_base_url)
+        parts = urlsplit(base)
+        ws_scheme = "wss" if parts.scheme.lower() == "https" else "ws"
+        q_pairs = dict(parse_qsl(parts.query))
+        q_pairs.setdefault("api-version", "2024-10-01-preview")
+        if upstream_model:
+            q_pairs["deployment"] = upstream_model.strip()
+        new_path = f"{(parts.path or '').rstrip('/')}/openai/realtime"
+        return urlunsplit((ws_scheme, parts.netloc, new_path, urlencode(q_pairs), ""))
 
 
 class GeminiAdapter(BaseProviderAdapter):

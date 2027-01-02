@@ -38,6 +38,7 @@ export interface ProviderPreset {
   default_price_out: number
   description: string
   default_headers: Record<string, string>
+  endpoint_hints?: Record<string, string>
 }
 
 export interface ProviderApiKeyItem {
@@ -64,6 +65,8 @@ export interface ProviderItem {
   base_url: string
   requires_api_key: boolean
   extra_headers: Record<string, string>
+  endpoint_overrides?: Record<string, string>
+  default_endpoints?: Record<string, string>
   timeout_sec: number
   region_tag?: string
   description: string
@@ -90,6 +93,8 @@ export interface ManagedModelItem {
   adapter_type: string
   model_name: string
   upstream_model: string
+  upstream_endpoint_override?: string
+  effective_endpoints?: Record<string, string>
   bound_key_id: number | null
   bound_key_label: string | null
   bound_key_ready: boolean

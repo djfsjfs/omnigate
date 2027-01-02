@@ -3324,14 +3324,38 @@ function cardTokensPerSec(c: ArenaCardState): string {
 }
 
 // Modal: Create / Edit Provider (NO models here!)
+const ENDPOINT_CAPABILITY_FIELDS = [
+  { key: 'images', label: '图像生成 (Images)', shortLabel: 'Images', method: 'POST', gatewayPath: '/v1/images/generations' },
+  { key: 'audio_speech', label: '语音合成 (TTS)', shortLabel: 'TTS', method: 'POST', gatewayPath: '/v1/audio/speech' },
+  { key: 'audio_transcriptions', label: '语音转写 (STT)', shortLabel: 'STT', method: 'POST', gatewayPath: '/v1/audio/transcriptions' },
+  { key: 'realtime_ws', label: '实时语音 (Realtime WS)', shortLabel: 'Realtime WS', method: 'WSS', gatewayPath: '/v1/realtime' },
+  { key: 'videos', label: '视频生成 (Videos)', shortLabel: 'Videos', method: 'POST', gatewayPath: '/v1/videos/generations' },
+  { key: 'embeddings', label: '向量嵌入 (Embeddings)', shortLabel: 'Embeddings', method: 'POST', gatewayPath: '/v1/embeddings' },
+  { key: 'chat', label: '对话补全 (Chat)', shortLabel: 'Chat', method: 'POST', gatewayPath: '/v1/chat/completions' },
+] as const
+
+function emptyEndpointOverrides(): Record<string, string> {
+  return {
+    chat: '',
+    embeddings: '',
+    images: '',
+    audio_speech: '',
+    audio_transcriptions: '',
+    realtime_ws: '',
+    videos: '',
+  }
+}
+
 const showProviderModal = ref(false)
 const editingProviderId = ref<number | null>(null)
 const showAdvancedProvider = ref(false)
+const showEndpointOverrides = ref(false)
 const providerForm = ref({
   name: '',
   adapter_type: 'aliyun_dashscope',
   base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   extra_headers_text: '{}',
+  endpoint_overrides: emptyEndpointOverrides(),
   timeout_sec: 30,
   region_tag: '',
   description: '',
@@ -3364,6 +3388,7 @@ const INPUT_MODALITY_OPTIONS = [
 const OUTPUT_MODALITY_OPTIONS = [
   { id: 'text', label: '文本' },
   { id: 'image', label: '图片' },
+  { id: 'video', label: '视频' },
   { id: 'audio', label: '音频' },
 ]
 
@@ -3592,6 +3617,7 @@ const modelForm = ref({
   provider_id: 0,
   model_name: '',
   upstream_model: '',
+  upstream_endpoint_override: '',
   bound_key_id: null as number | null,
   fallback_to_backup_keys: true,
   priority: 1,
@@ -4864,9 +4890,179 @@ async function loadAll() {
 
 const showDraftProvKeys = ref(false)
 
+const selectedProviderModalPreset = computed(
+  () => presets.value.find((p) => p.adapter_type === providerForm.value.adapter_type) || null
+)
+const editingProviderRef = computed(
+  () => (editingProviderId.value !== null ? providers.value.find((p) => p.id === editingProviderId.value) || null : null)
+)
+const providerModalOverrideCount = computed(() =>
+  Object.values(providerForm.value.endpoint_overrides || {}).filter((v) => String(v || '').trim().length > 0).length
+)
+
+function providerOverrideCount(p: ProviderItem | null | undefined): number {
+  if (!p?.endpoint_overrides) return 0
+  return Object.values(p.endpoint_overrides).filter((v) => String(v || '').trim().length > 0).length
+}
+
+function providerOverrideSummary(p: ProviderItem | null | undefined): string {
+  if (!p?.endpoint_overrides) return ''
+  return Object.entries(p.endpoint_overrides)
+    .filter(([, v]) => String(v || '').trim().length > 0)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n')
+}
+
+function applyProviderEndpointHint(cap: string, val: string) {
+  providerForm.value.endpoint_overrides[cap] = val
+  showAdvancedProvider.value = true
+  showEndpointOverrides.value = true
+}
+
+function cleanEndpointOverrides(raw: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!raw) return out
+  for (const field of ENDPOINT_CAPABILITY_FIELDS) {
+    const val = String(raw[field.key] || '').trim()
+    if (val) out[field.key] = val
+  }
+  return out
+}
+
+const modelPreviewCap = ref<string>('chat')
+const modelPreviewCapPinned = ref(false)
+
+const inferredModelPreviewCap = computed(() => {
+  const mode = (modelForm.value.billing_mode || 'token').toLowerCase()
+  if (mode === 'realtime_ws') return 'realtime_ws'
+  if (mode === 'per_image') return 'images'
+  if (mode === 'per_10k_chars') return 'audio_speech'
+  if (mode === 'per_minute') return 'audio_transcriptions'
+  const outMods = modelForm.value.output_modalities || []
+  if (outMods.includes('video')) return 'videos'
+  if (outMods.includes('image') && !outMods.includes('text')) return 'images'
+  if (outMods.includes('audio') && !outMods.includes('text')) return 'audio_speech'
+  return 'chat'
+})
+
+const activeModelPreviewCap = computed(() =>
+  modelPreviewCapPinned.value ? modelPreviewCap.value : inferredModelPreviewCap.value
+)
+
+function selectModelPreviewCap(cap: string) {
+  modelPreviewCap.value = cap
+  modelPreviewCapPinned.value = true
+}
+
+function canonicalOriginJs(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl.trim())
+    const schemeRaw = u.protocol.replace(/:$/, '').toLowerCase()
+    const scheme = schemeRaw === 'ws' ? 'http' : schemeRaw === 'wss' ? 'https' : schemeRaw
+    if (scheme !== 'http' && scheme !== 'https') return null
+    const host = u.hostname.toLowerCase()
+    const port = u.port || (scheme === 'https' ? '443' : '80')
+    return `${scheme}://${host}:${port}`
+  } catch {
+    return null
+  }
+}
+
+function resolveEndpointPreviewJs(
+  baseUrl: string,
+  overrideVal: string,
+  cap: string,
+  upstreamModel: string,
+  defaultUrl: string
+): string {
+  const encodedModel = encodeURIComponent(upstreamModel || 'model').replace(/%3A/gi, ':')
+  const raw = (overrideVal || '').trim()
+  if (!raw) {
+    return (defaultUrl || baseUrl || '').replace(/\{model\}/g, encodedModel)
+  }
+  const substituted = raw.replace(/\{model\}/g, encodedModel)
+  if (/^(https?|wss?):\/\//i.test(substituted)) {
+    return substituted
+  }
+  try {
+    const base = new URL((baseUrl || '').trim())
+    const schemeRaw = base.protocol.replace(/:$/, '').toLowerCase()
+    const scheme = cap === 'realtime_ws' ? (schemeRaw === 'http' ? 'ws' : 'wss') : schemeRaw
+    const [pathPart, queryPart = ''] = substituted.split('?', 2)
+    let nextPath = ''
+    if (pathPart.startsWith('/')) {
+      nextPath = pathPart
+    } else {
+      const cleanedRel = pathPart.replace(/^\.\//, '')
+      nextPath = `${base.pathname.replace(/\/+$/, '')}/${cleanedRel.replace(/^\/+/, '')}`
+    }
+    const mergedParams = new URLSearchParams(base.search)
+    if (queryPart) {
+      const overrideParams = new URLSearchParams(queryPart)
+      overrideParams.forEach((v, k) => mergedParams.set(k, v))
+    }
+    const qs = mergedParams.toString()
+    return `${scheme}://${base.host}${nextPath}${qs ? `?${qs}` : ''}`
+  } catch {
+    return substituted
+  }
+}
+
+const modelEndpointPreview = computed(() => {
+  const cap = activeModelPreviewCap.value
+  const capMeta = ENDPOINT_CAPABILITY_FIELDS.find((f) => f.key === cap) || ENDPOINT_CAPABILITY_FIELDS[6]
+  const prov = modalSelectedProvider.value
+  const upstreamModel = (modelForm.value.upstream_model || modelForm.value.model_name || 'your-model').trim()
+  const modelOv = (modelForm.value.upstream_endpoint_override || '').trim()
+  const provOv = String(prov?.endpoint_overrides?.[cap] || '').trim()
+  const defaultUrl = String(prov?.default_endpoints?.[cap] || '')
+  const baseUrl = prov?.base_url || ''
+
+  let sourceLabel = '供应商默认'
+  let sourceCls = 'og-surface border og-muted'
+  let chosenOverride = ''
+  if (modelOv) {
+    sourceLabel = '模型覆盖'
+    sourceCls = 'og-badge-accent'
+    chosenOverride = modelOv
+  } else if (provOv) {
+    sourceLabel = '供应商覆盖'
+    sourceCls = 'og-badge-success'
+    chosenOverride = provOv
+  }
+
+  const url = resolveEndpointPreviewJs(baseUrl, chosenOverride, cap, upstreamModel, defaultUrl)
+  let crossOriginWarning = ''
+  if (modelOv && /^(https?|wss?):\/\//i.test(modelOv) && prov) {
+    const modelOrigin = canonicalOriginJs(modelOv.replace(/\{model\}/g, 'model'))
+    const allowedOrigins = new Set<string>()
+    const baseOrig = canonicalOriginJs(prov.base_url)
+    if (baseOrig) allowedOrigins.add(baseOrig)
+    for (const v of Object.values(prov.endpoint_overrides || {})) {
+      const orig = canonicalOriginJs(String(v || '').replace(/\{model\}/g, 'model'))
+      if (orig) allowedOrigins.add(orig)
+    }
+    if (modelOrigin && allowedOrigins.size > 0 && !allowedOrigins.has(modelOrigin)) {
+      crossOriginWarning =
+        '该绝对 URL 的域名与当前供应商不一致，保存时会被安全策略拦截（请先在供应商「多模态独立接口覆盖」中声明该域名，或改用 / 相对路径）。'
+    }
+  }
+
+  return {
+    cap,
+    method: capMeta.method,
+    gatewayPath: capMeta.gatewayPath,
+    url,
+    sourceLabel,
+    sourceCls,
+    crossOriginWarning,
+  }
+})
+
 function openCreateProvider(presetType = 'aliyun_dashscope') {
   editingProviderId.value = null
   showAdvancedProvider.value = false
+  showEndpointOverrides.value = false
   showDraftProvKeys.value = false
   const pr = presets.value.find((p) => p.adapter_type === presetType) || presets.value[0]
   providerForm.value = {
@@ -4874,6 +5070,7 @@ function openCreateProvider(presetType = 'aliyun_dashscope') {
     adapter_type: pr?.adapter_type || 'custom_openai',
     base_url: pr?.default_base_url || '',
     extra_headers_text: '{}',
+    endpoint_overrides: emptyEndpointOverrides(),
     timeout_sec: 30,
     region_tag: '',
     description: pr?.description || '',
@@ -4906,12 +5103,16 @@ function removeDraftKeyRow(idx: number) {
 
 function openEditProvider(p: ProviderItem) {
   editingProviderId.value = p.id
-  showAdvancedProvider.value = Object.keys(p.extra_headers || {}).length > 0 || Boolean(p.region_tag)
+  const hasEndpointOverrides = providerOverrideCount(p) > 0
+  showAdvancedProvider.value =
+    Object.keys(p.extra_headers || {}).length > 0 || Boolean(p.region_tag) || hasEndpointOverrides
+  showEndpointOverrides.value = hasEndpointOverrides
   providerForm.value = {
     name: p.name,
     adapter_type: p.adapter_type,
     base_url: p.base_url,
     extra_headers_text: JSON.stringify(p.extra_headers || {}, null, 2),
+    endpoint_overrides: { ...emptyEndpointOverrides(), ...(p.endpoint_overrides || {}) },
     timeout_sec: p.timeout_sec,
     region_tag: p.region_tag || '',
     description: p.description,
@@ -4957,6 +5158,7 @@ async function saveProvider() {
         adapter_type: providerForm.value.adapter_type,
         base_url: providerForm.value.base_url.trim(),
         extra_headers: extraHeaders,
+        endpoint_overrides: cleanEndpointOverrides(providerForm.value.endpoint_overrides),
         timeout_sec: timeoutSec,
         region_tag: providerForm.value.region_tag.trim(),
         description: providerForm.value.description,
@@ -4971,6 +5173,7 @@ async function saveProvider() {
         adapter_type: providerForm.value.adapter_type,
         base_url: providerForm.value.base_url.trim(),
         extra_headers: extraHeaders,
+        endpoint_overrides: cleanEndpointOverrides(providerForm.value.endpoint_overrides),
         timeout_sec: timeoutSec,
         region_tag: providerForm.value.region_tag.trim(),
         description: providerForm.value.description,
@@ -5145,6 +5348,7 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
   editingModelId.value = null
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
+  modelPreviewCapPinned.value = false
   activeModelEditorSection.value = 'model-sec-basic'
   const pid =
     providerIdHint ||
@@ -5155,6 +5359,7 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
     provider_id: pid,
     model_name: modelHint,
     upstream_model: modelHint,
+    upstream_endpoint_override: '',
     bound_key_id: preferredKey ? preferredKey.id : null,
     fallback_to_backup_keys: true,
     priority: 1,
@@ -5199,11 +5404,13 @@ function openEditModel(m: ManagedModelItem) {
   editingModelId.value = m.id
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
+  modelPreviewCapPinned.value = false
   activeModelEditorSection.value = 'model-sec-basic'
   modelForm.value = {
     provider_id: m.provider_id,
     model_name: m.model_name,
     upstream_model: m.upstream_model,
+    upstream_endpoint_override: m.upstream_endpoint_override || '',
     bound_key_id: m.bound_key_id,
     fallback_to_backup_keys: m.fallback_to_backup_keys,
     priority: m.priority,
@@ -5313,6 +5520,7 @@ async function saveManagedModel() {
     provider_id: modelForm.value.provider_id,
     model_name: modelForm.value.model_name.trim(),
     upstream_model: modelForm.value.upstream_model.trim() || modelForm.value.model_name.trim(),
+    upstream_endpoint_override: (modelForm.value.upstream_endpoint_override || '').trim(),
     bound_key_id: modelForm.value.bound_key_id,
     clear_bound_key: modelForm.value.bound_key_id === null,
     fallback_to_backup_keys: modelForm.value.fallback_to_backup_keys,
@@ -7222,6 +7430,13 @@ onUnmounted(() => {
                     <span v-if="selectedProvider.region_tag" class="og-badge-accent px-2 py-0.5 rounded-full font-mono">
                       区域: {{ selectedProvider.region_tag }}
                     </span>
+                    <span
+                      v-if="providerOverrideCount(selectedProvider) > 0"
+                      class="og-badge-success px-2 py-0.5 rounded-full font-mono"
+                      :title="providerOverrideSummary(selectedProvider)"
+                    >
+                      独立接口覆盖 ×{{ providerOverrideCount(selectedProvider) }}
+                    </span>
                   </div>
                   <div class="og-code mt-2 px-2.5 py-1.5 rounded-lg border font-mono flex items-center justify-between gap-2">
                     <span class="break-all">{{ selectedProvider.base_url }}</span>
@@ -7623,6 +7838,7 @@ onUnmounted(() => {
                       <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted" title="路由优先级（越小越优先）">P{{ m.priority }}</span>
                       <span v-if="m.traffic_weight && m.traffic_weight > 0" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">W{{ m.traffic_weight }}</span>
                       <span v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" title="流式首字超时快速故障切换">TTFT≤{{ m.ttft_timeout_sec }}s</span>
+                      <span v-if="m.upstream_endpoint_override" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`自定义上游接口：${m.upstream_endpoint_override}`">自定义接口</span>
                       <span v-if="m.sunset_at" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`计划下线时间：${formatLogTime(m.sunset_at)}`">⏳ {{ formatSunsetCountdown(m.sunset_at) }}</span>
                     </div>
                     <div v-if="m.upstream_model !== m.model_name" class="font-mono text-[11px] og-muted truncate max-w-xs" :title="m.upstream_model">
@@ -7706,6 +7922,13 @@ onUnmounted(() => {
                   class="og-surface border px-2 py-0.5 rounded-md font-mono og-muted whitespace-nowrap"
                 >
                   → {{ m.upstream_model }}
+                </span>
+                <span
+                  v-if="m.upstream_endpoint_override"
+                  class="og-badge-accent px-2 py-0.5 rounded-md font-mono whitespace-nowrap"
+                  :title="`自定义上游接口：${m.upstream_endpoint_override}`"
+                >
+                  自定义接口
                 </span>
                 <span
                   v-if="m.sunset_at"
@@ -8150,6 +8373,78 @@ onUnmounted(() => {
                 <input v-model="modelForm.fallback_to_backup_keys" type="checkbox" />
                 <span>失败切备 Key</span>
               </label>
+            </div>
+          </div>
+
+          <!-- Optional Model-level Upstream Endpoint Override + Live Preview -->
+          <div class="pt-3 border-t og-border space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="og-muted font-medium">
+                自定义上游接口 URL / 路径覆盖
+                <span class="font-normal opacity-80">（可选，留空沿用供应商默认或供应商多模态覆盖）</span>
+              </label>
+              <button
+                v-if="modelForm.upstream_endpoint_override"
+                type="button"
+                @click="modelForm.upstream_endpoint_override = ''"
+                class="text-[11px] hover:underline cursor-pointer og-muted"
+              >
+                清空恢复默认
+              </button>
+            </div>
+            <input
+              v-model="modelForm.upstream_endpoint_override"
+              maxlength="500"
+              placeholder="如 /api-ws/v1/realtime、/api/v3/contents/generations/tasks 或 https://...（支持 {model} 占位符）"
+              class="og-input w-full border rounded-lg px-3 py-2 font-mono text-xs"
+            />
+            <div
+              v-if="modelEndpointPreview.crossOriginWarning"
+              class="og-badge-warn px-3 py-2 rounded-lg text-[11px] leading-relaxed"
+            >
+              ⚠️ {{ modelEndpointPreview.crossOriginWarning }}
+            </div>
+            <div class="og-surface border rounded-lg p-3 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-[11px] og-muted font-medium">最终上游地址预览：</span>
+                  <button
+                    v-for="field in ENDPOINT_CAPABILITY_FIELDS"
+                    :key="'prev-' + field.key"
+                    type="button"
+                    @click="selectModelPreviewCap(field.key)"
+                    :class="activeModelPreviewCap === field.key ? 'og-seg-active' : 'og-btn-ghost'"
+                    class="px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer"
+                  >
+                    {{ field.shortLabel }}
+                  </button>
+                </div>
+                <span :class="modelEndpointPreview.sourceCls" class="px-2 py-0.5 rounded-full text-[10px] font-medium">
+                  {{ modelEndpointPreview.sourceLabel }}
+                </span>
+              </div>
+              <div class="og-code px-2.5 py-1.5 rounded border font-mono text-[11px] flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    :class="modelEndpointPreview.method === 'WSS' ? 'og-badge-accent' : 'og-badge-success'"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                  >
+                    {{ modelEndpointPreview.method }}
+                  </span>
+                  <span class="break-all">{{ modelEndpointPreview.url || '请先选择归属供应商' }}</span>
+                </div>
+                <button
+                  v-if="modelEndpointPreview.url"
+                  type="button"
+                  @click="copyInlineWithToast('model-ep-preview', modelEndpointPreview.url, '上游预览地址')"
+                  class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] shrink-0 cursor-pointer"
+                >
+                  {{ copiedInlineId === 'model-ep-preview' ? '✓ 已复制' : '复制' }}
+                </button>
+              </div>
+              <div class="text-[11px] og-muted">
+                网关入站 <span class="font-mono">{{ modelEndpointPreview.gatewayPath }}</span> → 优先级：模型覆盖 &gt; 供应商多模态覆盖 &gt; 适配器默认推导
+              </div>
             </div>
           </div>
         </div>
@@ -13361,6 +13656,74 @@ onUnmounted(() => {
                     <option value="private-vpc" />
                     <option value="eu-west" />
                   </datalist>
+                </div>
+              </div>
+
+              <!-- Collapsible Multimodal Endpoint Overrides -->
+              <div class="pt-2 border-t og-border space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    @click="showEndpointOverrides = !showEndpointOverrides"
+                    class="text-xs font-medium hover:underline cursor-pointer flex items-center gap-1.5"
+                    style="color: var(--og-accent-text)"
+                  >
+                    <span>{{ showEndpointOverrides ? '▾ 收起多模态独立接口覆盖（可选）' : '▸ 多模态独立接口覆盖（可选）' }}</span>
+                    <span v-if="providerModalOverrideCount > 0" class="og-badge-success px-1.5 py-0.5 rounded-full font-mono text-[10px]">
+                      已配 {{ providerModalOverrideCount }}
+                    </span>
+                  </button>
+                  <span class="text-[10px] og-muted">留空即沿用适配器自动推导</span>
+                </div>
+
+                <div v-if="showEndpointOverrides" class="space-y-2.5 pt-1">
+                  <div
+                    v-if="selectedProviderModalPreset?.endpoint_hints && Object.keys(selectedProviderModalPreset.endpoint_hints).length"
+                    class="flex flex-wrap items-center gap-1.5 text-[11px]"
+                  >
+                    <span class="og-muted">推荐快捷填入：</span>
+                    <button
+                      v-for="(hintVal, hintCap) in selectedProviderModalPreset.endpoint_hints"
+                      :key="'hint-' + hintCap"
+                      type="button"
+                      @click="applyProviderEndpointHint(String(hintCap), String(hintVal))"
+                      class="og-badge-accent px-2 py-0.5 rounded font-mono cursor-pointer hover:opacity-90"
+                      :title="`填入 ${hintCap}: ${hintVal}`"
+                    >
+                      + {{ hintCap }}: {{ hintVal }}
+                    </button>
+                  </div>
+
+                  <div class="grid grid-cols-1 gap-2">
+                    <div
+                      v-for="field in ENDPOINT_CAPABILITY_FIELDS"
+                      :key="'prov-ov-' + field.key"
+                      class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center"
+                    >
+                      <label class="sm:col-span-4 text-[11px] og-muted flex items-center gap-1">
+                        <span
+                          :class="field.method === 'WSS' ? 'og-badge-accent' : 'og-surface border'"
+                          class="px-1 py-0.2 rounded font-mono text-[9px]"
+                        >
+                          {{ field.method }}
+                        </span>
+                        <span class="truncate" :title="field.gatewayPath">{{ field.label }}</span>
+                      </label>
+                      <input
+                        v-model="providerForm.endpoint_overrides[field.key]"
+                        maxlength="500"
+                        :placeholder="editingProviderRef?.default_endpoints?.[field.key] || '留空自动推导（支持 /路径 或完整 URL）'"
+                        class="sm:col-span-8 og-input w-full border rounded px-2.5 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="editingProviderRef && editingProviderRef.api_keys.some((k) => k.has_api_key)"
+                    class="text-[11px] og-muted leading-relaxed"
+                  >
+                    安全提示：填写同域名路径（如 <span class="font-mono">/api-ws/v1/realtime</span>）或同域名 <span class="font-mono">wss://</span> 覆盖会保留现有 API Key；若新增外部不同域名，保存后出于凭证保护将清空已存 Key 需重新填写。
+                  </div>
                 </div>
               </div>
             </div>

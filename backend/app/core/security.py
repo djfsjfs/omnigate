@@ -832,9 +832,29 @@ _BLOCKED_METADATA_HOSTS = {
 }
 
 
-def validate_upstream_base_url(url: str, adapter_type: str = "custom_openai") -> str:
+def canonical_http_origin(url: str) -> tuple[str, str, int]:
+    """Normalize URL into (scheme, host, port) where ws->http and wss->https for origin pinning."""
+    from urllib.parse import urlsplit
+
+    p = urlsplit((url or "").strip())
+    raw_scheme = (p.scheme or "").lower()
+    norm_scheme = {"wss": "https", "ws": "http"}.get(raw_scheme, raw_scheme)
+    host = (p.hostname or "").lower().rstrip(".")
+    try:
+        port = p.port or (443 if norm_scheme == "https" else 80)
+    except ValueError:
+        port = 0
+    return (norm_scheme, host, port)
+
+
+def validate_upstream_base_url(
+    url: str,
+    adapter_type: str = "custom_openai",
+    *,
+    allow_ws: bool = False,
+) -> str:
     """
-    校验上游供应商 Base URL，防止 SSRF 探测云厂商元数据地址或非法协议。
+    校验上游供应商 Base URL 或自定义端点，防止 SSRF 探测云厂商元数据地址、userinfo 走私或非法协议。
     本地 Ollama 允许 loopback 地址；常规供应商禁止 link-local/metadata/0.0.0.0。
     """
     cleaned = (url or "").strip()
@@ -844,8 +864,14 @@ def validate_upstream_base_url(url: str, adapter_type: str = "custom_openai") ->
         return cleaned
 
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        raise HTTPException(status_code=400, detail="供应商 Base URL 仅支持 http 或 https 协议")
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = {"http", "https", "ws", "wss"} if allow_ws else {"http", "https"}
+    if scheme not in allowed_schemes:
+        scheme_hint = "http / https / ws / wss" if allow_ws else "http 或 https"
+        raise HTTPException(status_code=400, detail=f"上游地址仅支持 {scheme_hint} 协议")
+
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise HTTPException(status_code=400, detail="安全策略拦截：上游地址不允许包含 userinfo (@) 凭据段")
 
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
@@ -936,6 +962,11 @@ def validate_upstream_base_url(url: str, adapter_type: str = "custom_openai") ->
     return cleaned
 
 
-async def validate_upstream_base_url_async(url: str, adapter_type: str = "custom_openai") -> str:
+async def validate_upstream_base_url_async(
+    url: str,
+    adapter_type: str = "custom_openai",
+    *,
+    allow_ws: bool = False,
+) -> str:
     """Async wrapper around validate_upstream_base_url so DNS resolution never blocks the event loop."""
-    return await asyncio.to_thread(validate_upstream_base_url, url, adapter_type)
+    return await asyncio.to_thread(validate_upstream_base_url, url, adapter_type, allow_ws=allow_ws)

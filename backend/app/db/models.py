@@ -24,6 +24,7 @@ class Provider(Base):
     adapter_type: Mapped[str] = mapped_column(String(48), default="custom_openai")
     base_url: Mapped[str] = mapped_column(String(255), default="")
     extra_headers_json: Mapped[str] = mapped_column(Text, default="{}")
+    endpoint_overrides_json: Mapped[str] = mapped_column(Text, default="{}")
     timeout_sec: Mapped[int] = mapped_column(Integer, default=30)
     region_tag: Mapped[str] = mapped_column(String(32), default="")  # e.g. cn-mainland | overseas | private-vpc
     description: Mapped[str] = mapped_column(String(255), default="")
@@ -76,6 +77,7 @@ class ProviderModel(Base):
     provider_id: Mapped[int] = mapped_column(ForeignKey("providers.id", ondelete="CASCADE"), index=True, nullable=False)
     model_name: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
     upstream_model: Mapped[str] = mapped_column(String(120), nullable=False)
+    upstream_endpoint_override: Mapped[str] = mapped_column(String(500), default="")
     bound_key_id: Mapped[int | None] = mapped_column(
         ForeignKey("provider_api_keys.id", ondelete="SET NULL"),
         nullable=True,

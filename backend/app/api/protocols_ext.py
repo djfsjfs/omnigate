@@ -542,7 +542,12 @@ async def openai_images_generations(
                 )
             bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
             t0 = time.monotonic()
-            url = adapter.images_endpoint(cand.provider)
+            url = adapter.resolve_endpoint(
+                cand.provider,
+                "images",
+                cand.provider_model.upstream_model,
+                model_override=getattr(cand.provider_model, "upstream_endpoint_override", ""),
+            )
             try:
                 await validate_upstream_base_url_async(url, cand.provider.adapter_type)
             except HTTPException as exc:
@@ -637,7 +642,12 @@ async def openai_audio_speech(
                 )
             bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
             t0 = time.monotonic()
-            url = adapter.audio_speech_endpoint(cand.provider)
+            url = adapter.resolve_endpoint(
+                cand.provider,
+                "audio_speech",
+                cand.provider_model.upstream_model,
+                model_override=getattr(cand.provider_model, "upstream_endpoint_override", ""),
+            )
             try:
                 await validate_upstream_base_url_async(url, cand.provider.adapter_type)
             except HTTPException as exc:
@@ -778,7 +788,12 @@ async def openai_audio_transcriptions(
                 return JSONResponse(content=mock_resp, headers={"X-OmniGate-Request-Id": ctx.request_id})
             bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
             t0 = time.monotonic()
-            url = adapter.audio_transcriptions_endpoint(cand.provider)
+            url = adapter.resolve_endpoint(
+                cand.provider,
+                "audio_transcriptions",
+                cand.provider_model.upstream_model,
+                model_override=getattr(cand.provider_model, "upstream_endpoint_override", ""),
+            )
             try:
                 await validate_upstream_base_url_async(url, cand.provider.adapter_type)
             except HTTPException as exc:
@@ -825,6 +840,141 @@ async def openai_audio_transcriptions(
         return build_openai_error_response(
             status_code=exc.status_code,
             code=getattr(exc, "error_code", "audio_transcription_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)
+
+
+class VideoGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = Field(..., min_length=1, max_length=160)
+    prompt: str = Field(default="", max_length=16000)
+    resolution: str = Field(default="720p", max_length=40)
+    duration: float = Field(default=5.0, gt=0.0, le=300.0)
+
+
+@ext_protocols_router.post("/v1/videos/generations")
+async def openai_videos_generations(
+    body: VideoGenerationRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一视频生成代理端点（透传上游厂商视频生成接口，并自动接入多模态分辨率/时长/Token 计费引擎）。"""
+    app_key = _extract_bearer_or_header(authorization)
+    req_dump = body.model_dump()
+    resolution = str(req_dump.get("resolution") or req_dump.get("size") or "720p").strip().lower() or "720p"
+    duration_sec = float(req_dump.get("duration") or 5.0)
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=body.model,
+        messages=[{"role": "user", "content": body.prompt or f"[video:{resolution} {duration_sec}s]"}],
+        extra_params={"_skip_response_cache": True, "_skip_quality_eval": True, "_skip_downgrade": True},
+        raw_request_body=req_dump,
+        billing_metrics={
+            "resolution": resolution,
+            "duration_sec": duration_sec,
+            "request_count": 1,
+        },
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag("videos")
+    try:
+        await plugin_manager.run_before_request(ctx)
+        candidates = ctx.route_candidates or ([ctx.selected_candidate] if ctx.selected_candidate else [])
+        if not candidates:
+            raise UpstreamError(503, f"模型 {body.model} 无可用路由候选", "gateway")
+        last_err: Exception | None = None
+        for cand in candidates:
+            ctx.selected_candidate = cand
+            adapter = provider_registry.get(cand.provider.adapter_type)
+            if adapter.is_mock_mode(cand.provider):
+                est_video_tokens = max(1000, int(duration_sec * (50000 if "1080" in resolution else 25000)))
+                mock_resp = {
+                    "id": f"vid_{ctx.request_id}",
+                    "object": "video.generation",
+                    "status": "succeeded",
+                    "created": int(time.time()),
+                    "model": cand.provider_model.upstream_model,
+                    "video_meta": {"resolution": resolution, "duration": duration_sec},
+                    "usage": {"video_tokens": est_video_tokens, "total_tokens": est_video_tokens},
+                    "data": [{"url": f"https://mock.omnigate.local/videos/{ctx.request_id}.mp4"}],
+                }
+                ctx.raw_response_body = mock_resp
+                ctx.billing_metrics["video_tokens"] = est_video_tokens
+                ctx.prompt_tokens = max(1, len(body.prompt) // 2)
+                ctx.completion_tokens = est_video_tokens
+                await plugin_manager.run_after_response(ctx)
+                return JSONResponse(content=mock_resp, headers={"X-OmniGate-Request-Id": ctx.request_id})
+            bk = breaker_key_for_api_key(cand.provider.name, cand.key_label)
+            t0 = time.monotonic()
+            url = adapter.resolve_endpoint(
+                cand.provider,
+                "videos",
+                cand.provider_model.upstream_model,
+                model_override=getattr(cand.provider_model, "upstream_endpoint_override", ""),
+            )
+            try:
+                await validate_upstream_base_url_async(url, cand.provider.adapter_type)
+            except HTTPException as exc:
+                raise UpstreamError(403, str(exc.detail), cand.display_target, non_retryable=True) from exc
+            headers = adapter.build_headers(cand.provider, cand.api_key_secret)
+            payload = {**req_dump, "model": cand.provider_model.upstream_model}
+            try:
+                resp = await get_http_client().post(
+                    url, headers=headers, json=payload, timeout=httpx.Timeout(cand.provider.timeout_sec)
+                )
+                if resp.status_code >= 400:
+                    if resp.status_code >= 500 or resp.status_code == 429:
+                        circuit_breakers.record_failure(bk)
+                        adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                    last_err = UpstreamError(resp.status_code, resp.text[:300], cand.display_target)
+                    continue
+                resp_json = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() else {"raw": resp.text}
+            except (httpx.HTTPError, ValueError) as exc:
+                circuit_breakers.record_failure(bk)
+                adaptive_router.record_outcome(cand.provider_model.id, (time.monotonic() - t0) * 1000, False)
+                last_err = UpstreamError(502, f"上游视频生成接口调用异常: {exc}", cand.display_target)
+                continue
+            circuit_breakers.record_success(bk)
+            if isinstance(resp_json, dict):
+                ctx.raw_response_body = resp_json
+                v_meta = resp_json.get("video_meta") if isinstance(resp_json.get("video_meta"), dict) else {}
+                if v_meta.get("resolution") or resp_json.get("resolution"):
+                    ctx.billing_metrics["resolution"] = str(v_meta.get("resolution") or resp_json.get("resolution")).strip().lower()
+                if v_meta.get("duration") is not None or resp_json.get("duration") is not None:
+                    try:
+                        ctx.billing_metrics["duration_sec"] = float(
+                            v_meta.get("duration") if v_meta.get("duration") is not None else resp_json.get("duration")
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+                v_tok = int(usage.get("video_tokens") or usage.get("total_tokens") or 0)
+                if v_tok > 0:
+                    ctx.billing_metrics["video_tokens"] = v_tok
+                ctx.prompt_tokens = int(usage.get("prompt_tokens") or max(1, len(body.prompt) // 2))
+                ctx.completion_tokens = int(usage.get("completion_tokens") or v_tok or 0)
+            else:
+                ctx.prompt_tokens = max(1, len(body.prompt) // 2)
+                ctx.completion_tokens = 0
+            await plugin_manager.run_after_response(ctx)
+            return JSONResponse(content=resp_json, headers={"X-OmniGate-Request-Id": ctx.request_id})
+        raise last_err or UpstreamError(502, "所有上游视频生成渠道均失败", "gateway")
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "video_generation_error"),
             message=exc.message,
             request_id=ctx.request_id,
             source="upstream" if isinstance(exc, UpstreamError) else "plugin",

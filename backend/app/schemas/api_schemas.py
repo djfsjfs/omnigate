@@ -110,6 +110,7 @@ class ProviderCreateRequest(BaseModel):
     adapter_type: str = "custom_openai"
     base_url: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    endpoint_overrides: dict[str, str] = Field(default_factory=dict)
     timeout_sec: int = Field(default=30, ge=1, le=300)
     region_tag: str = ""
     description: str = ""
@@ -122,6 +123,7 @@ class ProviderUpdateRequest(BaseModel):
     adapter_type: str | None = None
     base_url: str | None = None
     extra_headers: dict[str, str] | None = None
+    endpoint_overrides: dict[str, str] | None = None
     timeout_sec: int | None = Field(default=None, ge=1, le=300)
     region_tag: str | None = None
     description: str | None = None
@@ -138,6 +140,7 @@ class ModelCreateRequest(BaseModel):
     provider_id: int
     model_name: str
     upstream_model: str | None = None
+    upstream_endpoint_override: str = Field(default="", max_length=500)
     bound_key_id: int | None = None
     fallback_to_backup_keys: bool = True
     priority: int = Field(default=1, ge=1, le=999)
@@ -185,6 +188,7 @@ class ModelUpdateRequest(BaseModel):
     provider_id: int | None = None
     model_name: str | None = None
     upstream_model: str | None = None
+    upstream_endpoint_override: str | None = Field(default=None, max_length=500)
     bound_key_id: int | None = None
     clear_bound_key: bool = False
     fallback_to_backup_keys: bool | None = None
