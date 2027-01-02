@@ -1501,6 +1501,35 @@ function onOpenPluginByName(pluginName: string) {
   }
 }
 
+function onOpenPluginFromDryRun(pluginName: string) {
+  showDryRunModal.value = false
+  onOpenPluginByName(pluginName)
+}
+
+function onOpenPluginFromAuditDrawer(pluginName: string) {
+  selectedAuditLog.value = null
+  onOpenPluginByName(pluginName)
+}
+
+function onDebugBatchEvalCase(payload: { model: string; prompt: string; systemPrompt?: string; appId?: number }) {
+  testerMode.value = 'single'
+  if (payload.model) testerModel.value = payload.model
+  if (payload.appId && keys.value.some((k) => k.id === payload.appId)) {
+    testerAppId.value = payload.appId
+  }
+  const msgs: PlaygroundMessage[] = []
+  if ((payload.systemPrompt || '').trim()) {
+    msgs.push({ role: 'system', content: payload.systemPrompt!.trim() })
+  }
+  msgs.push({ role: 'user', content: payload.prompt || '' })
+  testerMessages.value = msgs
+  testerExtraBody.value = {}
+  testerBodySource.value = 'form'
+  testerReqTab.value = 'body_form'
+  clearTesterResponse()
+  showToast(`已将评测用例带入单接口调试台（${payload.model || testerModel.value}）`, 'info')
+}
+
 function onOpenLogsFromErrorCatalog(
   payload: { statusCode?: number; status_code?: number; plugin?: string; code?: string } | number,
   pluginArg?: string
@@ -2005,6 +2034,9 @@ const BUILTIN_COMPONENT_OPTIONS = [
 ]
 
 const menuTreeSearchQuery = ref('')
+const menuTypeFilter = ref<'all' | 'directory' | 'builtin' | 'custom' | 'button'>('all')
+const menuStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
+const menuSortBusyId = ref<number | null>(null)
 const collapsedMenuIds = ref<number[]>([])
 
 function toggleMenuCollapse(id: number) {
@@ -2023,29 +2055,102 @@ function collapseAllMenus() {
     .map((m) => m.id)
 }
 
-const flattenedMenuRows = computed<{ node: MenuTreeNode; depth: number; hasChildren: boolean; collapsed: boolean }[]>(() => {
-  const q = menuTreeSearchQuery.value.trim().toLowerCase()
-  const out: { node: MenuTreeNode; depth: number; hasChildren: boolean; collapsed: boolean }[] = []
+const menuTypeCounts = computed(() => {
+  let dirs = 0
+  let menus = 0
+  let buttons = 0
+  for (const m of rbacMenuItems.value) {
+    if (m.node_type === 'directory') dirs++
+    else if (m.node_type === 'button') buttons++
+    else menus++
+  }
+  return { dirs, menus, buttons }
+})
 
-  const nodeMatches = (n: MenuTreeNode): boolean => {
+const rolesByPermCode = computed<Record<string, RoleItem[]>>(() => {
+  const map: Record<string, RoleItem[]> = {}
+  for (const r of rolesList.value) {
+    const perms = r.permissions || []
+    const isWildcard = perms.includes('*')
+    if (isWildcard) {
+      for (const item of rbacMenuItems.value) {
+        if (!item.perm_code) continue
+        if (!map[item.perm_code]) map[item.perm_code] = []
+        if (!map[item.perm_code].some((x) => x.id === r.id)) map[item.perm_code].push(r)
+      }
+    } else {
+      for (const p of perms) {
+        if (!p) continue
+        if (!map[p]) map[p] = []
+        if (!map[p].some((x) => x.id === r.id)) map[p].push(r)
+      }
+    }
+  }
+  return map
+})
+
+function countNodeDescendants(n: MenuTreeNode): number {
+  const children = n.children || []
+  let total = children.length
+  for (const ch of children) total += countNodeDescendants(ch)
+  return total
+}
+
+interface FlattenedMenuRow {
+  node: MenuTreeNode
+  depth: number
+  hasChildren: boolean
+  collapsed: boolean
+  descendantCount: number
+  siblingIdx: number
+  siblingCount: number
+  siblings: MenuTreeNode[]
+}
+
+const flattenedMenuRows = computed<FlattenedMenuRow[]>(() => {
+  const q = menuTreeSearchQuery.value.trim().toLowerCase()
+  const typeF = menuTypeFilter.value
+  const statusF = menuStatusFilter.value
+  const hasFilter = Boolean(q || typeF !== 'all' || statusF !== 'all')
+  const out: FlattenedMenuRow[] = []
+
+  const selfMatches = (n: MenuTreeNode): boolean => {
+    if (statusF === 'enabled' && !n.enabled) return false
+    if (statusF === 'disabled' && n.enabled) return false
+    if (typeF === 'directory' && n.node_type !== 'directory') return false
+    if (typeF === 'button' && n.node_type !== 'button') return false
+    if (typeF === 'builtin' && !(n.node_type === 'menu' && n.is_system)) return false
+    if (typeF === 'custom' && !(n.node_type === 'menu' && !n.is_system)) return false
     if (!q) return true
-    if (
+    return (
       n.name.toLowerCase().includes(q) ||
       n.code.toLowerCase().includes(q) ||
       (n.perm_code || '').toLowerCase().includes(q) ||
       (n.external_url || '').toLowerCase().includes(q)
-    ) {
-      return true
-    }
-    return (n.children || []).some(nodeMatches)
+    )
+  }
+
+  const branchMatches = (n: MenuTreeNode): boolean => {
+    if (selfMatches(n)) return true
+    return (n.children || []).some(branchMatches)
   }
 
   const walk = (nodes: MenuTreeNode[], depth: number) => {
-    for (const n of nodes) {
-      if (!nodeMatches(n)) continue
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i]
+      if (!branchMatches(n)) continue
       const hasChildren = Boolean(n.children && n.children.length > 0)
-      const collapsed = !q && collapsedMenuIds.value.includes(n.id)
-      out.push({ node: n, depth, hasChildren, collapsed })
+      const collapsed = !hasFilter && collapsedMenuIds.value.includes(n.id)
+      out.push({
+        node: n,
+        depth,
+        hasChildren,
+        collapsed,
+        descendantCount: hasChildren ? countNodeDescendants(n) : 0,
+        siblingIdx: i,
+        siblingCount: nodes.length,
+        siblings: nodes,
+      })
       if (hasChildren && !collapsed) {
         walk(n.children, depth + 1)
       }
@@ -2054,6 +2159,46 @@ const flattenedMenuRows = computed<{ node: MenuTreeNode; depth: number; hasChild
   walk(rbacMenuTree.value, 0)
   return out
 })
+
+async function moveMenuSortOrder(node: MenuTreeNode, siblings: MenuTreeNode[], dir: -1 | 1) {
+  if (menuSortBusyId.value !== null) return
+  const idx = siblings.findIndex((s) => s.id === node.id)
+  if (idx < 0) return
+  const targetIdx = idx + dir
+  if (targetIdx < 0 || targetIdx >= siblings.length) return
+  const adj = siblings[targetIdx]
+  menuSortBusyId.value = node.id
+  try {
+    if (adj.sort_order !== node.sort_order) {
+      await Promise.all([
+        api.updateMenu(node.id, { sort_order: adj.sort_order }),
+        api.updateMenu(adj.id, { sort_order: node.sort_order }),
+      ])
+    } else {
+      const nextSort = Math.max(0, node.sort_order + dir * 10)
+      await api.updateMenu(node.id, { sort_order: nextSort })
+    }
+    await Promise.all([loadRbacData(), refreshAuthPrincipal()])
+    showToast(`已调整「${node.name}」排序`)
+  } catch (e: unknown) {
+    showToast(`调整排序失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    menuSortBusyId.value = null
+  }
+}
+
+function jumpToRolesByPermCode(permCode: string) {
+  if (!permCode) return
+  rbacSubTab.value = 'roles'
+  rolePermSearch.value = permCode
+  rolePermFilterMode.value = 'all'
+  const matchedRoles = rolesByPermCode.value[permCode] || []
+  const curRole = selectedRoleObj.value
+  const curHas = curRole && ((curRole.permissions || []).includes('*') || (curRole.permissions || []).includes(permCode))
+  if (!curHas && matchedRoles.length) {
+    selectRoleForEdit(matchedRoles[0])
+  }
+}
 
 const directoryOptions = computed(() => rbacMenuItems.value.filter((m) => m.node_type === 'directory'))
 const menuParentOptions = computed(() => rbacMenuItems.value.filter((m) => m.node_type === 'menu'))
@@ -2681,6 +2826,105 @@ function selectAllFilteredMemberApps(flag: boolean) {
 }
 
 const editingUserInitialAppIds = ref<number[]>([])
+const showUserPwdPlain = ref(false)
+const deliveredMemberCredential = ref<{
+  username: string
+  displayName: string
+  roleName: string
+  password: string
+  mode: 'create' | 'reset'
+} | null>(null)
+
+watch([activeTab, rbacSubTab], ([tab, sub]) => {
+  if (tab !== 'rbac' || sub !== 'users') {
+    deliveredMemberCredential.value = null
+  }
+})
+
+function memberAvatarInitial(u: { display_name?: string; username: string }): string {
+  const raw = (u.display_name || u.username || '?').trim()
+  return raw ? raw.charAt(0).toUpperCase() : '?'
+}
+
+function roleBadgeClass(roleCode: string): string {
+  const c = (roleCode || '').toLowerCase()
+  if (c === 'super_admin') return 'og-badge-violet'
+  if (c.includes('finance') || c.includes('viewer') || c.includes('audit') || c.includes('readonly')) {
+    return 'og-badge-info'
+  }
+  return 'og-badge-accent'
+}
+
+const adminUsersActiveCount = computed(() => adminUsers.value.filter((u) => u.active).length)
+const adminUsersDisabledCount = computed(() => adminUsers.value.filter((u) => !u.active).length)
+
+function generateStrongUserPassword() {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const lower = 'abcdefghijkmnopqrstuvwxyz'
+  const digits = '23456789'
+  const syms = '!@#$%&*_-+='
+  const all = upper + lower + digits + syms
+  const rand = new Uint32Array(28)
+  crypto.getRandomValues(rand)
+  const chars = [
+    upper[rand[0] % upper.length],
+    upper[rand[1] % upper.length],
+    lower[rand[2] % lower.length],
+    lower[rand[3] % lower.length],
+    digits[rand[4] % digits.length],
+    digits[rand[5] % digits.length],
+    syms[rand[6] % syms.length],
+    syms[rand[7] % syms.length],
+  ]
+  for (let i = 8; i < 14; i++) {
+    chars.push(all[rand[i] % all.length])
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = rand[14 + i] % (i + 1)
+    const tmp = chars[i]
+    chars[i] = chars[j]
+    chars[j] = tmp
+  }
+  userForm.value.password = chars.join('')
+  showUserPwdPlain.value = true
+  showToast('已生成 14 位高强度随机密码', 'info')
+}
+
+const userPasswordStrength = computed(() => {
+  const pwd = userForm.value.password || ''
+  if (!pwd) return { score: 0, label: '', color: '', hasWhitespace: false, tooShort: false }
+  const hasWhitespace = /\s/.test(pwd)
+  const tooShort = pwd.length < 6
+  let score = 0
+  if (pwd.length >= 6) score++
+  if (pwd.length >= 10) score++
+  if (/[A-Z]/.test(pwd) && /[a-z]/.test(pwd)) score++
+  if (/\d/.test(pwd) && /[^A-Za-z0-9]/.test(pwd)) score++
+  const labels = ['', '较弱', '中等', '强', '极强']
+  const colors = ['', '#f43f5e', '#f59e0b', '#10b981', '#4f46e5']
+  return {
+    score,
+    label: labels[score] || '较弱',
+    color: colors[score] || '#f43f5e',
+    hasWhitespace,
+    tooShort,
+  }
+})
+
+async function copyDeliveredMemberGuide() {
+  const cred = deliveredMemberCredential.value
+  if (!cred) return
+  const guide = [
+    `【OmniGate 控制台登录指引】`,
+    `登录地址：${gatewayOrigin}`,
+    `登录账号：${cred.username}（${cred.displayName}）`,
+    `分配角色：${cred.roleName}`,
+    `临时密码：${cred.password}`,
+    `提示：首次登录后请尽快在右上角修改个人密码并开启 MFA。`,
+  ].join('\n')
+  await copyInlineWithToast('member-cred-guide', guide, '成员登录指引')
+}
+
 const isEditingSelfScoped = computed(
   () => editingUserId.value !== null && !isGlobalScope.value && userForm.value.username === adminUser.value
 )
@@ -2689,6 +2933,7 @@ function openCreateUserDrawer() {
   editingUserId.value = null
   editingUserInitialAppIds.value = []
   memberAppSearch.value = ''
+  showUserPwdPlain.value = false
   userForm.value = {
     username: '',
     display_name: '',
@@ -2705,6 +2950,7 @@ function openEditUserDrawer(u: AdminUserItem) {
   editingUserId.value = u.id
   editingUserInitialAppIds.value = [...(u.allowed_app_ids || [])].sort((a, b) => a - b)
   memberAppSearch.value = ''
+  showUserPwdPlain.value = false
   userForm.value = {
     username: u.username,
     display_name: u.display_name,
@@ -2726,24 +2972,42 @@ function toggleUserAllowedApp(appId: number) {
 
 async function saveRbacUser() {
   if (crudSaving.value) return
+  const rawPwd = userForm.value.password
+  if (rawPwd && /\s/.test(rawPwd)) {
+    showToast('密码不能包含空格或换行符', 'warn')
+    return
+  }
   if (editingUserId.value === null) {
-    if (!userForm.value.username.trim() || userForm.value.password.length < 6) {
+    if (!userForm.value.username.trim() || rawPwd.length < 6) {
       showToast('请输入用户名与至少 6 位初始密码', 'warn')
       return
     }
+  } else if (rawPwd && rawPwd.length < 6) {
+    showToast('重置密码长度不能少于 6 位', 'warn')
+    return
   }
+  const username = userForm.value.username.trim()
+  const displayName = userForm.value.display_name.trim() || username
+  const roleName = rolesList.value.find((r) => r.code === userForm.value.role)?.name || userForm.value.role
   crudSaving.value = true
   try {
     if (editingUserId.value === null) {
       await api.createUser({
-        username: userForm.value.username.trim(),
-        display_name: userForm.value.display_name.trim() || userForm.value.username.trim(),
+        username,
+        display_name: displayName,
         email: userForm.value.email.trim(),
-        password: userForm.value.password,
+        password: rawPwd,
         role: userForm.value.role,
         allowed_app_ids: userForm.value.allowed_app_ids,
       })
-      showToast(`已创建成员：${userForm.value.username}`)
+      deliveredMemberCredential.value = {
+        username,
+        displayName,
+        roleName,
+        password: rawPwd,
+        mode: 'create',
+      }
+      showToast(`已创建成员：${username}`)
     } else {
       const payload: Partial<{ display_name: string; email: string; password: string; role: string; allowed_app_ids: number[]; active: boolean }> = {
         display_name: userForm.value.display_name.trim(),
@@ -2758,9 +3022,18 @@ async function saveRbacUser() {
       if (appsChanged && !isEditingSelfScoped.value) {
         payload.allowed_app_ids = nextAppIds
       }
-      if (userForm.value.password.trim()) payload.password = userForm.value.password
+      if (rawPwd) payload.password = rawPwd
       await api.updateUser(editingUserId.value, payload)
-      showToast(`已更新成员「${userForm.value.username}」配置`)
+      if (rawPwd) {
+        deliveredMemberCredential.value = {
+          username,
+          displayName,
+          roleName,
+          password: rawPwd,
+          mode: 'reset',
+        }
+      }
+      showToast(`已更新成员「${username}」配置`)
     }
     showUserDrawer.value = false
     await loadRbacData()
@@ -3672,10 +3945,40 @@ const statsTtftPolyline = computed(() => {
     .join(' ')
 })
 
+const statsTtftAreaPoints = computed(() => {
+  const arr = stats.value?.timeseries || []
+  if (arr.length < 2) return ''
+  const firstX = Math.round(chartSlotCenter(0, arr.length))
+  const lastX = Math.round(chartSlotCenter(arr.length - 1, arr.length))
+  return `${firstX},140 ${statsTtftPolyline.value} ${lastX},140`
+})
+
+const DEPT_PALETTE = ['#6366f1', '#10b981', '#06b6d4', '#f59e0b', '#8b5cf6', '#f43f5e'] as const
+
+function deptSharePct(d: { cost_cny: number; requests: number }): number {
+  const st = stats.value
+  if (!st) return 0
+  if (st.total_cost_cny > 0) return Math.min(100, Math.max(0, (d.cost_cny / st.total_cost_cny) * 100))
+  return Math.min(100, Math.max(0, (d.requests / Math.max(1, st.total_requests)) * 100))
+}
+
+const statsMaxLatencyP99 = computed(() => {
+  const list = stats.value?.latency_percentiles?.by_model || []
+  return Math.max(1, ...list.map((x) => Number(x.p99_ttft_ms) || 0))
+})
+
 function chartBarGeom(idx: number, total: number): { x: number; w: number } {
   const slot = chartSlotW(total)
   const w = Math.min(26, Math.max(2, slot * 0.56))
   return { x: CHART_PLOT_X + slot * idx + (slot - w) / 2, w }
+}
+
+function chartRequestBarRect(idx: number, total: number, hasErrors: boolean): { reqX: number; reqW: number; errX: number; errW: number } {
+  const bar = chartBarGeom(idx, total)
+  const errW = Math.max(2, bar.w * 0.32)
+  const errX = bar.x + bar.w - errW
+  const reqW = hasErrors ? Math.max(2, bar.w - errW - (bar.w > 7 ? 1 : 0)) : bar.w
+  return { reqX: bar.x, reqW, errX, errW }
 }
 
 function shouldShowChartXTick(idx: number, total: number): boolean {
@@ -3817,7 +4120,10 @@ interface ArenaCardState {
 }
 const arenaModels = ref<string[]>([])
 const arenaPrompt = ref('请对比微服务架构中「熔断器模式」与「限流器模式」的核心差异，并给出 3 条落地实践建议。')
+const arenaSystemPrompt = ref('')
+const arenaShowSystemPrompt = ref(false)
 const arenaExecutedPrompt = ref('')
+const arenaWinnerModel = ref('')
 const arenaEnableThinking = ref(false)
 const arenaRunning = ref(false)
 const arenaCards = ref<ArenaCardState[]>([])
@@ -3836,6 +4142,42 @@ const arenaCheapestModel = computed(() => {
   if (tieCount > 1) return ''
   return best.model
 })
+const arenaMetricMax = computed(() => {
+  const maxTtft = Math.max(1, ...arenaCards.value.map((c) => c.ttftMs || 0))
+  const maxCost = Math.max(1e-9, ...arenaCards.value.map((c) => c.costCny || 0))
+  return { maxTtft, maxCost }
+})
+
+function toggleArenaWinner(modelName: string) {
+  arenaWinnerModel.value = arenaWinnerModel.value === modelName ? '' : modelName
+}
+
+function continueArenaCardInSingle(card: ArenaCardState) {
+  const msgs: PlaygroundMessage[] = []
+  if (arenaSystemPrompt.value.trim()) {
+    msgs.push({ role: 'system', content: arenaSystemPrompt.value.trim() })
+  }
+  const promptText = (arenaExecutedPrompt.value || arenaPrompt.value).trim()
+  if (promptText) msgs.push({ role: 'user', content: promptText })
+  if (card.text.trim()) msgs.push({ role: 'assistant', content: card.text.trim() })
+  msgs.push({ role: 'user', content: '' })
+  testerMode.value = 'single'
+  testerModel.value = card.model
+  testerMessages.value = msgs
+  testerExtraBody.value = {}
+  testerBodySource.value = 'form'
+  testerReqTab.value = 'body_form'
+  clearTesterResponse()
+  showToast(`已将 ${card.model} 对话带入单接口调试台继续聊`, 'info')
+  nextTick(() => {
+    const tas = testerMsgListRef.value?.querySelectorAll('textarea')
+    const last = tas && tas.length ? tas[tas.length - 1] : null
+    if (last instanceof HTMLTextAreaElement) {
+      last.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      last.focus()
+    }
+  })
+}
 
 function toggleArenaModel(modelName: string) {
   const idx = arenaModels.value.indexOf(modelName)
@@ -3864,6 +4206,7 @@ function stopArenaRun() {
 function clearArenaCards() {
   stopArenaRun()
   arenaCards.value = []
+  arenaWinnerModel.value = ''
 }
 
 async function _streamSingleArenaCard(card: ArenaCardState, promptText: string, ctrl: AbortController) {
@@ -3875,10 +4218,15 @@ async function _streamSingleArenaCard(card: ArenaCardState, promptText: string, 
     typeof testerMaxTokens.value === 'number' && Number.isFinite(testerMaxTokens.value) && testerMaxTokens.value > 0
       ? Math.round(testerMaxTokens.value)
       : null
+  const arenaMessages: { role: 'system' | 'user'; content: string }[] = []
+  if (arenaSystemPrompt.value.trim()) {
+    arenaMessages.push({ role: 'system', content: arenaSystemPrompt.value.trim() })
+  }
+  arenaMessages.push({ role: 'user', content: promptText })
   const body: Record<string, unknown> = {
     app_id: testerAppId.value,
     model: card.model,
-    messages: [{ role: 'user', content: promptText }],
+    messages: arenaMessages,
     temperature: safeTemp,
     max_tokens: safeMaxTok,
     stream: true,
@@ -4047,6 +4395,7 @@ async function runModelArena() {
   }
   stopArenaRun()
   arenaExecutedPrompt.value = promptText
+  arenaWinnerModel.value = ''
   const runSeq = ++arenaRunSeq
   arenaRunning.value = true
   arenaCards.value = arenaModels.value.map((model) => ({
@@ -4952,10 +5301,175 @@ function addScheduleRule() {
   modelForm.value.off_peak_rules.push({ days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00' })
 }
 
+function duplicateScheduleRule(idx: number) {
+  const src = modelForm.value.off_peak_rules[idx]
+  if (!src) return
+  modelForm.value.off_peak_rules.splice(idx + 1, 0, {
+    days: [...src.days],
+    start: src.start,
+    end: src.end,
+  })
+}
+
 function removeScheduleRule(idx: number) {
   if (modelForm.value.off_peak_rules.length <= 1) return
   modelForm.value.off_peak_rules.splice(idx, 1)
 }
+
+function parseTimeMinutes(hhmm: string): number {
+  if (!hhmm || typeof hhmm !== 'string') return -1
+  const m = hhmm.trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return -1
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) return -1
+  return h * 60 + min
+}
+
+function scheduleSegments(start: string, end: string): { leftPct: number; widthPct: number; wraps: boolean }[] {
+  const s = parseTimeMinutes(start)
+  const e = parseTimeMinutes(end)
+  if (s < 0 || e < 0 || s === e) return []
+  if (s < e) {
+    return [{ leftPct: (s / 1440) * 100, widthPct: ((e - s) / 1440) * 100, wraps: false }]
+  }
+  return [
+    { leftPct: (s / 1440) * 100, widthPct: ((1440 - s) / 1440) * 100, wraps: true },
+    { leftPct: 0, widthPct: (e / 1440) * 100, wraps: true },
+  ]
+}
+
+const offPeakRuleOverlaps = computed<string[]>(() => {
+  if (!modelForm.value.off_peak_enabled) return []
+  const rules = modelForm.value.off_peak_rules || []
+  if (rules.length < 2) return []
+  const expand = (r: ScheduleRule): [number, number][] => {
+    const s = parseTimeMinutes(r.start)
+    const e = parseTimeMinutes(r.end)
+    if (s < 0 || e < 0 || s === e) return []
+    return s < e ? [[s, e]] : [[s, 1440], [0, e]]
+  }
+  const conflicts: string[] = []
+  for (let i = 0; i < rules.length; i++) {
+    const aSegs = expand(rules[i])
+    if (!aSegs.length) continue
+    for (let j = i + 1; j < rules.length; j++) {
+      const bSegs = expand(rules[j])
+      if (!bSegs.length) continue
+      const sharedDays = rules[i].days.filter((d) => rules[j].days.includes(d))
+      if (!sharedDays.length) continue
+      let overlaps = false
+      for (const [as, ae] of aSegs) {
+        for (const [bs, be] of bSegs) {
+          if (as < be && bs < ae) {
+            overlaps = true
+            break
+          }
+        }
+        if (overlaps) break
+      }
+      if (overlaps) {
+        conflicts.push(`规则 #${i + 1} 与规则 #${j + 1} 在 ${formatDaysBrief(sharedDays)} 存在时段重叠`)
+      }
+    }
+  }
+  return conflicts
+})
+
+function evalOffPeakAt(
+  mode: 'peak' | 'off_peak',
+  rules: ScheduleRule[],
+  weekday: number,
+  hhmm: string
+): { isOffPeak: boolean; matchedRuleIdx: number; effectiveMultiplier: number; valid: boolean } {
+  const m = parseTimeMinutes(hhmm)
+  const baseDisc = Number.isFinite(Number(modelForm.value.discount_rate)) ? Number(modelForm.value.discount_rate) : 1
+  const offDisc = Number.isFinite(Number(modelForm.value.off_peak_discount)) ? Number(modelForm.value.off_peak_discount) : 1
+  if (m < 0) return { isOffPeak: false, matchedRuleIdx: -1, effectiveMultiplier: baseDisc, valid: false }
+  let matchedRuleIdx = -1
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i]
+    if (!r.days.includes(weekday)) continue
+    const s = parseTimeMinutes(r.start)
+    const e = parseTimeMinutes(r.end)
+    if (s < 0 || e < 0 || s === e) continue
+    const hit = s < e ? m >= s && m < e : m >= s || m < e
+    if (hit) {
+      matchedRuleIdx = i
+      break
+    }
+  }
+  const isOffPeak = mode === 'peak' ? matchedRuleIdx < 0 : matchedRuleIdx >= 0
+  return {
+    isOffPeak,
+    matchedRuleIdx,
+    effectiveMultiplier: isOffPeak ? baseDisc * offDisc : baseDisc,
+    valid: true,
+  }
+}
+
+function formatLocalHHMM(d = new Date()): string {
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+const offPeakSimWeekday = ref<number>(new Date().getDay() === 0 ? 7 : new Date().getDay())
+const offPeakSimTime = ref<string>(formatLocalHHMM())
+
+function setOffPeakSimNow() {
+  const now = new Date()
+  offPeakSimWeekday.value = now.getDay() === 0 ? 7 : now.getDay()
+  offPeakSimTime.value = formatLocalHHMM(now)
+}
+
+const offPeakSimResult = computed(() =>
+  evalOffPeakAt(
+    modelForm.value.off_peak_mode,
+    modelForm.value.off_peak_rules || [],
+    offPeakSimWeekday.value,
+    offPeakSimTime.value
+  )
+)
+
+const offPeakSimNeedlePct = computed(() => {
+  const m = parseTimeMinutes(offPeakSimTime.value)
+  return m < 0 ? -1 : (m / 1440) * 100
+})
+
+const MODEL_CONTEXT_PRESETS = [
+  { v: 32768, label: '32K' },
+  { v: 65536, label: '64K' },
+  { v: 128000, label: '128K' },
+  { v: 200000, label: '200K' },
+  { v: 1000000, label: '1M' },
+] as const
+
+function applyContextPreset(tokens: number) {
+  const prevCtx = modelForm.value.context_length
+  modelForm.value.context_length = tokens
+  if (!modelForm.value.max_input_tokens || modelForm.value.max_input_tokens === prevCtx || modelForm.value.max_input_tokens > tokens) {
+    modelForm.value.max_input_tokens = tokens
+  }
+}
+
+const modelCapsBudgetInfo = computed(() => {
+  const ctx = Math.max(1, Number(modelForm.value.context_length) || 0)
+  const inTok = Math.max(0, Number(modelForm.value.max_input_tokens) || 0)
+  const outTok = Math.max(0, Number(modelForm.value.max_output_tokens) || 0)
+  const inOver = inTok > ctx
+  const outOver = outTok > ctx
+  const inPct = Math.min(100, Math.round((inTok / ctx) * 100))
+  const outPct = Math.min(100, Math.round((outTok / ctx) * 100))
+  return { ctx, inTok, outTok, inOver, outOver, inPct, outPct }
+})
+
+const tokenCompareModels = computed(() =>
+  managedModels.value.filter(
+    (m) =>
+      m.id !== editingModelId.value &&
+      !m.is_always_free &&
+      (m.billing_mode || 'token') === 'token'
+  )
+)
 
 function applyPeakPreset(kind: 'weekday_peak' | 'nightly_offpeak') {
   modelForm.value.off_peak_enabled = true
@@ -5317,6 +5831,9 @@ watch(
   }
 )
 
+const testerReqJsonWrap = ref(true)
+const testerRespRawWrap = ref(true)
+
 function formatToolCallArgs(raw: unknown): string {
   if (typeof raw !== 'string') {
     try {
@@ -5332,6 +5849,72 @@ function formatToolCallArgs(raw: unknown): string {
   } catch {
     return raw
   }
+}
+
+function countToolCallParams(raw: unknown): number {
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw.trim() || '{}') : raw
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      return Object.keys(obj as Record<string, unknown>).length
+    }
+  } catch {
+    // ignore parse error
+  }
+  return 0
+}
+
+function formatByteSize(text: string): string {
+  const bytes = new TextEncoder().encode(text || '').length
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+function simulateToolReturnAndContinue() {
+  const tcs = testerStreamToolCalls.value.length
+    ? testerStreamToolCalls.value
+    : testerResult.value?.tool_calls || []
+  if (!tcs.length) return
+  let payload: Record<string, unknown>
+  if (testerBodySource.value === 'json' && testerRawBodyDraft.value.trim()) {
+    try {
+      const parsed = JSON.parse(testerRawBodyDraft.value)
+      payload = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed
+        : JSON.parse(JSON.stringify(testerRequestPayload.value))
+    } catch {
+      payload = JSON.parse(JSON.stringify(testerRequestPayload.value))
+    }
+  } else {
+    payload = JSON.parse(JSON.stringify(testerRequestPayload.value))
+  }
+  const msgs = Array.isArray(payload.messages) ? [...(payload.messages as unknown[])] : []
+  const assistantText = (testerStreamText.value || testerResult.value?.content || '').trim()
+  msgs.push({
+    role: 'assistant',
+    content: assistantText || null,
+    tool_calls: tcs.map((tc, i) => ({
+      id: tc.id || `call_mock_${i + 1}`,
+      type: tc.type || 'function',
+      function: {
+        name: tc.function?.name || `tool_${i + 1}`,
+        arguments: typeof tc.function?.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc.function?.arguments ?? {}),
+      },
+    })),
+  })
+  tcs.forEach((tc, i) => {
+    msgs.push({
+      role: 'tool',
+      tool_call_id: tc.id || `call_mock_${i + 1}`,
+      name: tc.function?.name || `tool_${i + 1}`,
+      content: JSON.stringify({ ok: true, result: '请在此替换为模拟工具返回结果' }),
+    })
+  })
+  payload.messages = msgs
+  testerRawBodyDraft.value = JSON.stringify(payload, null, 2)
+  testerBodySource.value = 'json'
+  testerReqTab.value = 'body_json'
+  showToast(`已组装 ${tcs.length} 条 role: "tool" 模拟返回消息并切换到 Body JSON`, 'info')
 }
 
 function clearTesterConversation() {
@@ -5378,27 +5961,45 @@ function continueTesterConversation() {
   })
 }
 
-async function exportArenaMarkdown() {
-  if (!arenaCards.value.length) return
+function buildArenaMarkdown(): string {
   const exportedPrompt = (arenaExecutedPrompt.value || arenaPrompt.value).trim()
   const lines: string[] = [
     `# OmniGate 多模型对比结果`,
     '',
+  ]
+  if (arenaSystemPrompt.value.trim()) {
+    lines.push(`**System Prompt**: ${arenaSystemPrompt.value.trim()}`, '')
+  }
+  lines.push(
     `**Prompt**: ${exportedPrompt}`,
     '',
-    '| 模型 | 状态 | 首字 TTFT | 总耗时 | Tokens | 费用 (CNY) |',
-    '| --- | --- | --- | --- | --- | --- |',
-  ]
+    '| 模型 | 状态 | 胜出 | 首字 TTFT | 总耗时 | Tokens | 费用 (CNY) |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  )
   for (const c of arenaCards.value) {
+    const winMark = arenaWinnerModel.value === c.model ? '🏆 胜出' : ''
     lines.push(
-      `| \`${c.model}\` | ${c.status} | ${c.ttftMs}ms | ${c.totalMs}ms | ${c.promptTokens + c.completionTokens} | ¥${c.costCny.toFixed(6)} |`
+      `| \`${c.model}\` | ${c.status} | ${winMark} | ${c.ttftMs}ms | ${c.totalMs}ms | ${c.promptTokens + c.completionTokens} | ¥${c.costCny.toFixed(6)} |`
     )
   }
   lines.push('')
   for (const c of arenaCards.value) {
-    lines.push(`## ${c.model}`, '', c.status === 'error' ? `> 错误：${c.errorMsg}` : c.text || '（无输出）', '')
+    const winSuffix = arenaWinnerModel.value === c.model ? ' 🏆' : ''
+    lines.push(`## ${c.model}${winSuffix}`, '', c.status === 'error' ? `> 错误：${c.errorMsg}` : c.text || '（无输出）', '')
   }
-  await copyInlineWithToast('arena-md', lines.join('\n'), 'Arena Markdown 对比报告')
+  return lines.join('\n')
+}
+
+async function exportArenaMarkdown() {
+  if (!arenaCards.value.length) return
+  await copyInlineWithToast('arena-md', buildArenaMarkdown(), 'Arena Markdown 对比报告')
+}
+
+function downloadArenaMarkdown() {
+  if (!arenaCards.value.length) return
+  const blob = new Blob([buildArenaMarkdown()], { type: 'text/markdown;charset=utf-8' })
+  triggerBlobDownload(blob, `omnigate_arena_compare_${new Date().toISOString().slice(0, 10)}.md`)
+  showToast('已下载 Arena Markdown 对比报告')
 }
 
 function applyTesterPreset(preset: 'general' | 'pii' | 'thinking' | 'code') {
@@ -7100,8 +7701,72 @@ async function removeProvKey(k: ProviderApiKeyItem) {
 
 // ==================== STANDALONE MODEL MANAGEMENT ====================
 
+const clonedFromModelName = ref('')
+const selectedModelIds = ref<number[]>([])
+const batchModelSaving = ref(false)
+
+watch(managedModels, (list) => {
+  const validIds = new Set(list.map((m) => m.id))
+  if (selectedModelIds.value.some((id) => !validIds.has(id))) {
+    selectedModelIds.value = selectedModelIds.value.filter((id) => validIds.has(id))
+  }
+})
+
+const allFilteredModelsSelected = computed(
+  () => filteredModels.value.length > 0 && filteredModels.value.every((m) => selectedModelIds.value.includes(m.id))
+)
+
+const someFilteredModelsSelected = computed(
+  () => !allFilteredModelsSelected.value && filteredModels.value.some((m) => selectedModelIds.value.includes(m.id))
+)
+
+function toggleModelSelection(id: number) {
+  const idx = selectedModelIds.value.indexOf(id)
+  if (idx >= 0) selectedModelIds.value.splice(idx, 1)
+  else selectedModelIds.value.push(id)
+}
+
+function toggleAllFilteredModels() {
+  const visibleIds = filteredModels.value.map((m) => m.id)
+  if (allFilteredModelsSelected.value) {
+    const drop = new Set(visibleIds)
+    selectedModelIds.value = selectedModelIds.value.filter((id) => !drop.has(id))
+  } else {
+    const next = new Set(selectedModelIds.value)
+    for (const id of visibleIds) next.add(id)
+    selectedModelIds.value = Array.from(next)
+  }
+}
+
+async function batchSetSelectedModelsStatus(enabled: boolean) {
+  const ids = [...selectedModelIds.value]
+  if (!ids.length || batchModelSaving.value) return
+  const ok = await askConfirm({
+    title: enabled ? '批量启用所选模型' : '批量停用所选模型',
+    message: `确定${enabled ? '启用' : '停用'}已选中的 ${ids.length} 个模型吗？`,
+    detail: enabled
+      ? '启用后，满足上游 Key 就绪条件的模型将立即恢复对外路由。'
+      : '停用后，网关将不再把新请求路由至这些模型节点。',
+    confirmText: enabled ? `确认启用 (${ids.length})` : `确认停用 (${ids.length})`,
+    tone: enabled ? 'accent' : 'warn',
+  })
+  if (!ok) return
+  batchModelSaving.value = true
+  try {
+    const res = await api.batchSetModelsStatus(ids, enabled)
+    selectedModelIds.value = []
+    await loadProvidersAndModels()
+    showToast(`已批量${enabled ? '启用' : '停用'} ${res.updated_count} 个模型`)
+  } catch (e: unknown) {
+    showToast(`批量操作失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    batchModelSaving.value = false
+  }
+}
+
 function openCreateModel(providerIdHint?: number, modelHint = '') {
   editingModelId.value = null
+  clonedFromModelName.value = ''
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
   modelPreviewCapPinned.value = false
@@ -7162,6 +7827,7 @@ function openCreateModel(providerIdHint?: number, modelHint = '') {
 
 function openEditModel(m: ManagedModelItem) {
   editingModelId.value = m.id
+  clonedFromModelName.value = ''
   modelFormErrors.value = {}
   lastPluginBillingDraft.value = null
   modelPreviewCapPinned.value = false
@@ -7220,6 +7886,71 @@ function openEditModel(m: ManagedModelItem) {
   modelFormSnapshot.value = JSON.stringify(modelForm.value)
 }
 
+function cloneManagedModel(m: ManagedModelItem) {
+  editingModelId.value = null
+  clonedFromModelName.value = m.model_name
+  modelFormErrors.value = {}
+  lastPluginBillingDraft.value = null
+  modelPreviewCapPinned.value = false
+  showAsyncAdvanced.value = false
+  asyncSimResult.value = null
+  asyncSimError.value = ''
+  activeModelEditorSection.value = 'model-sec-basic'
+  modelForm.value = {
+    provider_id: m.provider_id,
+    model_name: `${m.model_name}-copy`,
+    upstream_model: m.upstream_model,
+    upstream_endpoint_override: m.upstream_endpoint_override || '',
+    bound_key_id: m.bound_key_id,
+    fallback_to_backup_keys: m.fallback_to_backup_keys,
+    priority: m.priority,
+    traffic_weight: m.traffic_weight ?? 0,
+    ttft_timeout_sec: m.ttft_timeout_sec ?? 0,
+    price_in_per_1m: m.price_in_per_1m,
+    price_out_per_1m: m.price_out_per_1m,
+    price_cache_hit_per_1m: m.price_cache_hit_per_1m,
+    price_cache_write_per_1m: m.price_cache_write_per_1m,
+    discount_rate: m.discount_rate,
+    billing_mode: m.billing_mode || 'token',
+    billing_config: m.billing_config ? JSON.parse(JSON.stringify(m.billing_config)) : {},
+    execution_config: hydrateExecutionConfigToForm(m.execution_config),
+    off_peak_enabled: m.off_peak_enabled,
+    off_peak_mode: m.off_peak_mode || 'peak',
+    off_peak_rules:
+      m.off_peak_rules && m.off_peak_rules.length
+        ? m.off_peak_rules.map((r) => ({ days: [...r.days], start: r.start, end: r.end }))
+        : (m.off_peak_mode || 'peak') === 'off_peak'
+          ? [{ days: [1, 2, 3, 4, 5, 6, 7], start: m.off_peak_start || '00:30', end: m.off_peak_end || '08:30' }]
+          : DEFAULT_WEEKDAY_PEAK_RULES(),
+    off_peak_discount: m.off_peak_discount,
+    is_always_free: Boolean(m.is_always_free),
+    free_quota_tokens: m.free_quota_tokens,
+    used_free_tokens: 0,
+    stop_on_free_exhausted: m.stop_on_free_exhausted,
+    context_length: m.context_length,
+    max_input_tokens: m.max_input_tokens,
+    max_output_tokens: m.max_output_tokens,
+    input_modalities: [...(m.input_modalities || ['text'])],
+    output_modalities: [...(m.output_modalities || ['text'])],
+    capabilities: [...(m.capabilities || [])],
+    sunset_at_local: '',
+    sunset_notice_hours: 24,
+    sunset_notify_channels: 'both',
+    sunset_replacement_model: '',
+    sunset_note: '',
+    sunset_notified_at: null,
+    sunset_auto_disable: false,
+    enabled: m.enabled,
+  }
+  activeTab.value = 'models'
+  modelPageMode.value = 'editor'
+  modelFormSnapshot.value = JSON.stringify(modelForm.value)
+  nextTick(() => {
+    modelNameInputRef.value?.focus()
+    modelNameInputRef.value?.select()
+  })
+}
+
 async function closeModelEditor() {
   if (isModelEditorDirty.value) {
     const ok = await askConfirm({
@@ -7230,6 +7961,7 @@ async function closeModelEditor() {
     })
     if (!ok) return
   }
+  clonedFromModelName.value = ''
   modelFormSnapshot.value = ''
   modelPageMode.value = 'list'
 }
@@ -7339,6 +8071,7 @@ async function saveManagedModel() {
       await api.updateModel(editingModelId.value, payload)
       showToast(`已更新模型：${payload.model_name}`)
     }
+    clonedFromModelName.value = ''
     modelFormSnapshot.value = ''
     modelPageMode.value = 'list'
     await Promise.all([loadProvidersAndModels(), loadNotifications()])
@@ -8336,6 +9069,25 @@ async function saveAppGrants() {
   }
 }
 
+const oneTimeKeyMasked = ref(false)
+
+watch(oneTimeSecretModal, (v) => {
+  if (v) oneTimeKeyMasked.value = false
+})
+
+function maskPlainSecret(raw: string): string {
+  if (!raw) return ''
+  if (raw.length <= 12) return '•'.repeat(raw.length)
+  return `${raw.slice(0, 8)}${'•'.repeat(Math.min(24, raw.length - 12))}${raw.slice(-4)}`
+}
+
+const rotateKeyExpiryPreview = computed(() => {
+  const h = Number(rotateKeyGraceHours.value) || 0
+  if (h <= 0) return ''
+  const target = new Date(Date.now() + h * 3600 * 1000)
+  return target.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+})
+
 async function copyOneTimeKey() {
   if (!oneTimeSecretModal.value) return
   const ok = await _writeClipboardWithFallback(oneTimeSecretModal.value.plainKey)
@@ -8344,6 +9096,27 @@ async function copyOneTimeKey() {
     showToast('已复制 App Key 到剪贴板')
   } else {
     showToast('复制失败，请手动选中复制', 'warn')
+  }
+}
+
+async function copyOneTimeKeyEnv() {
+  if (!oneTimeSecretModal.value) return
+  const ok = await _writeClipboardWithFallback(`OPENAI_API_KEY=${oneTimeSecretModal.value.plainKey}`)
+  if (ok) {
+    oneTimeKeyCopied.value = true
+    showToast('已复制环境变量 OPENAI_API_KEY=...')
+  } else {
+    showToast('复制失败，请手动选中复制', 'warn')
+  }
+}
+
+function openSdkGuideFromOneTimeSecret() {
+  const snap = oneTimeSecretModal.value
+  oneTimeSecretModal.value = null
+  oneTimeKeyCopied.value = false
+  oneTimeKeyMasked.value = false
+  if (snap) {
+    openSdkGuide({ name: snap.appName, plain_key: snap.plainKey })
   }
 }
 
@@ -8359,6 +9132,7 @@ async function closeOneTimeSecretModal() {
   }
   oneTimeSecretModal.value = null
   oneTimeKeyCopied.value = false
+  oneTimeKeyMasked.value = false
 }
 
 async function resetAppBudgetNow(k: VirtualKeyItem) {
@@ -8536,8 +9310,15 @@ function resetSessionState() {
   clearTesterResponse()
   arenaCards.value = []
   arenaModels.value = []
+  arenaWinnerModel.value = ''
+  arenaSystemPrompt.value = ''
+  arenaShowSystemPrompt.value = false
   modelPageMode.value = 'list'
   editingModelId.value = null
+  clonedFromModelName.value = ''
+  selectedModelIds.value = []
+  deliveredMemberCredential.value = null
+  oneTimeKeyMasked.value = false
   modelFormSnapshot.value = ''
   pluginDraftSnapshot.value = ''
   extCodeSnapshot.value = ''
@@ -9901,6 +10682,16 @@ onUnmounted(() => {
             <table class="w-full text-left">
               <thead class="og-surface og-muted border-b og-border">
                 <tr>
+                  <th v-if="can('models:write')" class="px-3 py-2.5 w-9 text-center">
+                    <input
+                      type="checkbox"
+                      :checked="allFilteredModelsSelected"
+                      :indeterminate.prop="someFilteredModelsSelected"
+                      @change="toggleAllFilteredModels"
+                      aria-label="全选当前筛选模型"
+                      class="cursor-pointer"
+                    />
+                  </th>
                   <th class="px-4 py-2.5 font-medium">对外模型 / 上游 ID</th>
                   <th class="px-4 py-2.5 font-medium">供应商 / 绑定 Key</th>
                   <th class="px-4 py-2.5 font-medium">上下文</th>
@@ -9913,9 +10704,21 @@ onUnmounted(() => {
                 <tr
                   v-for="m in filteredModels"
                   :key="'tbl-' + m.id"
-                  :class="m.enabled ? '' : 'opacity-65'"
+                  :class="[
+                    m.enabled ? '' : 'opacity-65',
+                    selectedModelIds.includes(m.id) ? 'og-surface' : '',
+                  ]"
                   class="og-row-hover"
                 >
+                  <td v-if="can('models:write')" class="px-3 py-2.5 text-center">
+                    <input
+                      type="checkbox"
+                      :checked="selectedModelIds.includes(m.id)"
+                      @change="toggleModelSelection(m.id)"
+                      :aria-label="`选择模型 ${m.model_name}`"
+                      class="cursor-pointer"
+                    />
+                  </td>
                   <td class="px-4 py-2.5">
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <button
@@ -9998,6 +10801,7 @@ onUnmounted(() => {
                         任务
                       </button>
                       <button v-if="can('models:write')" type="button" @click="openEditModel(m)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
+                      <button v-if="can('models:write')" type="button" @click="cloneManagedModel(m)" class="og-action-link og-muted hover:text-[var(--og-text)]" title="复制该模型配置快速新建变体">克隆</button>
                       <button v-if="can('models:write')" type="button" @click="toggleModelEnabled(m)" class="og-action-link og-muted hover:text-[var(--og-text)]">{{ m.enabled ? '停用' : '启用' }}</button>
                       <button v-if="can('models:write')" type="button" @click="removeManagedModel(m)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
                     </div>
@@ -10012,12 +10816,23 @@ onUnmounted(() => {
           <div
             v-for="m in filteredModels"
             :key="m.id"
-            :class="m.enabled ? '' : 'opacity-70'"
+            :class="[
+              m.enabled ? '' : 'opacity-70',
+              selectedModelIds.includes(m.id) ? 'og-card-selected' : '',
+            ]"
             class="og-model-card border rounded-xl p-4"
           >
             <!-- Top Row: Identity + Provider + Status + Actions -->
             <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b og-border">
               <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <input
+                  v-if="can('models:write')"
+                  type="checkbox"
+                  :checked="selectedModelIds.includes(m.id)"
+                  @change="toggleModelSelection(m.id)"
+                  :aria-label="`选择模型 ${m.model_name}`"
+                  class="cursor-pointer shrink-0"
+                />
                 <button
                   v-if="can('models:write')"
                   type="button"
@@ -10111,6 +10926,9 @@ onUnmounted(() => {
                 </button>
                 <button v-if="can('models:write')" type="button" @click="openEditModel(m)" class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer">
                   编辑
+                </button>
+                <button v-if="can('models:write')" type="button" @click="cloneManagedModel(m)" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer" title="复制该模型配置快速新建变体">
+                  克隆
                 </button>
                 <button v-if="can('models:write')" type="button" @click="toggleModelEnabled(m)" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">
                   {{ m.enabled ? '停用' : '启用' }}
@@ -10337,6 +11155,46 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+
+        <!-- Floating Batch Action Bar for Selected Models (R4-UI-07) -->
+        <div
+          v-if="can('models:write') && selectedModelIds.length > 0"
+          class="sticky bottom-3 z-20 og-card border rounded-xl px-4 py-2.5 shadow-lg flex flex-wrap items-center justify-between gap-3 text-xs"
+          style="border-color: var(--og-accent-border)"
+        >
+          <div class="flex items-center gap-2">
+            <span class="og-badge-accent px-2 py-0.5 rounded-full font-mono font-semibold og-tabular">
+              已选 {{ selectedModelIds.length }}
+            </span>
+            <span class="font-medium">已选择 {{ selectedModelIds.length }} 个模型进行批量操作</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              :disabled="batchModelSaving"
+              @click="batchSetSelectedModelsStatus(true)"
+              class="og-badge-success px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+            >
+              {{ batchModelSaving ? '处理中...' : '批量启用' }}
+            </button>
+            <button
+              type="button"
+              :disabled="batchModelSaving"
+              @click="batchSetSelectedModelsStatus(false)"
+              class="og-badge-warn px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+            >
+              {{ batchModelSaving ? '处理中...' : '批量停用' }}
+            </button>
+            <button
+              type="button"
+              :disabled="batchModelSaving"
+              @click="selectedModelIds = []"
+              class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50"
+            >
+              取消选择
+            </button>
+          </div>
+        </div>
       </section>
 
       <!-- ==================== TAB 2B: FULL-PAGE MODEL EDITOR (ORDERED BY IMPORTANCE) ==================== -->
@@ -10412,6 +11270,17 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- Clone Source Banner (R4-UI-07) -->
+        <div
+          v-if="clonedFromModelName"
+          class="og-badge-info border rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <span>
+            已基于模型 <strong class="font-mono">{{ clonedFromModelName }}</strong> 克隆配置，请确认或修改对外模型名后保存为新节点。
+          </span>
+          <span class="font-mono text-[11px] opacity-85">已重置下线计划与已消耗免费额度</span>
         </div>
 
         <!-- 1. Most Critical: Core Identity, Provider & Key Binding -->
@@ -11183,9 +12052,24 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 2. Core Specs: Context, Modalities & Capabilities -->
+        <!-- 2. Core Specs: Context, Modalities & Capabilities (R4-UE-06) -->
         <div id="model-sec-caps" class="scroll-mt-16 og-card border rounded-xl p-5 space-y-4">
-          <h2 class="font-semibold text-sm">上下文与模型能力</h2>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="font-semibold text-sm">上下文与模型能力</h2>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="og-muted text-[11px]">快捷上下文：</span>
+              <button
+                v-for="preset in MODEL_CONTEXT_PRESETS"
+                :key="'ctx-' + preset.v"
+                type="button"
+                @click="applyContextPreset(preset.v)"
+                :class="modelForm.context_length === preset.v ? 'og-seg-active' : 'og-btn-ghost'"
+                class="px-2 py-0.5 rounded-md border font-mono text-[11px] cursor-pointer transition"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
+          </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -11194,56 +12078,134 @@ onUnmounted(() => {
             </div>
             <div>
               <label class="block og-muted mb-1">最大输入长度 ({{ formatTokens(modelForm.max_input_tokens) }})</label>
-              <input v-model.number="modelForm.max_input_tokens" type="number" step="1024" min="1024" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+              <input
+                v-model.number="modelForm.max_input_tokens"
+                type="number"
+                step="1024"
+                min="1024"
+                :class="modelCapsBudgetInfo.inOver ? 'og-input-error' : ''"
+                class="og-input w-full border rounded-lg px-3 py-2 font-mono"
+              />
             </div>
             <div>
               <label class="block og-muted mb-1">最大输出长度 ({{ formatTokens(modelForm.max_output_tokens) }})</label>
-              <input v-model.number="modelForm.max_output_tokens" type="number" step="1024" min="256" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+              <input
+                v-model.number="modelForm.max_output_tokens"
+                type="number"
+                step="1024"
+                min="256"
+                :class="modelCapsBudgetInfo.outOver ? 'og-input-error' : ''"
+                class="og-input w-full border rounded-lg px-3 py-2 font-mono"
+              />
+            </div>
+          </div>
+
+          <!-- Input / Output Context Window Ratio Visualization -->
+          <div class="og-surface border rounded-xl p-3 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono og-tabular">
+              <div class="flex flex-wrap items-center gap-3">
+                <span class="inline-flex items-center gap-1.5">
+                  <span class="w-2 h-2 rounded-sm bg-indigo-500" />
+                  <span class="og-muted">最大输入</span>
+                  <strong>{{ formatTokens(modelCapsBudgetInfo.inTok) }}</strong>
+                  <span class="og-muted">({{ modelCapsBudgetInfo.inPct }}%)</span>
+                </span>
+                <span class="inline-flex items-center gap-1.5">
+                  <span class="w-2 h-2 rounded-sm bg-emerald-500" />
+                  <span class="og-muted">最大输出</span>
+                  <strong>{{ formatTokens(modelCapsBudgetInfo.outTok) }}</strong>
+                  <span class="og-muted">({{ modelCapsBudgetInfo.outPct }}%)</span>
+                </span>
+              </div>
+              <span class="og-muted">总窗口 {{ formatTokens(modelCapsBudgetInfo.ctx) }}</span>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div class="h-1.5 rounded-full og-card border overflow-hidden">
+                <div
+                  class="h-full rounded-full transition-all"
+                  :class="modelCapsBudgetInfo.inOver ? 'bg-amber-500' : 'bg-indigo-500'"
+                  :style="{ width: modelCapsBudgetInfo.inPct + '%' }"
+                />
+              </div>
+              <div class="h-1.5 rounded-full og-card border overflow-hidden">
+                <div
+                  class="h-full rounded-full transition-all"
+                  :class="modelCapsBudgetInfo.outOver ? 'bg-amber-500' : 'bg-emerald-500'"
+                  :style="{ width: modelCapsBudgetInfo.outPct + '%' }"
+                />
+              </div>
+            </div>
+            <div
+              v-if="modelCapsBudgetInfo.inOver || modelCapsBudgetInfo.outOver"
+              class="og-badge-warn rounded-lg px-2.5 py-1.5 text-[11px] font-medium"
+            >
+              ⚠ {{ modelCapsBudgetInfo.inOver && modelCapsBudgetInfo.outOver ? '最大输入与最大输出长度均超出总上下文长度' : modelCapsBudgetInfo.inOver ? '最大输入长度超出总上下文长度' : '最大输出长度超出总上下文长度' }}，请检查数值是否填写正确。
             </div>
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block og-muted mb-1.5">输入模态</label>
+            <div class="og-surface border rounded-xl p-3.5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <label class="font-medium">输入模态</label>
+                <span class="og-badge-accent px-2 py-0.5 rounded-full font-mono text-[10px] og-tabular">
+                  已选 {{ modelForm.input_modalities.length }}
+                </span>
+              </div>
               <div class="flex flex-wrap gap-2">
                 <button
                   v-for="opt in INPUT_MODALITY_OPTIONS"
                   :key="opt.id"
+                  type="button"
                   @click="toggleArrayItem(modelForm.input_modalities, opt.id)"
                   :class="modelForm.input_modalities.includes(opt.id) ? 'og-seg-active' : 'og-btn-ghost'"
-                  class="px-3 py-1.5 rounded-lg border cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1 transition"
                 >
-                  {{ opt.label }}
+                  <span v-if="modelForm.input_modalities.includes(opt.id)" class="font-bold">✓</span>
+                  <span>{{ opt.label }}</span>
                 </button>
               </div>
             </div>
-            <div>
-              <label class="block og-muted mb-1.5">输出模态</label>
+            <div class="og-surface border rounded-xl p-3.5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <label class="font-medium">输出模态</label>
+                <span class="og-badge-accent px-2 py-0.5 rounded-full font-mono text-[10px] og-tabular">
+                  已选 {{ modelForm.output_modalities.length }}
+                </span>
+              </div>
               <div class="flex flex-wrap gap-2">
                 <button
                   v-for="opt in OUTPUT_MODALITY_OPTIONS"
                   :key="opt.id"
+                  type="button"
                   @click="toggleArrayItem(modelForm.output_modalities, opt.id)"
                   :class="modelForm.output_modalities.includes(opt.id) ? 'og-seg-active' : 'og-btn-ghost'"
-                  class="px-3 py-1.5 rounded-lg border cursor-pointer"
+                  class="px-3 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1 transition"
                 >
-                  {{ opt.label }}
+                  <span v-if="modelForm.output_modalities.includes(opt.id)" class="font-bold">✓</span>
+                  <span>{{ opt.label }}</span>
                 </button>
               </div>
             </div>
           </div>
 
-          <div>
-            <label class="block og-muted mb-1.5">模型能力</label>
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <label class="font-medium og-muted">模型能力</label>
+              <span class="og-surface border px-2 py-0.5 rounded-full font-mono text-[10px] og-muted og-tabular">
+                已选 {{ modelForm.capabilities.length }}
+              </span>
+            </div>
             <div class="flex flex-wrap gap-2">
               <button
                 v-for="cap in CAPABILITY_OPTIONS"
                 :key="cap.id"
+                type="button"
                 @click="toggleArrayItem(modelForm.capabilities, cap.id)"
                 :class="modelForm.capabilities.includes(cap.id) ? 'og-seg-active' : 'og-btn-ghost'"
-                class="px-3 py-1.5 rounded-lg border cursor-pointer"
+                class="px-3 py-1.5 rounded-lg border cursor-pointer inline-flex items-center gap-1 transition"
               >
-                {{ cap.label }}
+                <span v-if="modelForm.capabilities.includes(cap.id)" class="font-bold">✓</span>
+                <span>{{ cap.label }}</span>
               </button>
             </div>
           </div>
@@ -11467,42 +12429,103 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div class="space-y-2">
+              <!-- Overlap Conflict Banner (R4-UE-07) -->
+              <div
+                v-if="offPeakRuleOverlaps.length"
+                role="alert"
+                class="og-badge-warn border rounded-lg px-3 py-2 space-y-0.5 text-[11px]"
+              >
+                <div class="font-semibold">⚠ 检测到分时规则存在时段重叠：</div>
+                <div v-for="(msg, oIdx) in offPeakRuleOverlaps" :key="'ov-' + oIdx">· {{ msg }}</div>
+              </div>
+
+              <div class="space-y-2.5">
                 <div
                   v-for="(rule, rIdx) in modelForm.off_peak_rules"
                   :key="rIdx"
-                  class="og-card border rounded-lg p-3 flex flex-wrap items-center justify-between gap-3"
+                  class="og-card border rounded-lg p-3 space-y-2.5"
                 >
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="og-muted mr-1">{{ modelForm.off_peak_mode === 'peak' ? '高峰' : '低峰' }} #{{ rIdx + 1 }}</span>
-                    <button
-                      v-for="wd in WEEKDAY_OPTIONS"
-                      :key="wd.id"
-                      @click="toggleRuleDay(rule, wd.id)"
-                      :class="rule.days.includes(wd.id) ? 'og-seg-active' : 'og-btn-ghost'"
-                      class="w-7 h-7 rounded-md border font-medium cursor-pointer"
-                    >
-                      {{ wd.label }}
-                    </button>
-                    <span class="og-muted mx-1">|</span>
-                    <button @click="setRuleDays(rule, [1, 2, 3, 4, 5])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">工作日</button>
-                    <button @click="setRuleDays(rule, [6, 7])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">周末</button>
-                    <button @click="setRuleDays(rule, [1, 2, 3, 4, 5, 6, 7])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">每天</button>
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="og-muted mr-1 font-medium">{{ modelForm.off_peak_mode === 'peak' ? '高峰' : '低峰' }} #{{ rIdx + 1 }}</span>
+                      <span
+                        v-if="parseTimeMinutes(rule.start) >= 0 && parseTimeMinutes(rule.end) >= 0 && parseTimeMinutes(rule.start) > parseTimeMinutes(rule.end)"
+                        class="og-badge-violet px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      >
+                        🌙 跨午夜
+                      </span>
+                      <button
+                        v-for="wd in WEEKDAY_OPTIONS"
+                        :key="wd.id"
+                        type="button"
+                        @click="toggleRuleDay(rule, wd.id)"
+                        :class="rule.days.includes(wd.id) ? 'og-seg-active' : 'og-btn-ghost'"
+                        class="w-7 h-7 rounded-md border font-medium cursor-pointer"
+                      >
+                        {{ wd.label }}
+                      </button>
+                      <span class="og-muted mx-1">|</span>
+                      <button type="button" @click="setRuleDays(rule, [1, 2, 3, 4, 5])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">工作日</button>
+                      <button type="button" @click="setRuleDays(rule, [6, 7])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">周末</button>
+                      <button type="button" @click="setRuleDays(rule, [1, 2, 3, 4, 5, 6, 7])" class="og-btn-ghost px-2 py-1 rounded border cursor-pointer">每天</button>
+                    </div>
+
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <input v-model="rule.start" type="time" class="og-input border rounded-lg px-2.5 py-1.5 font-mono" />
+                      <span class="og-muted">至</span>
+                      <input v-model="rule.end" type="time" class="og-input border rounded-lg px-2.5 py-1.5 font-mono" />
+                      <button
+                        type="button"
+                        @click="duplicateScheduleRule(rIdx)"
+                        class="og-btn-ghost px-2 py-1 rounded border text-[11px] cursor-pointer"
+                        title="复制当前分时规则"
+                      >
+                        复制
+                      </button>
+                      <button
+                        v-if="modelForm.off_peak_rules.length > 1"
+                        type="button"
+                        @click="removeScheduleRule(rIdx)"
+                        class="og-badge-danger px-2 py-1 rounded cursor-pointer"
+                        title="删除该时段"
+                      >
+                        ✕
+                      </button>
+                    </div>
                   </div>
 
-                  <div class="flex items-center gap-2 flex-wrap">
-                    <input v-model="rule.start" type="time" class="og-input border rounded-lg px-2.5 py-1.5 font-mono" />
-                    <span class="og-muted">至</span>
-                    <input v-model="rule.end" type="time" class="og-input border rounded-lg px-2.5 py-1.5 font-mono" />
-                    <button
-                      v-if="modelForm.off_peak_rules.length > 1"
-                      type="button"
-                      @click="removeScheduleRule(rIdx)"
-                      class="og-badge-danger px-2 py-1 rounded cursor-pointer"
-                    >
-                      ✕
-                    </button>
+                  <!-- 24h Visual Timeline Strip for Rule -->
+                  <div class="space-y-1">
+                    <div class="relative h-2.5 rounded-full og-surface border overflow-hidden">
+                      <div
+                        v-for="(seg, sIdx) in scheduleSegments(rule.start, rule.end)"
+                        :key="`seg-${rIdx}-${sIdx}`"
+                        class="absolute top-0 bottom-0 transition-all"
+                        :class="
+                          seg.wraps
+                            ? 'bg-violet-500/80'
+                            : modelForm.off_peak_mode === 'peak'
+                              ? 'bg-amber-500/80'
+                              : 'bg-emerald-500/80'
+                        "
+                        :style="{ left: seg.leftPct + '%', width: seg.widthPct + '%' }"
+                      />
+                      <div
+                        v-if="offPeakSimNeedlePct >= 0 && rule.days.includes(offPeakSimWeekday)"
+                        class="absolute top-0 bottom-0 w-0.5 bg-indigo-500 z-10"
+                        :style="{ left: offPeakSimNeedlePct + '%' }"
+                        :title="`模拟时刻 ${offPeakSimTime}`"
+                      />
+                    </div>
+                    <div class="flex items-center justify-between font-mono text-[10px] og-muted">
+                      <span>00:00</span>
+                      <span>06:00</span>
+                      <span>12:00</span>
+                      <span>18:00</span>
+                      <span>24:00</span>
+                    </div>
                   </div>
+
                   <div
                     v-if="!rule.days.length || !rule.start || !rule.end || rule.start === rule.end"
                     class="w-full text-[11px] font-medium"
@@ -11512,21 +12535,75 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <button @click="addScheduleRule" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
-                  + 添加时段
-                </button>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <button type="button" @click="addScheduleRule" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
+                    + 添加时段
+                  </button>
+                  <span class="og-muted text-[11px]">
+                    {{ modelForm.off_peak_mode === 'peak' ? '琥珀色 = 高峰原折率 · 其余 = 低峰叠加折扣' : '绿色/紫色 = 低峰叠加折扣 · 其余 = 常规折率' }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- Live Off-Peak Time Simulation Tester (R4-UE-07) -->
+              <div class="og-card border rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-medium">模拟时刻命中测试</span>
+                  <select
+                    v-model.number="offPeakSimWeekday"
+                    aria-label="模拟星期"
+                    class="og-input border rounded-lg px-2 py-1 cursor-pointer"
+                  >
+                    <option v-for="wd in WEEKDAY_OPTIONS" :key="'sim-' + wd.id" :value="wd.id">周{{ wd.label }}</option>
+                  </select>
+                  <input
+                    v-model="offPeakSimTime"
+                    type="time"
+                    aria-label="模拟时间"
+                    class="og-input border rounded-lg px-2 py-1 font-mono"
+                  />
+                  <button
+                    type="button"
+                    @click="setOffPeakSimNow"
+                    class="og-btn-ghost px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                  >
+                    当前时刻
+                  </button>
+                </div>
+                <div class="flex items-center gap-2 flex-wrap font-mono text-[11px]">
+                  <span v-if="!offPeakSimResult.valid" class="og-muted">请输入有效时刻 (HH:MM)</span>
+                  <template v-else>
+                    <span
+                      :class="offPeakSimResult.isOffPeak ? 'og-badge-success' : 'og-badge-warn'"
+                      class="px-2.5 py-1 rounded-full font-sans font-medium"
+                    >
+                      {{
+                        offPeakSimResult.isOffPeak
+                          ? `✓ 命中低峰折扣${offPeakSimResult.matchedRuleIdx >= 0 ? `（规则 #${offPeakSimResult.matchedRuleIdx + 1}）` : '（未落入高峰时段）'}`
+                          : `常规/高峰计费${offPeakSimResult.matchedRuleIdx >= 0 ? `（命中高峰规则 #${offPeakSimResult.matchedRuleIdx + 1}）` : '（未命中低峰规则）'}`
+                      }}
+                    </span>
+                    <span class="og-surface border px-2 py-1 rounded-lg og-tabular">
+                      生效倍率 ×{{ offPeakSimResult.effectiveMultiplier.toFixed(4).replace(/\.?0+$/, '') }}
+                    </span>
+                  </template>
+                </div>
               </div>
             </template>
           </div>
 
           <ModelPriceCalculator
             v-if="(modelForm.billing_mode || 'token') === 'token'"
+            :model-name="modelForm.model_name"
             :price-in="modelForm.price_in_per_1m"
             :price-out="modelForm.price_out_per_1m"
             :price-cache-hit="modelForm.price_cache_hit_per_1m"
+            :price-cache-write="modelForm.price_cache_write_per_1m"
             :discount-rate="modelForm.discount_rate"
             :off-peak-enabled="modelForm.off_peak_enabled"
             :off-peak-discount="modelForm.off_peak_discount"
+            :compare-models="tokenCompareModels"
+            @copy="copyTextWithToast"
           />
         </div>
 
@@ -12811,7 +13888,39 @@ onUnmounted(() => {
                   <input v-model="arenaEnableThinking" :disabled="arenaRunning" type="checkbox" />
                   <span>深度思考</span>
                 </label>
+                <button
+                  type="button"
+                  @click="arenaShowSystemPrompt = !arenaShowSystemPrompt"
+                  :class="arenaShowSystemPrompt || arenaSystemPrompt.trim() ? 'og-seg-active' : 'og-btn-ghost'"
+                  class="px-2.5 py-1 rounded-lg border cursor-pointer inline-flex items-center gap-1.5 transition"
+                >
+                  <span>System Prompt</span>
+                  <span v-if="arenaSystemPrompt.trim()" class="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                </button>
               </div>
+            </div>
+
+            <!-- Collapsible Arena System Prompt Bar (R4-UI-08) -->
+            <div v-if="arenaShowSystemPrompt" class="og-surface border rounded-xl p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium text-[11px] og-muted">全局 System Prompt（将注入本次所有并发对比模型）</span>
+                <button
+                  v-if="arenaSystemPrompt"
+                  type="button"
+                  :disabled="arenaRunning"
+                  @click="arenaSystemPrompt = ''"
+                  class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  清空
+                </button>
+              </div>
+              <textarea
+                v-model="arenaSystemPrompt"
+                :disabled="arenaRunning"
+                rows="2"
+                placeholder="例如：你是资深系统架构师，请用中文分条作答，每条不超过 40 字。"
+                class="og-input w-full border rounded-lg p-2.5 leading-relaxed disabled:opacity-50"
+              />
             </div>
 
             <div class="flex flex-col sm:flex-row gap-2.5">
@@ -12845,15 +13954,23 @@ onUnmounted(() => {
                   <button
                     type="button"
                     @click="exportArenaMarkdown"
-                    class="og-btn-ghost flex-1 px-3 py-1.5 rounded-xl border font-medium cursor-pointer"
+                    class="og-btn-ghost flex-1 px-2.5 py-1.5 rounded-xl border font-medium cursor-pointer whitespace-nowrap"
                   >
                     {{ copiedInlineId === 'arena-md' ? '✓ 已复制' : '复制报告' }}
+                  </button>
+                  <button
+                    type="button"
+                    @click="downloadArenaMarkdown"
+                    class="og-btn-ghost px-2.5 py-1.5 rounded-xl border font-medium cursor-pointer whitespace-nowrap"
+                    title="下载 Markdown 格式对比报告"
+                  >
+                    下载 .md
                   </button>
                   <button
                     v-if="!arenaRunning"
                     type="button"
                     @click="clearArenaCards"
-                    class="og-btn-ghost px-3 py-1.5 rounded-xl border cursor-pointer"
+                    class="og-btn-ghost px-2.5 py-1.5 rounded-xl border cursor-pointer whitespace-nowrap"
                   >
                     清空
                   </button>
@@ -12862,7 +13979,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Side-by-side Live Streaming Arena Cards -->
+          <!-- Side-by-side Live Streaming Arena Cards (R4-UI-08) -->
           <div
             v-if="arenaCards.length"
             :class="arenaCards.length === 1 ? 'grid-cols-1' : arenaCards.length === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 md:grid-cols-2 2xl:grid-cols-3'"
@@ -12871,8 +13988,14 @@ onUnmounted(() => {
             <div
               v-for="card in arenaCards"
               :key="card.model"
-              class="og-card border rounded-xl flex flex-col overflow-hidden"
+              :class="arenaWinnerModel === card.model ? 'og-card-selected shadow-md' : 'og-card'"
+              class="border rounded-xl flex flex-col overflow-hidden transition"
             >
+              <!-- Winner Top Accent Bar -->
+              <div
+                v-if="arenaWinnerModel === card.model"
+                class="h-1 w-full bg-gradient-to-r from-amber-400 via-indigo-500 to-emerald-500"
+              />
               <!-- Card Header -->
               <div class="p-3.5 border-b og-border flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2 min-w-0">
@@ -12891,10 +14014,19 @@ onUnmounted(() => {
                   <span class="font-mono font-semibold text-sm truncate" style="color: var(--og-accent-text)">{{ card.model }}</span>
                   <span v-if="card.status === 'aborted'" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px] shrink-0">已中止</span>
                 </div>
-                <div class="flex items-center gap-1 shrink-0">
+                <div class="flex items-center gap-1 flex-wrap shrink-0">
                   <span v-if="card.model === arenaFastestModel" class="og-badge-success px-2 py-0.5 rounded-full font-medium">⚡ 最快首字</span>
                   <span v-if="card.model === arenaCheapestModel" class="og-badge-accent px-2 py-0.5 rounded-full font-medium">💰 最低成本</span>
                   <span v-if="card.cacheHit" class="og-badge-warn px-2 py-0.5 rounded-full">缓存命中</span>
+                  <button
+                    v-if="card.status === 'done'"
+                    type="button"
+                    @click="toggleArenaWinner(card.model)"
+                    :class="arenaWinnerModel === card.model ? 'og-badge-warn font-semibold' : 'og-btn-ghost border'"
+                    class="px-2 py-0.5 rounded text-[11px] cursor-pointer transition"
+                  >
+                    {{ arenaWinnerModel === card.model ? '🏆 已选胜出' : '🏆 选为胜出' }}
+                  </button>
                   <button
                     v-if="(card.status === 'error' || card.status === 'aborted') && !arenaRunning"
                     type="button"
@@ -12916,9 +14048,27 @@ onUnmounted(() => {
 
               <!-- Card Streaming Body -->
               <div class="p-4 flex-1 min-h-[260px] max-h-[440px] overflow-y-auto space-y-3 leading-relaxed">
-                <details v-if="card.reasoning" class="og-code border rounded-lg p-2.5">
-                  <summary class="cursor-pointer font-medium og-muted select-none">深度思考过程</summary>
-                  <div class="mt-2 whitespace-pre-wrap og-muted font-mono text-[11px]">{{ card.reasoning }}</div>
+                <details
+                  v-if="card.reasoning"
+                  class="og-cot-details border rounded-xl overflow-hidden"
+                  style="border-color: var(--og-violet-border); background-color: var(--og-violet-soft)"
+                >
+                  <summary
+                    class="cursor-pointer px-3 py-2 font-medium select-none flex items-center justify-between gap-2"
+                    style="color: var(--og-violet-text)"
+                  >
+                    <span class="inline-flex items-center gap-1.5">
+                      <svg class="og-cot-chevron w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6" /></svg>
+                      <span>深度思考过程</span>
+                    </span>
+                    <span class="font-mono text-[10px] og-tabular opacity-85">{{ card.reasoning.length }} 字</span>
+                  </summary>
+                  <div
+                    class="px-3 pb-2.5 pt-2 border-t max-h-40 overflow-y-auto whitespace-pre-wrap og-muted font-mono text-[11px] leading-relaxed"
+                    style="border-color: var(--og-violet-border)"
+                  >
+                    {{ card.reasoning }}
+                  </div>
                 </details>
                 <div v-if="card.status === 'error'" class="og-badge-danger p-3 rounded-lg font-mono">
                   {{ card.errorMsg }}
@@ -12928,22 +14078,67 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- Card Metrics Footer -->
-              <div class="p-3 border-t og-border og-surface space-y-1.5 font-mono og-tabular">
+              <!-- Card Metrics Footer with Relative TTFT & Cost Mini Bars -->
+              <div class="p-3 border-t og-border og-surface space-y-2 font-mono og-tabular">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span>TTFT <strong>{{ card.ttftMs }}ms</strong></span>
                   <span>速度 <strong>{{ cardTokensPerSec(card) }}</strong> tok/s</span>
                   <span>总 <strong>{{ card.totalMs }}ms</strong></span>
                 </div>
-                <div class="flex flex-wrap items-center justify-between gap-2 og-muted text-[11px]">
+                <div class="grid grid-cols-2 gap-2.5 text-[10px]">
+                  <div class="space-y-1">
+                    <div class="flex justify-between og-muted">
+                      <span>相对首字</span>
+                      <span>{{ card.ttftMs > 0 ? `${Math.round((card.ttftMs / arenaMetricMax.maxTtft) * 100)}%` : '—' }}</span>
+                    </div>
+                    <div class="h-1.5 rounded-full og-card border overflow-hidden">
+                      <div
+                        class="h-full rounded-full bg-emerald-500 transition-all"
+                        :style="{ width: `${card.ttftMs > 0 ? Math.max(6, Math.min(100, (card.ttftMs / arenaMetricMax.maxTtft) * 100)) : 0}%` }"
+                      />
+                    </div>
+                  </div>
+                  <div class="space-y-1">
+                    <div class="flex justify-between og-muted">
+                      <span>相对费用</span>
+                      <span>{{ card.costCny > 0 ? `${Math.round((card.costCny / arenaMetricMax.maxCost) * 100)}%` : '¥0' }}</span>
+                    </div>
+                    <div class="h-1.5 rounded-full og-card border overflow-hidden">
+                      <div
+                        class="h-full rounded-full bg-indigo-500 transition-all"
+                        :style="{ width: `${card.costCny > 0 ? Math.max(6, Math.min(100, (card.costCny / arenaMetricMax.maxCost) * 100)) : 0}%` }"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 og-muted text-[11px] pt-0.5">
                   <span class="truncate">{{ card.providerTarget || '等待路由...' }}</span>
-                  <span>{{ card.promptTokens + card.completionTokens }} tok · <strong style="color: var(--og-text)">¥{{ card.costCny.toFixed(6) }}</strong></span>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span>{{ card.promptTokens + card.completionTokens }} tok · <strong style="color: var(--og-text)">¥{{ card.costCny.toFixed(6) }}</strong></span>
+                    <button
+                      v-if="card.status === 'done' && !arenaRunning"
+                      type="button"
+                      @click="continueArenaCardInSingle(card)"
+                      class="og-badge-accent px-2 py-0.5 rounded font-sans text-[10px] font-medium cursor-pointer"
+                    >
+                      带入单接口继续聊 →
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-          <div v-else class="og-card border rounded-xl py-16 text-center og-muted">
-            选择 2~3 个模型后点击「并发对比」，实时并排观测各模型首字延迟、生成速率、回答质量与人民币成本。
+          <div v-else class="og-card border rounded-xl py-14 px-6 flex flex-col items-center justify-center text-center gap-3">
+            <div class="w-11 h-11 rounded-2xl og-badge-accent flex items-center justify-center">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <div class="font-semibold text-sm">多模型同屏竞技场（Model Arena）</div>
+            <div class="og-muted max-w-md leading-relaxed">
+              选择 2~3 个模型并输入 Prompt 后点击「并发对比」，实时并排观测各模型首字延迟、思考过程、生成速率、回答质量与人民币成本，并支持标选胜出与一键导出 Markdown。
+            </div>
+            <span class="og-surface border px-3 py-1 rounded-full font-mono text-[11px] og-muted">
+              当前已选 {{ arenaModels.length }} / 3 个模型
+            </span>
           </div>
         </template>
 
@@ -12956,6 +14151,7 @@ onUnmounted(() => {
           @toast="showToast"
           @copy="copyTextWithToast"
           @completed="refreshAfterTesterRun"
+          @debug-case="(p) => onDebugBatchEvalCase({ ...p, appId: p.appId ?? undefined })"
         />
 
         <!-- ==================== SINGLE APIFOX DEBUGGER MODE ==================== -->
@@ -13196,25 +14392,39 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Tab 2: Raw JSON Body -->
+            <!-- Tab 2: Raw JSON Body (.og-code-frame R4-UE-10) -->
             <div v-else-if="testerReqTab === 'body_json'" class="p-4 space-y-2.5">
-              <div class="flex items-center justify-between gap-2 flex-wrap">
-                <div class="flex items-center gap-2">
-                  <span class="og-muted">OpenAI 标准请求体 JSON</span>
-                  <span v-if="testerRawJsonValidity.state === 'ok'" class="og-badge-success px-1.5 py-0.5 rounded text-[10px]">JSON 有效</span>
-                  <span v-else-if="testerRawJsonValidity.state === 'error'" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">语法错误</span>
+              <div class="og-code-frame" :class="testerRawJsonValidity.state === 'error' ? 'og-input-error' : ''">
+                <div class="og-code-frame-bar">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-mono font-semibold text-[11px]">JSON</span>
+                    <span class="og-muted font-mono text-[11px] og-tabular">{{ formatByteSize(testerRawBodyDraft) }}</span>
+                    <span v-if="testerRawJsonValidity.state === 'ok'" class="og-badge-success px-1.5 py-0.5 rounded text-[10px]">JSON 有效</span>
+                    <span v-else-if="testerRawJsonValidity.state === 'error'" class="og-badge-danger px-1.5 py-0.5 rounded text-[10px]">语法错误</span>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      @click="testerReqJsonWrap = !testerReqJsonWrap"
+                      :class="testerReqJsonWrap ? 'og-seg-active' : 'og-btn-ghost'"
+                      class="px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                    >
+                      自动换行
+                    </button>
+                    <button type="button" @click="applyRawJsonToTesterForm(true)" class="og-btn-ghost px-2.5 py-0.5 rounded border text-[11px] cursor-pointer">
+                      格式化并同步
+                    </button>
+                  </div>
                 </div>
-                <button type="button" @click="applyRawJsonToTesterForm(true)" class="og-btn-ghost px-2.5 py-1 rounded border cursor-pointer">
-                  格式化并同步
-                </button>
+                <textarea
+                  v-model="testerRawBodyDraft"
+                  @input="testerBodySource = 'json'"
+                  rows="13"
+                  :wrap="testerReqJsonWrap ? 'soft' : 'off'"
+                  :class="testerReqJsonWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'"
+                  class="og-code w-full p-3 font-mono leading-relaxed focus:outline-none block"
+                />
               </div>
-              <textarea
-                v-model="testerRawBodyDraft"
-                @input="testerBodySource = 'json'"
-                rows="13"
-                :class="testerRawJsonValidity.state === 'error' ? 'og-input-error' : ''"
-                class="og-code w-full border rounded-xl p-3 font-mono leading-relaxed"
-              />
               <div v-if="testerRawJsonValidity.state === 'error'" class="text-[11px]" style="color: var(--og-danger-text)">
                 {{ testerRawJsonValidity.error }}
               </div>
@@ -13511,33 +14721,46 @@ onUnmounted(() => {
                   </div>
                 </details>
 
-                <!-- Tool Calls structured cards (pretty-printed arguments + per-call copy) -->
+                <!-- Tool Calls structured .og-code-frame cards + Mock Return Continue (R4-UE-10) -->
                 <div
                   v-if="testerStreamToolCalls.length || testerResult?.tool_calls?.length"
-                  class="space-y-2"
+                  class="space-y-2.5"
                 >
-                  <div class="font-semibold text-[11px]" style="color: var(--og-accent-text)">
-                    工具调用 (tool_calls · {{ (testerStreamToolCalls.length ? testerStreamToolCalls : testerResult?.tool_calls || []).length }})
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="font-semibold text-[11px]" style="color: var(--og-accent-text)">
+                      工具调用 (tool_calls · {{ (testerStreamToolCalls.length ? testerStreamToolCalls : testerResult?.tool_calls || []).length }})
+                    </div>
+                    <button
+                      v-if="!testerStreaming"
+                      type="button"
+                      @click="simulateToolReturnAndContinue"
+                      class="og-badge-accent px-2.5 py-1 rounded-lg font-medium text-[11px] cursor-pointer"
+                    >
+                      模拟工具返回并继续对话 →
+                    </button>
                   </div>
                   <div
                     v-for="(tc, tcIdx) in (testerStreamToolCalls.length ? testerStreamToolCalls : testerResult?.tool_calls || [])"
                     :key="tc.id || tcIdx"
-                    class="og-code border rounded-lg p-2.5 space-y-1.5"
+                    class="og-code-frame"
                   >
-                    <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
-                      <div class="flex items-center gap-1.5 min-w-0">
+                    <div class="og-code-frame-bar font-mono text-[11px]">
+                      <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
                         <span class="og-badge-accent px-1.5 py-0.5 rounded font-semibold">{{ tc.function?.name || 'tool' }}</span>
-                        <span v-if="tc.id" class="og-muted truncate">{{ tc.id }}</span>
+                        <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted font-sans">
+                          {{ countToolCallParams(tc.function?.arguments) }} 参数
+                        </span>
+                        <span v-if="tc.id" class="og-muted truncate max-w-[160px]" :title="tc.id">{{ tc.id }}</span>
                       </div>
                       <button
                         type="button"
                         @click="copyInlineWithToast(`tc-${tcIdx}`, formatToolCallArgs(tc.function?.arguments), `${tc.function?.name || 'tool'} 参数`)"
-                        class="og-btn-ghost border px-1.5 py-0.5 rounded text-[10px] cursor-pointer shrink-0"
+                        class="og-btn-ghost border px-2 py-0.5 rounded text-[10px] font-sans cursor-pointer shrink-0"
                       >
                         {{ copiedInlineId === `tc-${tcIdx}` ? '✓ 已复制' : '复制参数' }}
                       </button>
                     </div>
-                    <pre class="font-mono text-[11px] overflow-x-auto leading-relaxed">{{ formatToolCallArgs(tc.function?.arguments) }}</pre>
+                    <pre class="og-code p-3 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ formatToolCallArgs(tc.function?.arguments) }}</pre>
                   </div>
                 </div>
 
@@ -13587,13 +14810,38 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Response Tab 2: Raw JSON / Raw SSE -->
+            <!-- Response Tab 2: Raw JSON / Raw SSE (.og-code-frame R4-UE-10) -->
             <div v-else-if="testerRespTab === 'raw'" class="p-4">
-              <pre
-                v-if="testerRawResponseText"
-                ref="testerRawSseBoxRef"
-                class="og-code border rounded-xl p-3.5 font-mono overflow-auto max-h-[420px] leading-relaxed whitespace-pre-wrap break-all"
-              >{{ testerRawResponseText }}</pre>
+              <div v-if="testerRawResponseText" class="og-code-frame">
+                <div class="og-code-frame-bar">
+                  <div class="flex items-center gap-2 font-mono text-[11px]">
+                    <span class="font-semibold">{{ testerStream ? 'SSE Event Stream' : 'JSON' }}</span>
+                    <span class="og-muted og-tabular">{{ formatByteSize(testerRawResponseText) }}</span>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      @click="testerRespRawWrap = !testerRespRawWrap"
+                      :class="testerRespRawWrap ? 'og-seg-active' : 'og-btn-ghost'"
+                      class="px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                    >
+                      自动换行
+                    </button>
+                    <button
+                      type="button"
+                      @click="copyInlineWithToast('tester-raw', testerRawResponseText, '原始响应')"
+                      class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                    >
+                      {{ copiedInlineId === 'tester-raw' ? '✓ 已复制' : '复制' }}
+                    </button>
+                  </div>
+                </div>
+                <pre
+                  ref="testerRawSseBoxRef"
+                  :class="testerRespRawWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'"
+                  class="og-code p-3.5 font-mono overflow-auto max-h-[420px] leading-relaxed"
+                >{{ testerRawResponseText }}</pre>
+              </div>
               <div v-else class="og-muted py-12 text-center">发送请求后展示完整原始响应报文或 SSE 数据帧</div>
             </div>
 
@@ -14132,7 +15380,7 @@ onUnmounted(() => {
                 </template>
                 <div class="flex justify-between gap-3 border-t og-border pt-1"><span class="og-muted">费用</span><span>¥{{ stats.timeseries[hoveredChartIdx].cost_cny.toFixed(6) }}</span></div>
               </div>
-              <!-- Expanded viewBox 560x164 with dedicated Y-axis margins & bar gradients (UI-07) -->
+              <!-- Expanded viewBox 560x164 with dedicated Y-axis margins & bar gradients (R4-UI-06) -->
               <svg viewBox="0 0 560 164" class="w-full h-44 overflow-visible">
                 <defs>
                   <linearGradient id="ogBarIndigo" x1="0" y1="0" x2="0" y2="1">
@@ -14143,9 +15391,21 @@ onUnmounted(() => {
                     <stop offset="0%" stop-color="#22d3ee" />
                     <stop offset="100%" stop-color="#0891b2" />
                   </linearGradient>
+                  <linearGradient id="ogTtftArea" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#10b981" stop-opacity="0.26" />
+                    <stop offset="100%" stop-color="#10b981" stop-opacity="0.01" />
+                  </linearGradient>
                 </defs>
-                <!-- Horizontal grid lines inside dedicated plot area [40..514] -->
-                <line v-for="gy in [20, 80, 140]" :key="gy" x1="38" :y1="gy" x2="514" :y2="gy" stroke="var(--og-border)" stroke-dasharray="3 3" />
+                <!-- Left / Right Axis Titles -->
+                <text x="34" y="9" text-anchor="end" fill="var(--og-muted)" font-size="8.5" font-weight="600">
+                  {{ overviewChartMode === 'requests' ? '请求' : 'Tok' }}
+                </text>
+                <text v-if="overviewChartMode === 'requests'" x="520" y="9" text-anchor="start" fill="var(--og-success-text)" font-size="8.5" font-weight="600">
+                  TTFT
+                </text>
+                <!-- Horizontal grid lines inside dedicated plot area [38..514] + solid baseline at y=140 -->
+                <line v-for="gy in [20, 80]" :key="gy" x1="38" :y1="gy" x2="514" :y2="gy" stroke="var(--og-border)" stroke-dasharray="3 3" />
+                <line x1="38" y1="140" x2="514" y2="140" stroke="var(--og-border)" stroke-width="1.2" />
                 <text x="34" y="23" text-anchor="end" fill="var(--og-muted)" font-size="9" font-family="monospace">
                   {{ overviewChartMode === 'requests' ? statsMaxReq : formatTokenCount(statsMaxTokens) }}
                 </text>
@@ -14204,9 +15464,9 @@ onUnmounted(() => {
                   <template v-if="overviewChartMode === 'requests'">
                     <rect
                       v-if="pt.requests > 0"
-                      :x="chartBarGeom(idx, stats.timeseries.length).x"
+                      :x="chartRequestBarRect(idx, stats.timeseries.length, pt.errors > 0).reqX"
                       :y="140 - Math.max(4, (pt.requests / statsMaxReq) * 120)"
-                      :width="chartBarGeom(idx, stats.timeseries.length).w"
+                      :width="chartRequestBarRect(idx, stats.timeseries.length, pt.errors > 0).reqW"
                       :height="Math.max(4, (pt.requests / statsMaxReq) * 120)"
                       rx="3"
                       fill="url(#ogBarIndigo)"
@@ -14214,9 +15474,9 @@ onUnmounted(() => {
                     />
                     <rect
                       v-if="pt.errors > 0"
-                      :x="chartBarGeom(idx, stats.timeseries.length).x"
+                      :x="chartRequestBarRect(idx, stats.timeseries.length, true).errX"
                       :y="140 - Math.max(3, (pt.errors / statsMaxReq) * 120)"
-                      :width="chartBarGeom(idx, stats.timeseries.length).w"
+                      :width="chartRequestBarRect(idx, stats.timeseries.length, true).errW"
                       :height="Math.max(3, (pt.errors / statsMaxReq) * 120)"
                       rx="2"
                       fill="#f43f5e"
@@ -14257,7 +15517,13 @@ onUnmounted(() => {
                     {{ pt.label.slice(-5) }}
                   </text>
                 </g>
-                <!-- Avg TTFT trend line + card-stroked dots -->
+                <!-- Avg TTFT area gradient fill + trend line + card-stroked dots -->
+                <polygon
+                  v-if="overviewChartMode === 'requests' && statsTtftAreaPoints"
+                  :points="statsTtftAreaPoints"
+                  fill="url(#ogTtftArea)"
+                  class="pointer-events-none"
+                />
                 <polyline
                   v-if="overviewChartMode === 'requests' && stats.timeseries.length > 1"
                   :points="statsTtftPolyline"
@@ -14424,43 +15690,56 @@ onUnmounted(() => {
               <span class="og-muted text-[11px]">按应用所属成本中心聚合</span>
             </div>
             <div v-if="!(stats?.by_department?.length)" class="og-muted py-4 text-center">暂无部门调用消耗记录</div>
-            <div v-else class="space-y-2.5">
-              <div
-                v-for="d in stats.by_department"
-                :key="d.department"
-                :role="can('logs:read') ? 'button' : undefined"
-                :tabindex="can('logs:read') ? 0 : undefined"
-                @click="can('logs:read') && jumpToLogsByQuery(d.department, 'all', { hours: statsRangeToLogHours() })"
-                @keydown.enter.prevent="can('logs:read') && jumpToLogsByQuery(d.department, 'all', { hours: statsRangeToLogHours() })"
-                :class="can('logs:read') ? 'cursor-pointer hover:opacity-85 transition' : ''"
-                class="space-y-1"
-              >
-                <div class="flex items-center justify-between gap-2 font-mono og-tabular">
-                  <span class="font-medium truncate">{{ d.department }}</span>
-                  <span class="og-muted shrink-0">
-                    {{ d.requests.toLocaleString() }} 次 · {{ formatTokenCount(d.tokens) }} tok ·
-                    <strong style="color: var(--og-text)">{{ formatCostCny(d.cost_cny) }}</strong>
-                  </span>
-                </div>
-                <div class="og-surface h-1.5 rounded-full overflow-hidden">
-                  <div
-                    class="h-full bg-indigo-500 rounded-full"
-                    :style="{
-                      width: `${
-                        (stats.total_cost_cny > 0 ? d.cost_cny : d.requests) > 0
-                          ? Math.max(
-                              4,
-                              Math.min(
-                                100,
-                                stats.total_cost_cny > 0
-                                  ? (d.cost_cny / stats.total_cost_cny) * 100
-                                  : (d.requests / Math.max(1, stats.total_requests)) * 100
-                              )
-                            )
-                          : 0
-                      }%`,
-                    }"
-                  />
+            <div v-else class="space-y-3">
+              <!-- Multi-color stacked cost share bar (R4-UI-06) -->
+              <div class="h-2.5 w-full rounded-full og-surface overflow-hidden flex gap-[1px]">
+                <div
+                  v-for="(d, dIdx) in stats.by_department"
+                  :key="'dept-stack-' + d.department"
+                  class="h-full transition-all"
+                  :style="{
+                    width: `${deptSharePct(d)}%`,
+                    backgroundColor: DEPT_PALETTE[dIdx % DEPT_PALETTE.length],
+                  }"
+                  :title="`${d.department}：${deptSharePct(d).toFixed(1)}% · ${formatCostCny(d.cost_cny)}`"
+                />
+              </div>
+              <div class="space-y-2.5">
+                <div
+                  v-for="(d, dIdx) in stats.by_department"
+                  :key="d.department"
+                  :role="can('logs:read') ? 'button' : undefined"
+                  :tabindex="can('logs:read') ? 0 : undefined"
+                  @click="can('logs:read') && jumpToLogsByQuery(d.department, 'all', { hours: statsRangeToLogHours() })"
+                  @keydown.enter.prevent="can('logs:read') && jumpToLogsByQuery(d.department, 'all', { hours: statsRangeToLogHours() })"
+                  :class="can('logs:read') ? 'cursor-pointer hover:opacity-85 transition' : ''"
+                  class="space-y-1"
+                >
+                  <div class="flex items-center justify-between gap-2 font-mono og-tabular">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span
+                        class="w-2 h-2 rounded-full shrink-0"
+                        :style="{ backgroundColor: DEPT_PALETTE[dIdx % DEPT_PALETTE.length] }"
+                      />
+                      <span class="font-medium truncate">{{ d.department }}</span>
+                      <span class="og-surface border px-1.5 py-0 rounded text-[10px] og-muted shrink-0">
+                        {{ deptSharePct(d).toFixed(1) }}%
+                      </span>
+                    </div>
+                    <span class="og-muted shrink-0">
+                      {{ d.requests.toLocaleString() }} 次 · {{ formatTokenCount(d.tokens) }} tok ·
+                      <strong style="color: var(--og-text)">{{ formatCostCny(d.cost_cny) }}</strong>
+                    </span>
+                  </div>
+                  <div class="og-surface h-1.5 rounded-full overflow-hidden">
+                    <div
+                      class="h-full rounded-full transition-all"
+                      :style="{
+                        width: `${deptSharePct(d) > 0 ? Math.max(4, deptSharePct(d)) : 0}%`,
+                        backgroundColor: DEPT_PALETTE[dIdx % DEPT_PALETTE.length],
+                      }"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -14551,15 +15830,16 @@ onUnmounted(() => {
             <div v-if="!stats?.latency_percentiles?.sample_count" class="og-muted py-4 text-center">
               所选时段内暂无非缓存成功推理样本。
             </div>
-            <div v-else-if="stats?.latency_percentiles?.by_model?.length" class="overflow-x-auto">
+            <div v-else-if="stats?.latency_percentiles?.by_model?.length" class="max-h-56 overflow-auto og-table-sticky border og-border rounded-lg">
               <table class="w-full text-left text-[11px]">
-                <thead class="og-muted border-b og-border">
+                <thead class="og-surface og-muted border-b og-border">
                   <tr>
-                    <th class="py-1.5 font-medium">模型</th>
-                    <th class="py-1.5 font-medium text-right">P50</th>
-                    <th class="py-1.5 font-medium text-right">P95</th>
-                    <th class="py-1.5 font-medium text-right">P99</th>
-                    <th class="py-1.5 font-medium text-right">速率</th>
+                    <th class="px-2.5 py-1.5 font-medium">模型</th>
+                    <th class="px-2 py-1.5 font-medium text-right">P50</th>
+                    <th class="px-2 py-1.5 font-medium text-right">P95</th>
+                    <th class="px-2 py-1.5 font-medium text-right">P99</th>
+                    <th class="px-2 py-1.5 font-medium">分位分布（P50→P99）</th>
+                    <th class="px-2.5 py-1.5 font-medium text-right">速率</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y og-border font-mono og-tabular">
@@ -14569,11 +15849,26 @@ onUnmounted(() => {
                     @click="can('logs:read') && jumpToLogsByQuery('', 'all', { model: lm.model, hours: statsRangeToLogHours() })"
                     :class="can('logs:read') ? 'og-row-hover cursor-pointer' : ''"
                   >
-                    <td class="py-1.5 pr-2 truncate max-w-[140px]">{{ lm.model }}</td>
-                    <td class="py-1.5 text-right">{{ lm.p50_ttft_ms }}ms</td>
-                    <td class="py-1.5 text-right">{{ lm.p95_ttft_ms }}ms</td>
-                    <td class="py-1.5 text-right">{{ lm.p99_ttft_ms }}ms</td>
-                    <td class="py-1.5 text-right" style="color: var(--og-success-text)">{{ lm.avg_tps }} t/s</td>
+                    <td class="px-2.5 py-1.5 truncate max-w-[130px]" :title="lm.model">{{ lm.model }}</td>
+                    <td class="px-2 py-1.5 text-right" :style="ttftColorStyle(lm.p50_ttft_ms)">{{ lm.p50_ttft_ms }}ms</td>
+                    <td class="px-2 py-1.5 text-right" :style="ttftColorStyle(lm.p95_ttft_ms)">{{ lm.p95_ttft_ms }}ms</td>
+                    <td class="px-2 py-1.5 text-right" :style="ttftColorStyle(lm.p99_ttft_ms)">{{ lm.p99_ttft_ms }}ms</td>
+                    <td class="px-2 py-1.5">
+                      <div
+                        class="relative h-1.5 w-20 sm:w-24 rounded-full og-surface overflow-hidden"
+                        :title="`P50 ${lm.p50_ttft_ms}ms · P95 ${lm.p95_ttft_ms}ms · P99 ${lm.p99_ttft_ms}ms`"
+                      >
+                        <div
+                          class="absolute top-0 bottom-0 rounded-full"
+                          style="background: linear-gradient(90deg, #10b981, #f59e0b, #f43f5e)"
+                          :style="{
+                            left: `${Math.min(94, Math.round((lm.p50_ttft_ms / statsMaxLatencyP99) * 100))}%`,
+                            width: `${Math.max(6, Math.min(100, Math.round(((Math.max(lm.p99_ttft_ms, lm.p50_ttft_ms) - lm.p50_ttft_ms) / statsMaxLatencyP99) * 100)))}%`,
+                          }"
+                        />
+                      </div>
+                    </td>
+                    <td class="px-2.5 py-1.5 text-right whitespace-nowrap" style="color: var(--og-success-text)">{{ lm.avg_tps }} t/s</td>
                   </tr>
                 </tbody>
               </table>
@@ -15767,6 +17062,7 @@ onUnmounted(() => {
           v-if="selectedAuditLog"
           :log="selectedAuditLog"
           :can-replay="can('tester:use')"
+          :can-read-plugins="can('plugins:read')"
           :has-prev="selectedAuditLogIndex > 0"
           :has-next="selectedAuditLogIndex >= 0 && selectedAuditLogIndex < logs.length - 1"
           :position-label="selectedAuditLogIndex >= 0 ? `${selectedAuditLogIndex + 1} / ${logs.length}` : ''"
@@ -15779,6 +17075,7 @@ onUnmounted(() => {
           @next="openAdjacentAuditLog(1)"
           @filter="handleAuditDrawerFilter"
           @open-async-task="jumpToAsyncTask"
+          @open-plugin="onOpenPluginFromAuditDrawer"
         />
       </Transition>
 
@@ -15942,11 +17239,65 @@ onUnmounted(() => {
                 重置
               </button>
             </div>
-            <span class="og-muted font-mono og-tabular">
-              团队成员 {{ filteredAdminUsers.length }} / {{ adminUsers.length }}
-            </span>
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="og-badge-success px-2 py-0.5 rounded-full font-mono text-[10px] og-tabular">
+                已启用 {{ adminUsersActiveCount }}
+              </span>
+              <span class="og-surface border px-2 py-0.5 rounded-full font-mono text-[10px] og-muted og-tabular">
+                已停用 {{ adminUsersDisabledCount }}
+              </span>
+              <span class="og-muted font-mono og-tabular">
+                团队成员 {{ filteredAdminUsers.length }} / {{ adminUsers.length }}
+              </span>
+            </div>
           </div>
-          <div class="overflow-x-auto">
+
+          <!-- Post-Save In-Memory Member Credential Delivery Bar (R4-UE-08) -->
+          <div
+            v-if="deliveredMemberCredential"
+            class="px-4 py-3 border-b og-border flex flex-wrap items-center justify-between gap-3"
+            style="background-color: var(--og-success-soft)"
+          >
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <span class="og-badge-success px-2 py-0.5 rounded-full font-medium shrink-0">
+                {{ deliveredMemberCredential.mode === 'create' ? '✓ 成员账号已创建' : '✓ 成员密码已重置' }}
+              </span>
+              <span class="font-medium">成员登录凭据交付条</span>
+              <span class="og-card border px-2 py-0.5 rounded font-mono text-[11px]">
+                账号 {{ deliveredMemberCredential.username }}（{{ deliveredMemberCredential.roleName }}）
+              </span>
+              <span class="og-code border px-2 py-0.5 rounded font-mono text-[11px] select-all">
+                临时密码：{{ deliveredMemberCredential.password }}
+              </span>
+              <span class="og-muted text-[11px]">仅当前内存展示，切换页面即清除</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                @click="copyDeliveredMemberGuide"
+                class="og-btn-primary px-3 py-1 rounded-lg font-medium cursor-pointer"
+              >
+                {{ copiedInlineId === 'member-cred-guide' ? '✓ 已复制指引' : '复制登录指引' }}
+              </button>
+              <button
+                type="button"
+                @click="copyInlineWithToast('member-cred-pwd', deliveredMemberCredential.password, '临时密码')"
+                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+              >
+                {{ copiedInlineId === 'member-cred-pwd' ? '✓ 已复制密码' : '复制密码' }}
+              </button>
+              <button
+                type="button"
+                aria-label="关闭凭据交付条"
+                @click="deliveredMemberCredential = null"
+                class="og-icon-btn"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div class="overflow-auto og-table-sticky max-h-[65vh]">
             <table class="w-full text-left">
               <thead class="og-surface og-muted border-b og-border">
                 <tr>
@@ -15962,16 +17313,23 @@ onUnmounted(() => {
                 <!-- Pinned Read-Only Environment Root Admin Row -->
                 <tr v-if="authEnabled && !memberSearchQuery && memberRoleFilter === 'all' && memberStatusFilter !== 'disabled'" class="og-dir-row">
                   <td class="px-4 py-3">
-                    <div class="flex items-center gap-1.5">
-                      <span class="font-semibold">{{ adminIsEnvRoot ? (adminDisplayName || adminUser) : 'admin' }}</span>
-                      <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">环境变量根账号</span>
-                    </div>
-                    <div v-if="adminIsEnvRoot && adminDisplayName && adminDisplayName !== adminUser" class="font-mono text-[11px] og-muted">
-                      {{ adminUser }}
+                    <div class="flex items-center gap-2.5">
+                      <div class="w-7 h-7 rounded-full og-badge-violet flex items-center justify-center font-mono font-bold text-[11px] shrink-0">
+                        {{ memberAvatarInitial({ display_name: adminIsEnvRoot ? (adminDisplayName || adminUser) : 'admin', username: adminIsEnvRoot ? adminUser : 'admin' }) }}
+                      </div>
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5">
+                          <span class="font-semibold">{{ adminIsEnvRoot ? (adminDisplayName || adminUser) : 'admin' }}</span>
+                          <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">环境变量根账号</span>
+                        </div>
+                        <div v-if="adminIsEnvRoot && adminDisplayName && adminDisplayName !== adminUser" class="font-mono text-[11px] og-muted">
+                          {{ adminUser }}
+                        </div>
+                      </div>
                     </div>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
-                    <span class="og-badge-accent px-2 py-0.5 rounded font-medium">超级管理员</span>
+                    <span :class="roleBadgeClass('super_admin')" class="px-2 py-0.5 rounded font-medium">超级管理员</span>
                     <span class="font-mono text-[11px] og-muted ml-1.5">super_admin</span>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
@@ -16033,13 +17391,23 @@ onUnmounted(() => {
                   class="og-row-hover"
                 >
                   <td class="px-4 py-3">
-                    <div class="font-medium">{{ u.display_name }}</div>
-                    <div class="font-mono text-[11px] og-muted">
-                      {{ u.username }}<template v-if="u.email"> · {{ u.email }}</template>
+                    <div class="flex items-center gap-2.5">
+                      <div
+                        :class="roleBadgeClass(u.role)"
+                        class="w-7 h-7 rounded-full flex items-center justify-center font-mono font-bold text-[11px] shrink-0"
+                      >
+                        {{ memberAvatarInitial(u) }}
+                      </div>
+                      <div class="min-w-0">
+                        <div class="font-medium truncate">{{ u.display_name }}</div>
+                        <div class="font-mono text-[11px] og-muted truncate">
+                          {{ u.username }}<template v-if="u.email"> · {{ u.email }}</template>
+                        </div>
+                      </div>
                     </div>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
-                    <span class="og-badge-accent px-2 py-0.5 rounded font-medium">{{ u.role_name }}</span>
+                    <span :class="roleBadgeClass(u.role)" class="px-2 py-0.5 rounded font-medium">{{ u.role_name }}</span>
                     <span class="font-mono text-[11px] og-muted ml-1.5">{{ u.role }}</span>
                   </td>
                   <td class="px-4 py-3 whitespace-nowrap">
@@ -16386,13 +17754,13 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- SUB-TAB 3: DYNAMIC MENU & BUTTON RESOURCE TREE -->
+        <!-- SUB-TAB 3: DYNAMIC MENU & BUTTON RESOURCE TREE (R4-UI-09 / R4-UE-09) -->
         <div v-else-if="rbacSubTab === 'menus' && can('rbac:manage')" class="space-y-3">
           <div class="og-card border rounded-xl overflow-hidden">
-            <!-- Clean Minimal Toolbar (No Double Gray Header) -->
+            <!-- Enhanced Type & Status Filter Toolbar -->
             <div class="px-4 py-2.5 border-b og-border flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2 flex-wrap">
-                <div class="og-search-box w-60">
+                <div class="og-search-box w-56">
                   <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                   <input
                     v-model="menuTreeSearchQuery"
@@ -16401,23 +17769,67 @@ onUnmounted(() => {
                   />
                   <button v-if="menuTreeSearchQuery" type="button" aria-label="清空搜索" @click="menuTreeSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
                 </div>
-                <button @click="expandAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+                <div class="flex p-0.5 rounded-lg og-surface border">
+                  <button
+                    v-for="tf in [
+                      { id: 'all' as const, label: '全部' },
+                      { id: 'directory' as const, label: `目录 (${menuTypeCounts.dirs})` },
+                      { id: 'builtin' as const, label: '内置菜单' },
+                      { id: 'custom' as const, label: '自定义' },
+                      { id: 'button' as const, label: `按钮 (${menuTypeCounts.buttons})` },
+                    ]"
+                    :key="tf.id"
+                    type="button"
+                    @click="menuTypeFilter = tf.id"
+                    :class="menuTypeFilter === tf.id ? 'og-seg-active' : 'og-muted'"
+                    class="px-2 py-1 rounded-md cursor-pointer font-medium transition whitespace-nowrap"
+                  >
+                    {{ tf.label }}
+                  </button>
+                </div>
+                <div class="flex p-0.5 rounded-lg og-surface border">
+                  <button
+                    v-for="sf in [
+                      { id: 'all' as const, label: '全部状态' },
+                      { id: 'enabled' as const, label: '启用' },
+                      { id: 'disabled' as const, label: '停用' },
+                    ]"
+                    :key="sf.id"
+                    type="button"
+                    @click="menuStatusFilter = sf.id"
+                    :class="menuStatusFilter === sf.id ? 'og-seg-active' : 'og-muted'"
+                    class="px-2 py-1 rounded-md cursor-pointer font-medium transition whitespace-nowrap"
+                  >
+                    {{ sf.label }}
+                  </button>
+                </div>
+                <button
+                  v-if="menuTreeSearchQuery || menuTypeFilter !== 'all' || menuStatusFilter !== 'all'"
+                  type="button"
+                  @click="menuTreeSearchQuery = ''; menuTypeFilter = 'all'; menuStatusFilter = 'all'"
+                  class="og-btn-ghost px-2 py-1.5 rounded-lg border cursor-pointer"
+                >
+                  重置
+                </button>
+                <button type="button" @click="expandAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
                   全部展开
                 </button>
-                <button @click="collapseAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
+                <button type="button" @click="collapseAllMenus" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer">
                   全部收起
                 </button>
               </div>
-              <span class="og-muted font-mono og-tabular">共 {{ rbacMenuItems.length }} 个资源节点</span>
+              <span class="og-muted font-mono og-tabular">
+                显示 {{ flattenedMenuRows.length }} · {{ menuTypeCounts.dirs }} 目录 / {{ menuTypeCounts.menus }} 菜单 / {{ menuTypeCounts.buttons }} 按钮
+              </span>
             </div>
 
-            <div class="overflow-x-auto">
+            <div class="overflow-auto og-table-sticky max-h-[68vh]">
               <table class="w-full text-left">
                 <thead class="og-surface og-muted border-b og-border">
                   <tr>
                     <th class="px-4 py-2.5 font-medium">资源名称 / 层级</th>
                     <th class="px-4 py-2.5 font-medium">类型</th>
-                    <th class="px-4 py-2.5 font-medium">权限标识</th>
+                    <th class="px-4 py-2.5 font-medium">权限标识 / 关联角色</th>
                     <th class="px-4 py-2.5 font-medium">目标组件 / URL</th>
                     <th class="px-3 py-2.5 font-medium text-center">排序</th>
                     <th class="px-3 py-2.5 font-medium text-center">显示</th>
@@ -16438,13 +17850,25 @@ onUnmounted(() => {
                     ]"
                   >
                     <td class="px-4 py-2.5 whitespace-nowrap">
-                      <div class="flex items-center gap-1.5" :style="{ paddingLeft: `${row.depth * 24}px` }">
+                      <div class="flex items-center gap-1.5">
+                        <!-- Vertical Ancestor Guide Rails -->
                         <span
-                          v-if="row.depth > 0"
-                          class="inline-block w-3 h-3 border-l border-b og-border rounded-bl-[4px] -mt-1.5 shrink-0 opacity-75"
-                        />
+                          v-for="lvl in row.depth"
+                          :key="`rail-${row.node.id}-${lvl}`"
+                          class="inline-flex items-center justify-center w-5 self-stretch shrink-0 relative"
+                        >
+                          <span
+                            v-if="lvl < row.depth"
+                            class="block w-px h-7 bg-[var(--og-border)] opacity-75"
+                          />
+                          <span
+                            v-else
+                            class="inline-block w-3 h-3 border-l border-b og-border rounded-bl-[4px] -mt-1.5 opacity-85"
+                          />
+                        </span>
                         <button
                           v-if="row.hasChildren"
+                          type="button"
                           @click="toggleMenuCollapse(row.node.id)"
                           class="w-5 h-5 rounded flex items-center justify-center og-muted hover:opacity-100 hover:bg-[var(--og-surface)] cursor-pointer shrink-0 transition"
                           :title="row.collapsed ? '展开子节点' : '收起子节点'"
@@ -16465,6 +17889,13 @@ onUnmounted(() => {
                           <div class="flex items-center gap-1.5">
                             <span :class="row.node.node_type === 'directory' ? 'font-semibold' : 'font-medium'">
                               {{ row.node.name }}
+                            </span>
+                            <span
+                              v-if="row.collapsed && row.descendantCount > 0"
+                              class="og-badge-accent px-1.5 py-0 rounded-full font-mono text-[10px]"
+                              :title="`已折叠 ${row.descendantCount} 个子项`"
+                            >
+                              +{{ row.descendantCount }} 项
                             </span>
                             <span v-if="!row.node.is_system" class="og-badge-accent px-1.5 py-0.5 rounded text-[10px]">
                               自定义
@@ -16501,7 +17932,25 @@ onUnmounted(() => {
                       </span>
                     </td>
                     <td class="px-4 py-2.5 font-mono whitespace-nowrap">
-                      <span v-if="row.node.perm_code" class="og-code border px-1.5 py-0.5 rounded text-[11px]">{{ row.node.perm_code }}</span>
+                      <div v-if="row.node.perm_code" class="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          @click="copyInlineWithToast('perm-' + row.node.id, row.node.perm_code, `权限标识 ${row.node.perm_code}`)"
+                          class="og-code border px-1.5 py-0.5 rounded text-[11px] hover:border-[var(--og-accent-border)] cursor-pointer transition"
+                          title="点击复制权限标识"
+                        >
+                          {{ copiedInlineId === 'perm-' + row.node.id ? '✓ ' : '' }}{{ row.node.perm_code }}
+                        </button>
+                        <button
+                          v-if="(rolesByPermCode[row.node.perm_code] || []).length"
+                          type="button"
+                          @click="jumpToRolesByPermCode(row.node.perm_code)"
+                          class="og-badge-info px-1.5 py-0.5 rounded font-sans text-[10px] font-medium cursor-pointer"
+                          :title="`授权角色：${(rolesByPermCode[row.node.perm_code] || []).map((r) => r.name).join('、')}（点击跳转到角色权限树反查）`"
+                        >
+                          {{ (rolesByPermCode[row.node.perm_code] || []).length }} 角色
+                        </button>
+                      </div>
                       <span v-else class="og-muted opacity-35">—</span>
                     </td>
                     <td
@@ -16513,7 +17962,29 @@ onUnmounted(() => {
                       </template>
                       <span v-else class="opacity-35">—</span>
                     </td>
-                    <td class="px-3 py-2.5 font-mono og-tabular og-muted text-center">{{ row.node.sort_order }}</td>
+                    <td class="px-3 py-2.5 font-mono og-tabular og-muted text-center whitespace-nowrap">
+                      <div class="inline-flex items-center gap-1">
+                        <span>{{ row.node.sort_order }}</span>
+                        <button
+                          type="button"
+                          :disabled="row.siblingIdx === 0 || menuSortBusyId !== null"
+                          @click="moveMenuSortOrder(row.node, row.siblings, -1)"
+                          class="og-btn-ghost border w-5 h-5 rounded inline-flex items-center justify-center text-[10px] cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                          title="同级上移"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          :disabled="row.siblingIdx >= row.siblingCount - 1 || menuSortBusyId !== null"
+                          @click="moveMenuSortOrder(row.node, row.siblings, 1)"
+                          class="og-btn-ghost border w-5 h-5 rounded inline-flex items-center justify-center text-[10px] cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                          title="同级下移"
+                        >
+                          ↓
+                        </button>
+                      </div>
+                    </td>
                     <td class="px-3 py-2.5 text-center whitespace-nowrap">
                       <button
                         v-if="row.node.node_type !== 'button'"
@@ -16930,9 +18401,69 @@ onUnmounted(() => {
               <label class="block og-muted mb-1">通知邮箱（选填，用于接收模型下线预警邮件）</label>
               <input v-model="userForm.email" type="email" autocomplete="off" placeholder="zhangsan@company.com" class="og-input w-full border rounded-lg px-3 py-2" />
             </div>
-            <div>
-              <label class="block og-muted mb-1">{{ editingUserId ? '重置密码（留空表示不修改）' : '初始密码（≥6 位）' }} <span v-if="editingUserId === null" class="og-required">*</span></label>
-              <input v-model="userForm.password" type="password" autocomplete="new-password" placeholder="••••••" class="og-input w-full border rounded-lg px-3 py-2" />
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <label class="og-muted">
+                  {{ editingUserId ? '重置密码（留空表示不修改）' : '初始密码（≥6 位）' }}
+                  <span v-if="editingUserId === null" class="og-required">*</span>
+                </label>
+                <button
+                  type="button"
+                  @click="generateStrongUserPassword"
+                  class="og-badge-accent px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+                >
+                  🎲 生成强随机密码
+                </button>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="userForm.password"
+                  :type="showUserPwdPlain ? 'text' : 'password'"
+                  autocomplete="new-password"
+                  placeholder="••••••"
+                  :class="userPasswordStrength.hasWhitespace || userPasswordStrength.tooShort ? 'og-input-error' : ''"
+                  class="og-input flex-1 border rounded-lg px-3 py-2 font-mono"
+                />
+                <button
+                  type="button"
+                  @click="showUserPwdPlain = !showUserPwdPlain"
+                  class="og-btn-ghost px-2.5 py-2 rounded-lg border cursor-pointer shrink-0"
+                  :title="showUserPwdPlain ? '隐藏密码' : '明文显示密码'"
+                >
+                  {{ showUserPwdPlain ? '隐藏' : '显示' }}
+                </button>
+                <button
+                  v-if="userForm.password"
+                  type="button"
+                  @click="copyInlineWithToast('user-form-pwd', userForm.password, '成员密码')"
+                  class="og-btn-ghost px-2.5 py-2 rounded-lg border cursor-pointer shrink-0"
+                >
+                  {{ copiedInlineId === 'user-form-pwd' ? '✓' : '复制' }}
+                </button>
+              </div>
+              <div v-if="userForm.password" class="space-y-1">
+                <div class="flex items-center justify-between gap-2 text-[11px]">
+                  <div class="flex items-center gap-1 flex-1">
+                    <span
+                      v-for="seg in 4"
+                      :key="'pwd-seg-' + seg"
+                      class="h-1.5 flex-1 rounded-full transition-all"
+                      :style="{
+                        backgroundColor: seg <= userPasswordStrength.score ? userPasswordStrength.color : 'var(--og-border)',
+                      }"
+                    />
+                  </div>
+                  <span class="font-medium shrink-0" :style="{ color: userPasswordStrength.color }">
+                    强度：{{ userPasswordStrength.label }}
+                  </span>
+                </div>
+                <div v-if="userPasswordStrength.hasWhitespace" class="text-[11px]" style="color: var(--og-danger-text)">
+                  ⚠ 密码不能包含空格或换行符
+                </div>
+                <div v-else-if="userPasswordStrength.tooShort" class="text-[11px]" style="color: var(--og-warn-text)">
+                  ⚠ 密码长度至少为 6 位
+                </div>
+              </div>
             </div>
             <div>
               <label class="block og-muted mb-1">绑定岗位角色</label>
@@ -17586,6 +19117,46 @@ onUnmounted(() => {
             >
               ⚠ 已设置软上限阈值 ({{ newKeyForm.soft_budget_pct }}%)，请填写降级目标模型，否则达到阈值后不会执行自动降级。
             </div>
+            <!-- Soft-Budget Visual Threshold Ruler (R4-UI-10) -->
+            <div
+              v-if="newKeyForm.budget_cny > 0 && newKeyForm.soft_budget_pct > 0"
+              class="og-card border rounded-xl p-3 space-y-2"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span class="font-medium">
+                  预算阈值标尺：消费达
+                  <strong class="font-mono" style="color: var(--og-warn-text)">
+                    ¥{{ ((Number(newKeyForm.budget_cny) * Math.min(99, Math.max(0, Number(newKeyForm.soft_budget_pct)))) / 100).toFixed(2) }}
+                  </strong>
+                  ({{ Math.min(99, Math.max(0, Number(newKeyForm.soft_budget_pct))) }}%) 触发降级
+                </span>
+                <span
+                  :class="newKeyForm.downgrade_model.trim() ? 'og-badge-accent' : 'og-badge-warn'"
+                  class="px-2 py-0.5 rounded-full font-mono text-[10px]"
+                >
+                  → {{ newKeyForm.downgrade_model.trim() || '请指定降级模型' }}
+                </span>
+              </div>
+              <div class="h-2.5 w-full rounded-full og-surface overflow-hidden flex">
+                <div
+                  class="h-full bg-indigo-500 transition-all"
+                  :style="{ width: `${Math.min(99, Math.max(0, Number(newKeyForm.soft_budget_pct)))}%` }"
+                />
+                <div
+                  class="h-full bg-amber-500 transition-all"
+                  :style="{ width: `${Math.max(1, 100 - Math.min(99, Math.max(0, Number(newKeyForm.soft_budget_pct))))}%` }"
+                />
+              </div>
+              <div class="flex items-center justify-between font-mono text-[10px] og-muted og-tabular">
+                <span>¥0 · 正常路由</span>
+                <span style="color: var(--og-warn-text)">
+                  ¥{{ ((Number(newKeyForm.budget_cny) * Math.min(99, Math.max(0, Number(newKeyForm.soft_budget_pct)))) / 100).toFixed(2) }} · 软上限降级
+                </span>
+                <span style="color: var(--og-danger-text)">
+                  ¥{{ Number(newKeyForm.budget_cny).toFixed(2) }} · 硬熔断
+                </span>
+              </div>
+            </div>
           </div>
 
           <!-- Section 3: Security & Compliance -->
@@ -17669,45 +19240,84 @@ onUnmounted(() => {
     </div>
     </Transition>
 
-    <!-- ==================== MODAL: SMOOTH DUAL-KEY ROTATION (R1) ==================== -->
+    <!-- ==================== MODAL: SMOOTH DUAL-KEY ROTATION (R4-UI-10) ==================== -->
     <Transition name="og-modal">
     <div v-if="rotateKeyModalTarget" @click.self="!crudSaving && (rotateKeyModalTarget = null)" role="dialog" aria-modal="true" aria-label="轮换应用 App Key" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="submitRotateAppKey" class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
-        <div class="flex items-center justify-between">
-          <h3 class="font-semibold text-sm">轮换应用 App Key · {{ rotateKeyModalTarget.name }}</h3>
+      <form @submit.prevent="submitRotateAppKey" class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+        <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <h3 class="font-semibold text-sm truncate">轮换应用 App Key · {{ rotateKeyModalTarget.name }}</h3>
+            <span v-if="rotateKeyGraceHours === 0" class="og-badge-danger px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0">高风险</span>
+            <span v-else class="og-badge-success px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0">零停机平滑</span>
+          </div>
           <button type="button" :disabled="crudSaving" aria-label="关闭" @click="!crudSaving && (rotateKeyModalTarget = null)" class="og-icon-btn disabled:opacity-40">✕</button>
         </div>
-        <div class="og-surface border rounded-lg p-3 leading-relaxed og-muted">
-          支持<strong>双 Key 并存宽限期</strong>实现零停机切换：在宽限期内新旧 Key 同时可用（旧 Key 调用会在审计日志打标 <span class="font-mono">grace_key</span>），到期自动失效或随时提前吊销。
-        </div>
-        <div class="space-y-2">
-          <label class="block font-medium">选择旧 Key 宽限期</label>
-          <div class="grid grid-cols-4 gap-2">
-            <button
-              v-for="opt in [
-                { h: 0, label: '立即作废' },
-                { h: 1, label: '1 小时' },
-                { h: 24, label: '24 小时' },
-                { h: 72, label: '72 小时' },
-              ]"
-              :key="opt.h"
-              type="button"
-              @click="rotateKeyGraceHours = opt.h"
-              :class="rotateKeyGraceHours === opt.h ? 'og-btn-primary' : 'og-btn-ghost border'"
-              class="py-1.5 rounded-lg cursor-pointer font-medium"
-            >
-              {{ opt.label }}
-            </button>
+        <div class="p-5 space-y-4">
+          <div class="og-surface border rounded-xl p-3 leading-relaxed og-muted">
+            支持<strong>双 Key 并存宽限期</strong>实现零停机切换：在宽限期内新旧 Key 同时可用（旧 Key 调用会在审计日志打标 <span class="font-mono">grace_key</span>），到期自动失效或随时提前吊销。
           </div>
-          <div class="flex items-center gap-2 pt-1">
-            <span class="og-muted shrink-0">自定义小时数 (0~720)：</span>
-            <input v-model.number="rotateKeyGraceHours" type="number" min="0" max="720" class="og-input w-24 border rounded-lg px-2.5 py-1 font-mono" />
+          <div class="space-y-2">
+            <label class="block font-medium">选择旧 Key 宽限期</label>
+            <div class="grid grid-cols-4 gap-2">
+              <button
+                v-for="opt in [
+                  { h: 0, label: '立即作废' },
+                  { h: 1, label: '1 小时' },
+                  { h: 24, label: '24 小时' },
+                  { h: 72, label: '72 小时' },
+                ]"
+                :key="opt.h"
+                type="button"
+                @click="rotateKeyGraceHours = opt.h"
+                :class="rotateKeyGraceHours === opt.h ? 'og-seg-active' : 'og-btn-ghost'"
+                class="py-1.5 rounded-lg border cursor-pointer font-medium transition"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <div class="flex items-center gap-2 pt-1">
+              <span class="og-muted shrink-0">自定义小时数 (0~720)：</span>
+              <input v-model.number="rotateKeyGraceHours" type="number" min="0" max="720" class="og-input w-24 border rounded-lg px-2.5 py-1 font-mono" />
+            </div>
+          </div>
+
+          <!-- Dual-Key Smooth Timeline vs Immediate Danger Warning -->
+          <div v-if="rotateKeyGraceHours > 0" class="og-surface border rounded-xl p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between text-[11px]">
+              <span class="font-semibold">双 Key 并存切换时间线</span>
+              <span class="font-mono og-muted">旧 Key 预计失效：{{ rotateKeyExpiryPreview }}</span>
+            </div>
+            <div class="grid grid-cols-3 gap-2 text-[11px]">
+              <div class="og-card border rounded-lg p-2 space-y-0.5">
+                <div class="font-semibold" style="color: var(--og-success-text)">1. 立即生效</div>
+                <div class="og-muted">签发新 Key 并立即可用</div>
+              </div>
+              <div class="og-card border rounded-lg p-2 space-y-0.5" style="border-color: var(--og-accent-border)">
+                <div class="font-semibold" style="color: var(--og-accent-text)">2. 宽限 {{ rotateKeyGraceHours }}h</div>
+                <div class="og-muted">新旧双 Key 并存过渡</div>
+              </div>
+              <div class="og-card border rounded-lg p-2 space-y-0.5">
+                <div class="font-semibold" style="color: var(--og-warn-text)">3. 自动吊销</div>
+                <div class="og-muted font-mono">{{ rotateKeyExpiryPreview }}</div>
+              </div>
+            </div>
+          </div>
+          <div v-else role="alert" class="og-badge-danger border rounded-xl p-3.5 space-y-1 leading-relaxed">
+            <div class="font-semibold">⚠ 立即作废旧 Key 警告（0 小时宽限）</div>
+            <div>
+              旧 Key 将在提交后<strong>立即失效</strong>，所有尚未更新配置的生产调用方将立刻收到 <span class="font-mono">401 Unauthorized</span>；除非疑似密钥泄露需紧急止损，建议选择 1~72 小时宽限期。
+            </div>
           </div>
         </div>
-        <div class="flex justify-end gap-2">
-          <button type="button" :disabled="crudSaving" @click="!crudSaving && (rotateKeyModalTarget = null)" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-40">取消</button>
-          <button type="submit" :disabled="crudSaving" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">
-            {{ crudSaving ? '轮换中...' : rotateKeyGraceHours > 0 ? `生成新 Key（旧 Key 宽限 ${rotateKeyGraceHours}h）` : '立即重置 Key' }}
+        <div class="px-5 py-3.5 border-t og-border og-surface flex justify-end gap-2">
+          <button type="button" :disabled="crudSaving" @click="!crudSaving && (rotateKeyModalTarget = null)" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-40">取消</button>
+          <button
+            type="submit"
+            :disabled="crudSaving"
+            :class="rotateKeyGraceHours === 0 ? 'og-btn-danger' : 'og-btn-primary'"
+            class="px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+          >
+            {{ crudSaving ? '轮换中...' : rotateKeyGraceHours > 0 ? `生成新 Key（旧 Key 宽限 ${rotateKeyGraceHours}h）` : '确认立即作废旧 Key' }}
           </button>
         </div>
       </form>
@@ -18069,35 +19679,66 @@ onUnmounted(() => {
     </div>
     </Transition>
 
-    <!-- ==================== MODAL: ONE-TIME APP KEY REVEAL ==================== -->
+    <!-- ==================== MODAL: ONE-TIME APP KEY VAULT (R4-UI-10) ==================== -->
     <Transition name="og-modal">
       <div v-if="oneTimeSecretModal" role="dialog" aria-modal="true" aria-label="保存一次性应用 App Key" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-        <div class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
-          <div class="flex items-center justify-between">
-            <h3 class="font-semibold text-sm">请保存应用 App Key</h3>
-            <span class="og-badge-warn px-2 py-0.5 rounded">仅展示一次</span>
+        <div class="og-card og-modal-panel border rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl">
+          <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <div
+                :class="oneTimeKeyCopied ? 'og-badge-success' : 'og-badge-warn'"
+                class="w-9 h-9 rounded-full flex items-center justify-center shrink-0"
+              >
+                <svg v-if="oneTimeKeyCopied" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12" /></svg>
+                <svg v-else class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              </div>
+              <div class="min-w-0">
+                <h3 class="font-semibold text-sm">请妥善保存一次性 App Key</h3>
+                <div class="og-muted truncate mt-0.5">应用：{{ oneTimeSecretModal.appName }}</div>
+              </div>
+            </div>
+            <span class="og-badge-warn px-2.5 py-0.5 rounded-full font-medium shrink-0">仅展示一次</span>
           </div>
-          <div class="space-y-2">
-            <div class="og-muted">应用：{{ oneTimeSecretModal.appName }}</div>
-            <div class="og-code border rounded-lg p-3 font-mono text-sm break-all select-all">
-              {{ oneTimeSecretModal.plainKey }}
+
+          <div class="p-5 space-y-3.5">
+            <div class="og-code-frame">
+              <div class="og-code-frame-bar">
+                <span class="font-mono text-[11px] og-muted">OPENAI_API_KEY</span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    @click="oneTimeKeyMasked = !oneTimeKeyMasked"
+                    class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                  >
+                    {{ oneTimeKeyMasked ? '显示明文' : '脱敏遮罩' }}
+                  </button>
+                  <button
+                    type="button"
+                    @click="copyOneTimeKeyEnv"
+                    class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] font-mono cursor-pointer"
+                    title="复制为 OPENAI_API_KEY=... 环境变量格式"
+                  >
+                    复制 .env
+                  </button>
+                </div>
+              </div>
+              <div class="og-code p-3.5 font-mono text-sm break-all select-all leading-relaxed">
+                {{ oneTimeKeyMasked ? maskPlainSecret(oneTimeSecretModal.plainKey) : oneTimeSecretModal.plainKey }}
+              </div>
             </div>
-            <div v-if="!oneTimeKeyCopied" class="og-badge-warn rounded-lg px-3 py-2 text-[11px]">
-              请先点击「复制 Key」妥善保存，关闭弹窗后系统将不再展示明文密钥。
+
+            <div v-if="!oneTimeKeyCopied" class="og-badge-warn rounded-xl px-3.5 py-2.5 text-[11px] leading-relaxed">
+              出于安全合规要求，系统仅存储密钥哈希。请先点击下方「复制 App Key」保存到凭据库，关闭弹窗后将无法再次查看明文。
             </div>
-            <div v-else class="og-badge-success rounded-lg px-3 py-2 text-[11px]">
-              ✓ 已复制到剪贴板，可安全关闭或前往查看 SDK 接入代码。
+            <div v-else class="og-badge-success rounded-xl px-3.5 py-2.5 text-[11px] leading-relaxed">
+              ✓ 已复制到剪贴板，现在可以安全关闭弹窗，或直接打开 SDK 快速接入指引。
             </div>
           </div>
-          <div class="flex items-center justify-between gap-2">
+
+          <div class="px-5 py-3.5 border-t og-border og-surface flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              @click="
-                const snap = oneTimeSecretModal;
-                oneTimeSecretModal = null;
-                oneTimeKeyCopied = false;
-                if (snap) openSdkGuide({ name: snap.appName, plain_key: snap.plainKey });
-              "
+              @click="openSdkGuideFromOneTimeSecret"
               class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer"
             >
               查看接入代码 →
@@ -18106,17 +19747,18 @@ onUnmounted(() => {
               <button
                 type="button"
                 @click="copyOneTimeKey"
-                :class="oneTimeKeyCopied ? 'og-badge-success' : 'og-badge-accent'"
-                class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+                :class="oneTimeKeyCopied ? 'og-badge-success' : 'og-btn-primary'"
+                class="px-4 py-1.5 rounded-lg font-medium cursor-pointer"
               >
-                {{ oneTimeKeyCopied ? '✓ 已复制' : '复制 Key' }}
+                {{ oneTimeKeyCopied ? '✓ 已复制 App Key' : '复制 App Key' }}
               </button>
               <button
                 type="button"
                 @click="closeOneTimeSecretModal"
-                class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer"
+                :class="oneTimeKeyCopied ? 'og-btn-primary' : 'og-btn-ghost border'"
+                class="px-4 py-1.5 rounded-lg font-medium cursor-pointer"
               >
-                我已保存
+                完成并关闭
               </button>
             </div>
           </div>
@@ -18149,7 +19791,10 @@ onUnmounted(() => {
         :models="modelsSummary"
         :apps="keys"
         :plugin-title="pluginTitleByName"
+        :can-read-plugins="can('plugins:read')"
         @close="showDryRunModal = false"
+        @open-plugin="onOpenPluginFromDryRun"
+        @copy="copyTextWithToast"
       />
     </Transition>
 

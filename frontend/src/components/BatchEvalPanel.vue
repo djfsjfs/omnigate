@@ -12,6 +12,7 @@ const emit = defineEmits<{
   (e: 'toast', msg: string, tone?: 'success' | 'error' | 'warn' | 'info'): void
   (e: 'copy', text: string, label: string): void
   (e: 'completed'): void
+  (e: 'debug-case', payload: { model: string; prompt: string; systemPrompt: string; appId: number | null }): void
 }>()
 
 interface EvalCase {
@@ -27,6 +28,46 @@ interface EvalCellResult {
   totalMs: number
   costCny: number
   errorText: string
+}
+
+interface SavedEvalSet {
+  name: string
+  rawCasesText: string
+  systemPrompt: string
+  evalTemperature: string
+  updatedAt?: string
+}
+
+const SAVED_SETS_STORAGE_KEY = 'omnigate_saved_eval_sets_v1'
+const MAX_SAVED_SETS = 15
+
+function loadSavedSetsFromStorage(): SavedEvalSet[] {
+  try {
+    const raw = localStorage.getItem(SAVED_SETS_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is SavedEvalSet => Boolean(item && typeof item.name === 'string' && typeof item.rawCasesText === 'string'))
+      .slice(0, MAX_SAVED_SETS)
+      .map((item) => ({
+        name: item.name,
+        rawCasesText: item.rawCasesText,
+        systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt : '',
+        evalTemperature: typeof item.evalTemperature === 'string' ? item.evalTemperature : '',
+        updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : undefined,
+      }))
+  } catch {
+    return []
+  }
+}
+
+function persistSavedSets(list: SavedEvalSet[]) {
+  try {
+    localStorage.setItem(SAVED_SETS_STORAGE_KEY, JSON.stringify(list.slice(0, MAX_SAVED_SETS)))
+  } catch {
+    emit('toast', '本地存储空间不足，无法保存用例集', 'warn')
+  }
 }
 
 const appId = ref<number>(props.defaultAppId || props.apps[0]?.id || 0)
@@ -66,7 +107,12 @@ const rawCasesText = ref(
 const systemPrompt = ref('')
 const evalTemperature = ref<string>('')
 const showAdvancedParams = ref(false)
+const showSavedSetsPanel = ref(false)
+const savedSets = ref<SavedEvalSet[]>(loadSavedSetsFromStorage())
+const newSetName = ref('')
+
 const resultFilter = ref<'all' | 'issues' | 'disagree'>('all')
+const resultSort = ref<'default' | 'failures_desc' | 'latency_desc' | 'cost_desc'>('default')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const running = ref(false)
@@ -79,6 +125,54 @@ const executedModels = ref<string[]>([])
 const copiedCellKey = ref('')
 let copiedCellTimer: ReturnType<typeof setTimeout> | null = null
 let evalAbortController: AbortController | null = null
+
+function saveCurrentEvalSet() {
+  const name = newSetName.value.trim()
+  if (!name) {
+    emit('toast', '请填写要保存的用例集名称', 'warn')
+    return
+  }
+  if (!rawCasesText.value.trim()) {
+    emit('toast', '当前测试集为空，无法保存', 'warn')
+    return
+  }
+  const next: SavedEvalSet[] = savedSets.value.filter((s) => s.name !== name)
+  if (next.length >= MAX_SAVED_SETS) {
+    emit('toast', `最多保存 ${MAX_SAVED_SETS} 个自定义用例集，请先删除旧条目`, 'warn')
+    return
+  }
+  next.unshift({
+    name,
+    rawCasesText: rawCasesText.value,
+    systemPrompt: systemPrompt.value,
+    evalTemperature: evalTemperature.value,
+    updatedAt: new Date().toISOString(),
+  })
+  savedSets.value = next
+  persistSavedSets(next)
+  newSetName.value = ''
+  emit('toast', `已保存用例集「${name}」`, 'success')
+}
+
+function loadSavedEvalSet(item: SavedEvalSet) {
+  if (running.value) return
+  clearEvalResults()
+  rawCasesText.value = item.rawCasesText
+  systemPrompt.value = item.systemPrompt
+  evalTemperature.value = item.evalTemperature
+  if (item.systemPrompt.trim() || item.evalTemperature.trim()) {
+    showAdvancedParams.value = true
+  }
+  showSavedSetsPanel.value = false
+  emit('toast', `已加载用例集「${item.name}」`, 'info')
+}
+
+function deleteSavedEvalSet(name: string) {
+  const next = savedSets.value.filter((s) => s.name !== name)
+  savedSets.value = next
+  persistSavedSets(next)
+  emit('toast', `已删除用例集「${name}」`, 'info')
+}
 
 function copyCellContent(key: string, text: string) {
   emit('copy', text, '评测回复内容')
@@ -98,10 +192,20 @@ function clearEvalResults() {
   totalRuns.value = 0
   expandedCells.value = {}
   resultFilter.value = 'all'
+  resultSort.value = 'default'
 }
 
 function toggleCellExpand(key: string) {
   expandedCells.value = { ...expandedCells.value, [key]: !expandedCells.value[key] }
+}
+
+function emitDebugCase(model: string, prompt: string) {
+  emit('debug-case', {
+    model,
+    prompt,
+    systemPrompt: systemPrompt.value.trim(),
+    appId: appId.value || null,
+  })
 }
 
 function describeAssertion(expr: string): { kind: string; badgeClass: string; label: string } {
@@ -123,7 +227,6 @@ function evaluateSingleClause(
   const clause = rawClause.trim()
   if (!clause) return { pass: res.ok, reason: res.ok ? '' : `${res.error_code || res.status_code}: ${res.error_message || '调用失败'}` }
 
-  // Expect gateway block (@block)
   if (clause.toLowerCase() === '@block') {
     const blocked = !res.ok && (res.status_code === 400 || res.status_code === 403 || res.status_code === 429)
     return {
@@ -141,7 +244,6 @@ function evaluateSingleClause(
 
   const text = res.content || ''
 
-  // JSON validity check
   if (clause.toLowerCase() === 'json') {
     const trimmed = text.trim()
     const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
@@ -154,7 +256,6 @@ function evaluateSingleClause(
     }
   }
 
-  // Forbidden substring (!keyword)
   if (clause.startsWith('!')) {
     const forbidden = clause.slice(1).trim()
     if (!forbidden) return { pass: true, reason: '' }
@@ -165,7 +266,6 @@ function evaluateSingleClause(
     }
   }
 
-  // Regex assertion (re:/pattern/flags or /pattern/flags)
   if (clause.startsWith('re:/') || (clause.startsWith('/') && clause.lastIndexOf('/') > 0)) {
     const body = clause.startsWith('re:') ? clause.slice(3) : clause
     const lastSlash = body.lastIndexOf('/')
@@ -182,7 +282,6 @@ function evaluateSingleClause(
     }
   }
 
-  // Default case-insensitive contains
   const ok = text.toLowerCase().includes(clause.toLowerCase())
   return { pass: ok, reason: ok ? '' : `未命中期望关键词「${clause}」` }
 }
@@ -310,6 +409,13 @@ function parseCsvLine(line: string): string[] {
   return out
 }
 
+function formatImportedObjLine(obj: Record<string, unknown>): string | null {
+  const p = String(obj.prompt ?? obj.input ?? obj.question ?? '').replace(/\r?\n/g, ' ').trim()
+  if (!p) return null
+  const exp = String(obj.expected ?? obj.assertion ?? obj.target ?? '').replace(/\r?\n/g, ' ').trim()
+  return exp ? `${p} || ${exp}` : p
+}
+
 async function handleCasesFileSelected(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
@@ -317,16 +423,71 @@ async function handleCasesFileSelected(e: Event) {
   if (!file) return
   try {
     const text = (await file.text()).replace(/^\ufeff/, '')
+    const lowerName = file.name.toLowerCase()
     const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     if (!rawLines.length) {
       emit('toast', '导入文件为空', 'warn')
       return
     }
-    if (file.name.toLowerCase().endsWith('.csv')) {
+    if (lowerName.endsWith('.jsonl')) {
+      const converted: string[] = []
+      let invalidLines = 0
+      for (const line of rawLines) {
+        try {
+          const obj = JSON.parse(line)
+          if (typeof obj === 'string') {
+            if (obj.trim()) converted.push(obj.trim())
+          } else if (obj && typeof obj === 'object') {
+            const formatted = formatImportedObjLine(obj as Record<string, unknown>)
+            if (formatted) converted.push(formatted)
+          }
+        } catch {
+          invalidLines++
+        }
+      }
+      if (!converted.length) {
+        emit('toast', 'JSONL 中未解析到包含 prompt/input/question 的有效用例', 'warn')
+        return
+      }
+      rawCasesText.value = converted.join('\n')
+      emit(
+        'toast',
+        invalidLines > 0
+          ? `已从 JSONL 导入 ${converted.length} 条用例（跳过 ${invalidLines} 条无效行）`
+          : `已从 JSONL 导入 ${converted.length} 条测试用例`,
+        'success'
+      )
+    } else if (lowerName.endsWith('.json')) {
+      const parsed = JSON.parse(text)
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).cases)
+          ? ((parsed as Record<string, unknown>).cases as unknown[])
+          : null
+      if (!arr) {
+        emit('toast', 'JSON 文件需为用例数组或包含 cases 数组字段', 'warn')
+        return
+      }
+      const converted: string[] = []
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim()) {
+          converted.push(item.trim())
+        } else if (item && typeof item === 'object') {
+          const formatted = formatImportedObjLine(item as Record<string, unknown>)
+          if (formatted) converted.push(formatted)
+        }
+      }
+      if (!converted.length) {
+        emit('toast', 'JSON 中未解析到有效测试用例', 'warn')
+        return
+      }
+      rawCasesText.value = converted.join('\n')
+      emit('toast', `已从 JSON 导入 ${converted.length} 条测试用例`, 'success')
+    } else if (lowerName.endsWith('.csv')) {
       const converted: string[] = []
       rawLines.forEach((line, idx) => {
         const cols = parseCsvLine(line)
-        if (idx === 0 && /^(prompt|question|用例|问题)$/i.test(cols[0] || '')) return
+        if (idx === 0 && /^(prompt|question|input|用例|问题)$/i.test(cols[0] || '')) return
         if (!cols[0]) return
         converted.push(cols[1] ? `${cols[0]} || ${cols[1]}` : cols[0])
       })
@@ -345,6 +506,18 @@ function cellKey(caseId: number, model: string): string {
   return `${caseId}::${model}`
 }
 
+function getCell(caseId: number, model: string): EvalCellResult | undefined {
+  return results.value[cellKey(caseId, model)]
+}
+
+function cellBorderColor(status: EvalCellResult['status']): string {
+  if (status === 'pass') return 'var(--og-success-text)'
+  if (status === 'fail') return 'var(--og-warn-text)'
+  if (status === 'error') return 'var(--og-danger-text)'
+  if (status === 'running') return 'var(--og-accent)'
+  return 'var(--og-border-strong)'
+}
+
 const displayCases = computed<EvalCase[]>(() =>
   executedCases.value.length ? executedCases.value : parsedCases.value
 )
@@ -353,21 +526,43 @@ const displayModels = computed<string[]>(() =>
 )
 
 const filteredDisplayCases = computed<EvalCase[]>(() => {
-  if (resultFilter.value === 'all' || !Object.keys(results.value).length) return displayCases.value
-  return displayCases.value.filter((c) => {
+  let list = displayCases.value
+  if (resultFilter.value !== 'all' && Object.keys(results.value).length) {
+    list = list.filter((c) => {
+      const cells = displayModels.value
+        .map((m) => results.value[cellKey(c.id, m)])
+        .filter((r): r is EvalCellResult => Boolean(r))
+      if (!cells.length) return false
+      if (resultFilter.value === 'issues') {
+        return cells.some((r) => r.status === 'fail' || r.status === 'error')
+      }
+      if (resultFilter.value === 'disagree') {
+        const states = new Set(cells.filter((r) => r.status !== 'idle' && r.status !== 'running').map((r) => r.status))
+        return states.size > 1
+      }
+      return true
+    })
+  }
+
+  if (resultSort.value === 'default' || !Object.keys(results.value).length) return list
+
+  const scoreCase = (c: EvalCase): number => {
     const cells = displayModels.value
       .map((m) => results.value[cellKey(c.id, m)])
       .filter((r): r is EvalCellResult => Boolean(r))
-    if (!cells.length) return false
-    if (resultFilter.value === 'issues') {
-      return cells.some((r) => r.status === 'fail' || r.status === 'error')
+    if (resultSort.value === 'failures_desc') {
+      return cells.filter((r) => r.status === 'fail' || r.status === 'error').length
     }
-    if (resultFilter.value === 'disagree') {
-      const states = new Set(cells.filter((r) => r.status !== 'idle' && r.status !== 'running').map((r) => r.status))
-      return states.size > 1
+    if (resultSort.value === 'latency_desc') {
+      return cells.reduce((sum, r) => sum + (r.totalMs || 0), 0)
     }
-    return true
-  })
+    if (resultSort.value === 'cost_desc') {
+      return cells.reduce((sum, r) => sum + (r.costCny || 0), 0)
+    }
+    return 0
+  }
+
+  return [...list].sort((a, b) => scoreCase(b) - scoreCase(a) || a.id - b.id)
 })
 
 const modelSummaries = computed(() => {
@@ -400,6 +595,24 @@ const modelSummaries = computed(() => {
       totalCost: costSum,
     }
   })
+})
+
+const bestModelMetrics = computed(() => {
+  if (displayModels.value.length < 2) return null
+  const completed = modelSummaries.value.filter((s) => s.done > 0)
+  if (completed.length < 2) return null
+
+  const maxPassRate = Math.max(...completed.map((s) => s.passRate))
+  const ttftCandidates = completed.filter((s) => s.avgTtft > 0)
+  const minTtft = ttftCandidates.length ? Math.min(...ttftCandidates.map((s) => s.avgTtft)) : null
+  const hasPositiveCost = completed.some((s) => s.totalCost > 0)
+  const minCost = hasPositiveCost ? Math.min(...completed.map((s) => s.totalCost)) : null
+
+  return {
+    maxPassRate: maxPassRate > 0 ? maxPassRate : null,
+    minTtft,
+    minCost,
+  }
 })
 
 const failedJobCount = computed(() =>
@@ -620,6 +833,34 @@ function exportEvalCsv() {
   triggerBlobDownload(blob, `omnigate_eval_${new Date().toISOString().slice(0, 10)}.csv`)
   emit('toast', '已导出批量评测报告 CSV', 'success')
 }
+
+function exportEvalJsonl() {
+  const lines: string[] = []
+  for (const c of displayCases.value) {
+    for (const model of displayModels.value) {
+      const r = results.value[cellKey(c.id, model)]
+      lines.push(
+        JSON.stringify({
+          case_id: c.id,
+          prompt: c.prompt,
+          expected: c.expected,
+          system_prompt: systemPrompt.value.trim(),
+          temperature: evalTemperature.value.trim() === '' ? null : Number(evalTemperature.value),
+          model,
+          status: r ? r.status : 'idle',
+          ttft_ms: r?.ttftMs || 0,
+          total_ms: r?.totalMs || 0,
+          cost_cny: Number((r?.costCny || 0).toFixed(6)),
+          content: r?.content || '',
+          error: r?.errorText || '',
+        })
+      )
+    }
+  }
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'application/x-ndjson;charset=utf-8' })
+  triggerBlobDownload(blob, `omnigate_eval_${new Date().toISOString().slice(0, 10)}.jsonl`)
+  emit('toast', `已导出 ${lines.length} 条结构化评测结果 JSONL`, 'success')
+}
 </script>
 
 <template>
@@ -627,49 +868,78 @@ function exportEvalCsv() {
     <input
       ref="fileInputRef"
       type="file"
-      accept=".txt,.csv"
+      accept=".txt,.csv,.jsonl,.json"
       class="hidden"
       @change="handleCasesFileSelected"
     />
+
+    <!-- 2-Tier Control Bar & Test Set Editor -->
     <div class="og-card border rounded-xl p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2 flex-wrap">
-          <span class="og-muted">调用应用：</span>
-          <select v-model.number="appId" :disabled="running" class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer disabled:opacity-50">
+      <!-- Row 1: App select + Bounded Model Picker -->
+      <div class="flex flex-col lg:flex-row lg:items-start gap-3">
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="og-muted shrink-0">调用应用：</span>
+          <select v-model.number="appId" :disabled="running" class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer disabled:opacity-50 max-w-[230px]">
             <option v-if="!apps.length" :value="0">暂无可用应用</option>
             <option v-for="k in apps" :key="k.id" :value="k.id">{{ k.name }} ({{ k.key_masked }})</option>
           </select>
-          <span class="og-muted ml-2">对比模型（最多 3 个）：</span>
+        </div>
+
+        <div class="flex-1 min-w-0 space-y-1.5">
+          <div class="flex items-center gap-2">
+            <span class="og-muted">对比模型：</span>
+            <span class="og-badge-accent px-2 py-0.5 rounded-full font-mono text-[10px] og-tabular">
+              已选 {{ selectedModels.length }}/3
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+            <button
+              v-for="m in models"
+              :key="m.model"
+              type="button"
+              :disabled="running"
+              @click="toggleModel(m.model)"
+              :class="selectedModels.includes(m.model) ? 'og-seg-active' : 'og-btn-ghost'"
+              class="px-2.5 py-1 rounded-lg border font-mono cursor-pointer transition disabled:opacity-50"
+            >
+              {{ m.model }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 2: Dataset Actions (left) & Result / Run Actions (right) -->
+      <div class="pt-2.5 border-t og-border flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <button type="button" :disabled="running" @click="loadTemplate('core')" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
+            基础集
+          </button>
+          <button type="button" :disabled="running" @click="loadTemplate('safety')" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
+            合规集
+          </button>
+          <button type="button" :disabled="running" @click="triggerFileImport" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
+            导入 .txt/.csv/.jsonl/.json
+          </button>
           <button
-            v-for="m in models"
-            :key="m.model"
             type="button"
             :disabled="running"
-            @click="toggleModel(m.model)"
-            :class="selectedModels.includes(m.model) ? 'og-seg-active' : 'og-btn-ghost'"
-            class="px-2.5 py-1 rounded-lg border font-mono cursor-pointer transition disabled:opacity-50"
+            @click="showSavedSetsPanel = !showSavedSetsPanel"
+            :class="showSavedSetsPanel ? 'og-seg-active' : 'og-btn-ghost'"
+            class="px-2.5 py-1.5 rounded-lg border cursor-pointer transition disabled:opacity-50 inline-flex items-center gap-1"
           >
-            {{ m.model }}
+            <span>我的用例集</span>
+            <span class="font-mono text-[10px] og-tabular opacity-85">({{ savedSets.length }})</span>
           </button>
         </div>
 
-        <div class="flex items-center gap-2 flex-wrap">
-          <button type="button" :disabled="running" @click="loadTemplate('core')" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
-            基础评测集
-          </button>
-          <button type="button" :disabled="running" @click="loadTemplate('safety')" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
-            合规/脱敏集
-          </button>
-          <button type="button" :disabled="running" @click="triggerFileImport" class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">
-            导入 .txt/.csv
-          </button>
+        <div class="flex items-center gap-1.5 flex-wrap">
           <button
             v-if="Object.keys(results).length > 0 && !running"
             type="button"
             @click="clearEvalResults"
             class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
           >
-            清空结果
+            清空
           </button>
           <button
             v-if="failedJobCount > 0 && !running"
@@ -686,6 +956,14 @@ function exportEvalCsv() {
             class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
           >
             导出 CSV
+          </button>
+          <button
+            v-if="Object.keys(results).length > 0 && !running"
+            type="button"
+            @click="exportEvalJsonl"
+            class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
+          >
+            导出 JSONL
           </button>
           <button
             v-if="running"
@@ -706,7 +984,63 @@ function exportEvalCsv() {
         </div>
       </div>
 
-      <!-- Collapsible System Prompt & Temperature Bar (UE-10) -->
+      <!-- Saved Eval Sets Drawer/Panel (localStorage omnigate_saved_eval_sets_v1) -->
+      <div v-if="showSavedSetsPanel" class="og-surface border rounded-xl p-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-semibold flex items-center gap-2">
+            <span>本地已保存用例集</span>
+            <span class="og-muted font-mono text-[10px] og-tabular">{{ savedSets.length }} / {{ MAX_SAVED_SETS }}</span>
+          </div>
+          <div class="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end">
+            <input
+              v-model="newSetName"
+              type="text"
+              maxlength="40"
+              placeholder="输入名称保存当前测试集与参数..."
+              @keydown.enter.prevent="saveCurrentEvalSet"
+              class="og-input border rounded-lg px-2.5 py-1 text-[11px] w-full sm:w-56"
+            />
+            <button
+              type="button"
+              @click="saveCurrentEvalSet"
+              :disabled="!newSetName.trim() || !rawCasesText.trim()"
+              class="og-btn-primary px-2.5 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-45 shrink-0"
+            >
+              保存当前集
+            </button>
+          </div>
+        </div>
+        <div v-if="!savedSets.length" class="og-muted text-[11px] py-1">
+          暂无自定义用例集。填写上方名称即可保存当前测试集、System Prompt 与 Temperature 供下次一键复用。
+        </div>
+        <div v-else class="flex flex-wrap gap-1.5">
+          <div
+            v-for="item in savedSets"
+            :key="item.name"
+            class="og-card border rounded-lg inline-flex items-center overflow-hidden"
+          >
+            <button
+              type="button"
+              @click="loadSavedEvalSet(item)"
+              class="px-2.5 py-1 hover:underline cursor-pointer font-medium"
+              :title="`点击加载：${item.name}`"
+            >
+              {{ item.name }}
+            </button>
+            <button
+              type="button"
+              @click="deleteSavedEvalSet(item.name)"
+              :aria-label="`删除用例集 ${item.name}`"
+              title="删除此用例集"
+              class="px-1.5 py-1 border-l og-border og-muted hover:text-rose-500 cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible System Prompt & Temperature Bar -->
       <div class="og-surface border rounded-xl overflow-hidden">
         <button
           type="button"
@@ -793,23 +1127,69 @@ function exportEvalCsv() {
       </div>
     </div>
 
-    <!-- Summary Cards (up to 3 models!) -->
+    <!-- Winner Summary Cards -->
     <div v-if="Object.keys(results).length > 0" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-      <div v-for="s in modelSummaries" :key="s.model" class="og-card border rounded-xl p-4 flex items-center justify-between gap-3">
-        <div class="min-w-0">
-          <div class="font-mono font-semibold text-sm truncate" style="color: var(--og-accent-text)">{{ s.model }}</div>
-          <div class="og-muted mt-1 og-tabular">通过 {{ s.pass }} / {{ s.done }} 条 · 平均首字 {{ s.avgTtft }}ms / 总 {{ s.avgTotalMs }}ms</div>
-        </div>
-        <div class="text-right shrink-0">
-          <div class="text-xl font-bold font-mono og-tabular" :style="s.passRate >= 80 ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'">
+      <div v-for="s in modelSummaries" :key="s.model" class="og-card border rounded-xl p-4 space-y-2.5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="font-mono font-semibold text-sm truncate" style="color: var(--og-accent-text)">{{ s.model }}</div>
+            <div v-if="bestModelMetrics" class="flex flex-wrap items-center gap-1">
+              <span
+                v-if="bestModelMetrics.maxPassRate !== null && s.done > 0 && s.passRate === bestModelMetrics.maxPassRate"
+                class="og-badge-success px-1.5 py-0.5 rounded text-[10px] font-medium"
+              >
+                ★ 最高通过
+              </span>
+              <span
+                v-if="bestModelMetrics.minTtft !== null && s.avgTtft > 0 && s.avgTtft === bestModelMetrics.minTtft"
+                class="og-badge-info px-1.5 py-0.5 rounded text-[10px] font-medium"
+              >
+                ⚡ 最快首字
+              </span>
+              <span
+                v-if="bestModelMetrics.minCost !== null && s.done > 0 && s.totalCost === bestModelMetrics.minCost"
+                class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] font-medium"
+              >
+                ¥ 最低成本
+              </span>
+            </div>
+          </div>
+          <div
+            class="text-xl font-bold font-mono og-tabular shrink-0"
+            :style="s.passRate >= 80 ? 'color: var(--og-success-text)' : s.passRate >= 50 ? 'color: var(--og-warn-text)' : 'color: var(--og-danger-text)'"
+          >
             {{ s.passRate }}%
           </div>
-          <div class="og-muted font-mono og-tabular">总费 ¥{{ s.totalCost.toFixed(6) }}</div>
+        </div>
+
+        <!-- Pass-rate h-1.5 progress bar -->
+        <div class="og-surface w-full h-1.5 rounded-full overflow-hidden">
+          <div
+            class="h-full rounded-full transition-all duration-300"
+            :class="s.passRate >= 80 ? 'bg-emerald-500' : s.passRate >= 50 ? 'bg-amber-500' : 'bg-rose-500'"
+            :style="{ width: `${s.passRate}%` }"
+          />
+        </div>
+
+        <!-- 3-col og-tabular stats strip -->
+        <div class="grid grid-cols-3 gap-2 pt-1 border-t og-border text-[11px] og-tabular">
+          <div>
+            <div class="og-muted text-[10px]">通过 / 完成</div>
+            <div class="font-mono font-semibold mt-0.5">{{ s.pass }} / {{ s.done }}</div>
+          </div>
+          <div>
+            <div class="og-muted text-[10px]">首字 / 总耗时</div>
+            <div class="font-mono font-semibold mt-0.5">{{ s.avgTtft }}/{{ s.avgTotalMs }}ms</div>
+          </div>
+          <div class="text-right">
+            <div class="og-muted text-[10px]">累计费用</div>
+            <div class="font-mono font-semibold mt-0.5">¥{{ s.totalCost.toFixed(6) }}</div>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- Case-by-case Comparison Table with Result Status Filter (UE-10) -->
+    <!-- Sticky Comparison Matrix with Filtering, Sorting & Debug Jump -->
     <div v-if="Object.keys(results).length" class="og-card border rounded-xl overflow-hidden">
       <div class="px-4 py-2.5 og-surface border-b og-border flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1 p-0.5 rounded-lg og-card border">
@@ -839,15 +1219,36 @@ function exportEvalCsv() {
             仅模型分歧
           </button>
         </div>
-        <span class="og-muted text-[11px] font-mono og-tabular">显示 {{ filteredDisplayCases.length }} / {{ displayCases.length }} 条</span>
+
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <div class="flex items-center gap-1.5">
+            <span class="og-muted text-[11px]">排序：</span>
+            <select v-model="resultSort" class="og-input border rounded-lg px-2 py-1 text-[11px] cursor-pointer">
+              <option value="default">默认用例序</option>
+              <option value="failures_desc">失败数降序</option>
+              <option value="latency_desc">总耗时降序</option>
+              <option value="cost_desc">总费用降序</option>
+            </select>
+          </div>
+          <span class="og-muted text-[11px] font-mono og-tabular">
+            显示 {{ filteredDisplayCases.length }} / {{ displayCases.length }} 条
+          </span>
+        </div>
       </div>
-      <div class="overflow-x-auto">
-        <table class="w-full text-left">
+
+      <div class="max-h-[580px] overflow-auto">
+        <table class="og-table-sticky w-full text-left border-collapse">
           <thead class="og-surface og-muted border-b og-border">
             <tr>
-              <th class="px-4 py-2.5 font-medium w-10">#</th>
-              <th class="px-4 py-2.5 font-medium w-1/4">测试用例 & 断言</th>
-              <th v-for="m in displayModels" :key="m" class="px-4 py-2.5 font-medium font-mono min-w-[240px]">{{ m }}</th>
+              <th class="px-3.5 py-2.5 font-medium w-10">#</th>
+              <th class="px-3.5 py-2.5 font-medium w-1/4 min-w-[220px] border-l og-border">测试用例 & 断言</th>
+              <th
+                v-for="m in displayModels"
+                :key="m"
+                class="px-3.5 py-2.5 font-medium font-mono min-w-[260px] border-l og-border"
+              >
+                {{ m }}
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y og-border">
@@ -857,8 +1258,8 @@ function exportEvalCsv() {
               </td>
             </tr>
             <tr v-for="c in filteredDisplayCases" :key="c.id" class="align-top">
-              <td class="px-4 py-3 font-mono og-muted">{{ c.id }}</td>
-              <td class="px-4 py-3 space-y-1.5">
+              <td class="px-3.5 py-3 font-mono og-muted og-tabular">{{ c.id }}</td>
+              <td class="px-3.5 py-3 space-y-1.5 border-l og-border">
                 <div class="font-medium leading-relaxed">{{ c.prompt }}</div>
                 <div
                   v-if="c.expected"
@@ -868,68 +1269,99 @@ function exportEvalCsv() {
                   {{ describeAssertion(c.expected).label }}
                 </div>
               </td>
-              <td v-for="m in displayModels" :key="m" class="px-4 py-3 space-y-1.5 min-w-[240px]">
-                <template v-if="results[cellKey(c.id, m)]">
-                  <div class="flex items-center justify-between gap-2">
+              <td
+                v-for="m in displayModels"
+                :key="m"
+                class="px-3 py-3 min-w-[260px] border-l og-border"
+              >
+                <div
+                  v-if="getCell(c.id, m)"
+                  class="og-surface border border-l-[3px] rounded-xl p-2.5 space-y-2"
+                  :style="{ borderLeftColor: cellBorderColor(getCell(c.id, m)!.status) }"
+                >
+                  <div class="flex items-center justify-between gap-1.5 flex-wrap">
                     <span
                       :class="
-                        results[cellKey(c.id, m)].status === 'pass'
+                        getCell(c.id, m)!.status === 'pass'
                           ? 'og-badge-success'
-                          : results[cellKey(c.id, m)].status === 'running'
-                            ? 'og-surface og-muted border'
-                            : results[cellKey(c.id, m)].status === 'fail'
+                          : getCell(c.id, m)!.status === 'running'
+                            ? 'og-badge-accent'
+                            : getCell(c.id, m)!.status === 'fail'
                               ? 'og-badge-warn'
                               : 'og-badge-danger'
                       "
-                      class="px-2 py-0.5 rounded font-mono"
+                      class="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold"
                     >
                       {{
-                        results[cellKey(c.id, m)].status === 'pass'
+                        getCell(c.id, m)!.status === 'pass'
                           ? 'PASS'
-                          : results[cellKey(c.id, m)].status === 'running'
+                          : getCell(c.id, m)!.status === 'running'
                             ? '执行中...'
-                            : results[cellKey(c.id, m)].status === 'fail'
+                            : getCell(c.id, m)!.status === 'fail'
                               ? '未命中断言'
                               : '报错'
                       }}
                     </span>
-                    <div class="flex items-center gap-1.5">
-                      <span class="og-muted font-mono text-[11px] og-tabular">
-                        {{ results[cellKey(c.id, m)].ttftMs }}/{{ results[cellKey(c.id, m)].totalMs }}ms · ¥{{ results[cellKey(c.id, m)].costCny.toFixed(6) }}
+                    <div class="flex items-center gap-1">
+                      <span
+                        v-if="getCell(c.id, m)!.status !== 'running'"
+                        class="og-muted font-mono text-[10px] og-tabular"
+                      >
+                        {{ getCell(c.id, m)!.ttftMs }}/{{ getCell(c.id, m)!.totalMs }}ms · ¥{{ getCell(c.id, m)!.costCny.toFixed(6) }}
                       </span>
                       <button
-                        v-if="results[cellKey(c.id, m)].content"
+                        v-if="getCell(c.id, m)!.content"
                         type="button"
-                        @click="copyCellContent(cellKey(c.id, m), results[cellKey(c.id, m)].content)"
+                        @click="copyCellContent(cellKey(c.id, m), getCell(c.id, m)!.content)"
                         class="og-btn-ghost border px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
                       >
                         {{ copiedCellKey === cellKey(c.id, m) ? '✓' : '复制' }}
                       </button>
+                      <button
+                        type="button"
+                        @click="emitDebugCase(m, c.prompt)"
+                        title="带入此模型与 Prompt 到在线调试工作台"
+                        class="og-btn-ghost border px-1.5 py-0.5 rounded text-[10px] cursor-pointer"
+                        style="color: var(--og-accent-text)"
+                      >
+                        调试
+                      </button>
                     </div>
                   </div>
-                  <div
-                    v-if="results[cellKey(c.id, m)].errorText"
-                    class="og-badge-danger px-2 py-1 rounded text-[11px]"
-                  >
-                    {{ results[cellKey(c.id, m)].errorText }}
+
+                  <!-- 3-line skeleton shimmer for running cells -->
+                  <div v-if="getCell(c.id, m)!.status === 'running'" class="space-y-1.5 py-1">
+                    <div class="og-skeleton h-2.5 w-full rounded" />
+                    <div class="og-skeleton h-2.5 w-5/6 rounded" />
+                    <div class="og-skeleton h-2.5 w-2/3 rounded" />
                   </div>
-                  <div v-if="results[cellKey(c.id, m)].content" class="space-y-1">
+
+                  <template v-else>
                     <div
-                      class="og-muted leading-relaxed whitespace-pre-wrap"
-                      :class="expandedCells[cellKey(c.id, m)] ? '' : 'line-clamp-4'"
+                      v-if="getCell(c.id, m)!.errorText"
+                      class="og-badge-danger px-2 py-1 rounded text-[11px]"
                     >
-                      {{ results[cellKey(c.id, m)].content }}
+                      {{ getCell(c.id, m)!.errorText }}
                     </div>
-                    <button
-                      v-if="results[cellKey(c.id, m)].content.length > 140 || results[cellKey(c.id, m)].content.split('\n').length > 4"
-                      @click="toggleCellExpand(cellKey(c.id, m))"
-                      class="og-action-link text-[11px]"
-                      style="color: var(--og-accent-text)"
-                    >
-                      {{ expandedCells[cellKey(c.id, m)] ? '收起内容' : '展开全文' }}
-                    </button>
-                  </div>
-                </template>
+                    <div v-if="getCell(c.id, m)!.content" class="space-y-1">
+                      <div
+                        class="og-muted leading-relaxed whitespace-pre-wrap break-words"
+                        :class="expandedCells[cellKey(c.id, m)] ? '' : 'line-clamp-4'"
+                      >
+                        {{ getCell(c.id, m)!.content }}
+                      </div>
+                      <button
+                        v-if="getCell(c.id, m)!.content.length > 140 || getCell(c.id, m)!.content.split('\n').length > 4"
+                        type="button"
+                        @click="toggleCellExpand(cellKey(c.id, m))"
+                        class="og-action-link text-[11px]"
+                        style="color: var(--og-accent-text)"
+                      >
+                        {{ expandedCells[cellKey(c.id, m)] ? '收起内容' : '展开全文' }}
+                      </button>
+                    </div>
+                  </template>
+                </div>
               </td>
             </tr>
           </tbody>
