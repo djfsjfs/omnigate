@@ -40,6 +40,7 @@ from app.core.quality_judge import quality_judge
 from app.core.replay_capture import replay_capture
 from app.core.security import get_current_principal
 from app.core.storage import get_storage_mode
+from app.core.async_task_reconciler import run_async_task_reconciler_loop
 from app.core.sunset_notifier import run_sunset_scheduler_loop
 from app.db.database import AsyncSessionLocal, engine, get_db, init_db
 from app.db.seed import seed_initial_data
@@ -174,15 +175,20 @@ async def lifespan(_app: FastAPI):
 
     sunset_stop = asyncio.Event()
     sunset_task = asyncio.create_task(run_sunset_scheduler_loop(sunset_stop))
+    async_reconciler_stop = asyncio.Event()
+    async_reconciler_task = asyncio.create_task(run_async_task_reconciler_loop(async_reconciler_stop))
     try:
         yield
     finally:
         sunset_stop.set()
         sunset_task.cancel()
-        try:
-            await sunset_task
-        except asyncio.CancelledError:
-            pass
+        async_reconciler_stop.set()
+        async_reconciler_task.cancel()
+        for bg_t in (sunset_task, async_reconciler_task):
+            try:
+                await bg_t
+            except asyncio.CancelledError:
+                pass
         # Drain detached billing/audit/telemetry/shadow tasks and stop running batch jobs before closing DB/HTTP pools
         from app.api.protocols import _DETACHED_FINALIZE_TASKS as _PROTO_FINALIZE_TASKS
         from app.api.protocols_ext import _DETACHED_EXT_FINALIZE_TASKS

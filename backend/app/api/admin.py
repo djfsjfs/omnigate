@@ -47,6 +47,25 @@ from app.core.rbac import (
     serialize_menu_row,
 )
 from app.core.billing_rules import parse_billing_config, validate_billing_config
+from app.core.async_protocols import (
+    ASYNC_PROTOCOL_PRESETS,
+    DEFAULT_EXTRACTORS,
+    DEFAULT_STATUS_MAP,
+    SKU_FAMILY_TEMPLATES,
+    SKU_FAMILY_TEMPLATE_MAP,
+    extract_async_fields,
+    merge_preset_execution_config,
+    parse_execution_config,
+    render_body_template,
+    rewrite_task_id_in_payload,
+    validate_execution_config,
+    validate_execution_config_async,
+)
+from app.core.task_service import (
+    cancel_gateway_task,
+    poll_gateway_task,
+    serialize_gateway_task_admin,
+)
 from app.core.security import (
     AuthPrincipal,
     build_totp_uri,
@@ -96,6 +115,7 @@ from app.db.models import (
     AlertWebhook,
     AppModelGrant,
     AuditLog,
+    GatewayTask,
     InAppNotification,
     KeyPluginOverride,
     MenuItem,
@@ -113,7 +133,9 @@ from app.plugins import rate_limit_plugin, response_cache_plugin, semantic_cache
 from app.plugins.auth_quota import _atomic_reset_periodic_budget, maybe_reset_periodic_budget
 from app.schemas.api_schemas import (
     AppGrantsUpdateRequest,
+    AsyncProtocolSimulateRequest,
     BatchModelImportRequest,
+    BatchSkuCreateRequest,
     LogCleanupRequest,
     ModelCreateRequest,
     ModelUpdateRequest,
@@ -1590,6 +1612,7 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "discount_rate": m.discount_rate,
         "billing_mode": (getattr(m, "billing_mode", None) or "token"),
         "billing_config": parse_billing_config(getattr(m, "billing_config_json", None)),
+        "execution_config": parse_execution_config(getattr(m, "execution_config_json", None)),
         "off_peak_enabled": m.off_peak_enabled,
         "off_peak_mode": effective_off_peak_mode,
         "off_peak_rules": off_peak_rules,
@@ -1660,6 +1683,12 @@ async def create_managed_model(
     clean_ep_override = await _validate_model_endpoint_override(
         body.upstream_endpoint_override, provider=p, upstream_model=resolved_upstream_model
     )
+    try:
+        clean_exec_cfg = await validate_execution_config_async(
+            body.execution_config, provider=p, upstream_model=resolved_upstream_model
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"异步执行配置校验失败：{exc}") from exc
 
     m = ProviderModel(
         provider_id=body.provider_id,
@@ -1678,6 +1707,7 @@ async def create_managed_model(
         discount_rate=body.discount_rate,
         billing_mode=b_mode,
         billing_config_json=json.dumps(b_cfg, ensure_ascii=False),
+        execution_config_json=json.dumps(clean_exec_cfg, ensure_ascii=False),
         off_peak_enabled=False if body.is_always_free else body.off_peak_enabled,
         off_peak_mode=body.off_peak_mode,
         off_peak_rules_json=json.dumps([r.model_dump() for r in body.off_peak_rules], ensure_ascii=False),
@@ -1782,6 +1812,21 @@ async def update_managed_model(
             raise HTTPException(status_code=400, detail=f"计费规则配置校验失败：{exc}") from exc
         m.billing_mode = v_mode
         m.billing_config_json = json.dumps(v_cfg, ensure_ascii=False)
+
+    if "execution_config" in data or (body.provider_id is not None and body.provider_id != m.provider_id):
+        raw_exec = (
+            data.pop("execution_config")
+            if "execution_config" in data
+            else parse_execution_config(getattr(m, "execution_config_json", None))
+        )
+        next_upstream_model = str(data.get("upstream_model") or m.upstream_model or "").strip()
+        try:
+            v_exec = await validate_execution_config_async(
+                raw_exec, provider=p, upstream_model=next_upstream_model
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"异步执行配置校验失败：{exc}") from exc
+        m.execution_config_json = json.dumps(v_exec, ensure_ascii=False)
 
     clear_sunset = data.pop("clear_sunset", False)
     if clear_sunset:
@@ -2018,6 +2063,7 @@ def _key_to_dict(
         "current_tpm": cur_tpm,
         "budget_cny": k.budget_cny,
         "used_cny": round(k.used_cny, 6),
+        "reserved_cny": round(float(getattr(k, "reserved_cny", 0.0) or 0.0), 6),
         "soft_budget_pct": int(getattr(k, "soft_budget_pct", 0) or 0),
         "downgrade_model": (getattr(k, "downgrade_model", "") or "").strip(),
         "budget_period": getattr(k, "budget_period", None) or "total",
@@ -2583,6 +2629,8 @@ async def list_logs(
             "prompt_preview": row.prompt_preview,
             "payload_uri": getattr(row, "payload_uri", "") or "",
             "trace_ref": getattr(row, "trace_ref", "") or "",
+            "async_task_id": getattr(row, "async_task_id", "") or "",
+            "task_phase": getattr(row, "task_phase", "sync") or "sync",
             "plugin_trace": trace_map.get(row.request_id, []),
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }
@@ -5617,3 +5665,429 @@ async def test_smtp_settings(
         request=request,
     )
     return {"ok": ok, "detail": detail, "recipients": recipients}
+
+
+# ==================== ASYNC MULTIMODAL PROTOCOLS, BATCH SKU & TASK GOVERNANCE ====================
+
+
+@router.get("/async-protocols/presets", dependencies=[Depends(require_perm("models:read"))])
+async def list_async_protocol_presets() -> dict[str, Any]:
+    """返回所有内置异步视频/多模态协议预设、SKU 家族模板与默认字段提取规则。"""
+    return {
+        "presets": ASYNC_PROTOCOL_PRESETS,
+        "sku_families": SKU_FAMILY_TEMPLATES,
+        "default_extractors": DEFAULT_EXTRACTORS,
+        "default_status_map": DEFAULT_STATUS_MAP,
+    }
+
+
+@router.post("/async-protocols/simulate", dependencies=[Depends(require_perm("models:read"))])
+async def simulate_async_protocol(body: AsyncProtocolSimulateRequest) -> dict[str, Any]:
+    """零上游请求仿真：校验异步协议配置并预览提交/轮询字段提取、Passthrough ID 重写与 URL 解析。"""
+    try:
+        validated = validate_execution_config(body.execution_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"异步协议配置校验失败：{exc}") from exc
+
+    merged = merge_preset_execution_config(validated if validated else body.execution_config)
+    submit_extracted = extract_async_fields(
+        body.sample_submit_response or {},
+        merged,
+        request_json=body.sample_request or {},
+    )
+    poll_extracted = extract_async_fields(
+        body.sample_poll_response or {},
+        merged,
+        request_json=body.sample_request or {},
+    )
+    sample_gw_task_id = "og_task_sim00000000000000000000"
+    tid_paths = (merged.get("extractors") or {}).get("task_id") or DEFAULT_EXTRACTORS["task_id"]
+    passthrough_submit_preview = (
+        rewrite_task_id_in_payload(body.sample_submit_response, sample_gw_task_id, tid_paths)
+        if body.sample_submit_response
+        else {}
+    )
+    passthrough_poll_preview = (
+        rewrite_task_id_in_payload(body.sample_poll_response, sample_gw_task_id, tid_paths)
+        if body.sample_poll_response
+        else {}
+    )
+
+    sample_up_tid = submit_extracted.get("task_id") or "up_task_demo_123"
+    sample_file_id = poll_extracted.get("file_id") or "file_demo_456"
+    resolved_urls: dict[str, str] = {}
+    if body.base_url.strip():
+        from app.core.providers import resolve_lifecycle_url
+
+        probe_prov = Provider(name="_sim", adapter_type="custom_openai", base_url=body.base_url.strip())
+        probe_adapter = provider_registry.get("custom_openai")
+        for stage in ("submit", "poll", "cancel", "content"):
+            url_tpl = str((merged.get(stage) or {}).get("url") or "").strip()
+            if not url_tpl:
+                resolved_urls[stage] = ""
+                continue
+            try:
+                resolved_urls[stage] = resolve_lifecycle_url(
+                    probe_adapter,
+                    probe_prov,
+                    url_tpl,
+                    "videos",
+                    upstream_model=body.upstream_model or "viduq1",
+                    task_id=sample_up_tid,
+                    file_id=sample_file_id,
+                    allow_task_placeholders=(stage != "submit"),
+                )
+            except ValueError as exc:
+                resolved_urls[stage] = f"ERROR: {exc}"
+
+    poll_body_preview = render_body_template(
+        (merged.get("poll") or {}).get("body_template"),
+        {"task_id": sample_up_tid, "model": body.upstream_model or "viduq1"},
+    )
+    cancel_body_preview = render_body_template(
+        (merged.get("cancel") or {}).get("body_template"),
+        {"task_id": sample_up_tid, "model": body.upstream_model or "viduq1"},
+    )
+    return {
+        "valid": True,
+        "merged_config": merged,
+        "submit_extracted": submit_extracted,
+        "poll_extracted": poll_extracted,
+        "passthrough_submit_preview": passthrough_submit_preview,
+        "passthrough_poll_preview": passthrough_poll_preview,
+        "resolved_urls": resolved_urls,
+        "poll_body_preview": poll_body_preview,
+        "cancel_body_preview": cancel_body_preview,
+    }
+
+
+@router.post("/models/batch-sku", dependencies=[Depends(require_perm("models:write"))])
+async def batch_create_capability_skus(
+    body: BatchSkuCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(get_current_principal),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """一键按能力家族模板或自定义列表批量创建多个独立模型 SKU（Option A：独立 ProviderModel 行）。"""
+    p = await _load_provider_full(db, body.provider_id)
+    if body.bound_key_id is not None and not any(k.id == body.bound_key_id for k in p.api_keys):
+        raise HTTPException(status_code=400, detail="所绑定的 API Key 不属于该供应商")
+
+    raw_items: list[dict[str, Any]] = []
+    if body.skus:
+        raw_items = [item.model_dump() for item in body.skus]
+    elif body.family_template_id.strip():
+        tpl = SKU_FAMILY_TEMPLATE_MAP.get(body.family_template_id.strip())
+        if tpl is None:
+            raise HTTPException(status_code=404, detail=f"未找到能力 SKU 家族模板：{body.family_template_id}")
+        raw_items = [dict(s) for s in tpl.get("skus", [])]
+    else:
+        raise HTTPException(status_code=400, detail="请指定 family_template_id 或提供非空 skus 列表")
+
+    try:
+        base_b_mode, base_b_cfg = validate_billing_config(body.billing_mode, body.billing_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"默认计费规则校验失败：{exc}") from exc
+
+    existing_names = {
+        m.model_name
+        for m in (
+            await db.execute(select(ProviderModel).where(ProviderModel.provider_id == body.provider_id))
+        ).scalars().all()
+    }
+    prefix = (body.model_prefix or "").strip()
+    created_ids: list[int] = []
+    created_names: list[str] = []
+    skipped_names: list[str] = []
+
+    for item in raw_items:
+        base_name = str(item.get("model_name") or "").strip()
+        if not base_name:
+            continue
+        mname = f"{prefix}{base_name}" if prefix else base_name
+        if mname in existing_names or mname in created_names:
+            skipped_names.append(mname)
+            continue
+
+        up_model = (body.upstream_model_override or "").strip() or str(item.get("upstream_model") or "").strip() or mname
+        ep_override = await _validate_model_endpoint_override(
+            str(item.get("upstream_endpoint_override") or ""),
+            provider=p,
+            upstream_model=up_model,
+        )
+
+        item_b_mode = item.get("billing_mode") or base_b_mode
+        item_b_cfg = item.get("billing_config") if item.get("billing_config") is not None else base_b_cfg
+        try:
+            v_b_mode, v_b_cfg = validate_billing_config(item_b_mode, item_b_cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"SKU '{mname}' 计费配置校验失败：{exc}") from exc
+
+        merged_exec_input: dict[str, Any] = {}
+        if isinstance(item.get("execution_config"), dict):
+            merged_exec_input.update(item["execution_config"])
+        if isinstance(body.execution_config_override, dict) and body.execution_config_override:
+            for k, v in body.execution_config_override.items():
+                if k in {"submit", "poll", "cancel", "content"} and isinstance(v, dict) and isinstance(merged_exec_input.get(k), dict):
+                    merged_exec_input[k] = {**merged_exec_input[k], **v}
+                else:
+                    merged_exec_input[k] = v
+        try:
+            v_exec = await validate_execution_config_async(merged_exec_input, provider=p, upstream_model=up_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"SKU '{mname}' 异步配置校验失败：{exc}") from exc
+
+        in_mods = item.get("input_modalities") or ["text"]
+        out_mods = item.get("output_modalities") or ["video"]
+        is_free = bool(item.get("is_always_free", False))
+        pm = ProviderModel(
+            provider_id=body.provider_id,
+            model_name=mname,
+            upstream_model=up_model,
+            upstream_endpoint_override=ep_override,
+            bound_key_id=body.bound_key_id,
+            fallback_to_backup_keys=body.fallback_to_backup_keys,
+            priority=int(item.get("priority", 1) or 1),
+            billing_mode=v_b_mode,
+            billing_config_json=json.dumps(v_b_cfg, ensure_ascii=False),
+            execution_config_json=json.dumps(v_exec, ensure_ascii=False),
+            is_always_free=is_free,
+            price_in_per_1m=0.0 if is_free else 2.0,
+            price_out_per_1m=0.0 if is_free else 8.0,
+            input_modalities=",".join(str(x).strip() for x in in_mods if str(x).strip()) or "text",
+            output_modalities=",".join(str(x).strip() for x in out_mods if str(x).strip()) or "video",
+            capabilities_json="[]",
+            enabled=bool(item.get("enabled", True)),
+        )
+        db.add(pm)
+        await db.flush()
+        created_ids.append(pm.id)
+        created_names.append(mname)
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="批量创建 SKU 失败：存在重复模型名称") from exc
+
+    created_models: list[dict[str, Any]] = []
+    if created_ids:
+        rows = (
+            await db.execute(
+                select(ProviderModel)
+                .options(
+                    selectinload(ProviderModel.provider).selectinload(Provider.api_keys),
+                    selectinload(ProviderModel.bound_key),
+                )
+                .where(ProviderModel.id.in_(created_ids))
+                .order_by(ProviderModel.id)
+            )
+        ).scalars().all()
+        created_models = [_model_to_dict(m) for m in rows]
+        await record_admin_audit(
+            db,
+            principal,
+            action="model.batch_sku_create",
+            resource_type="model",
+            resource_name=p.name,
+            detail=f"template={body.family_template_id or 'custom'}, created={len(created_names)}, skipped={len(skipped_names)}",
+            request=request,
+        )
+
+    return {
+        "ok": True,
+        "provider_id": body.provider_id,
+        "family_template_id": body.family_template_id,
+        "created_count": len(created_models),
+        "skipped": skipped_names,
+        "created": created_models,
+    }
+
+
+async def _visible_app_id_map(db: AsyncSession, principal: AuthPrincipal) -> tuple[set[int] | None, dict[int, str]]:
+    vks = list((await db.execute(select(VirtualKey))).scalars().all())
+    name_map = {vk.id: vk.name for vk in vks}
+    if principal.is_super_admin or principal.data_scope == "all":
+        return None, name_map
+    allowed_ids = {vk.id for vk in vks if principal.can_access_app(vk)}
+    return allowed_ids, name_map
+
+
+@router.get("/async-tasks")
+async def list_async_tasks(
+    status: str = Query(default="all"),
+    capability: str = Query(default=""),
+    model: str = Query(default=""),
+    q: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    principal: AuthPrincipal = Depends(require_perm("logs:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """查询异步多模态任务台账（遵守 RBAC data_scope 隔离）与实时预扣/结算汇总。"""
+    allowed_app_ids, app_name_map = await _visible_app_id_map(db, principal)
+    if allowed_app_ids is not None and not allowed_app_ids:
+        return {
+            "items": [],
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+            "summary": {
+                "queued": 0,
+                "running": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "canceled": 0,
+                "expired": 0,
+                "total_reserved_cny": 0.0,
+                "total_settled_cny": 0.0,
+            },
+        }
+
+    scope_filters: list[Any] = []
+    if allowed_app_ids is not None:
+        scope_filters.append(GatewayTask.app_key_id.in_(allowed_app_ids))
+
+    filters: list[Any] = list(scope_filters)
+    if status and status != "all":
+        filters.append(GatewayTask.status == status.strip().lower())
+    if capability.strip():
+        filters.append(GatewayTask.capability == capability.strip().lower())
+    if model.strip():
+        filters.append(GatewayTask.logical_model == model.strip())
+    if q.strip():
+        escaped_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped_q}%"
+        filters.append(
+            or_(
+                GatewayTask.task_id.ilike(like_pat, escape="\\"),
+                GatewayTask.request_id.ilike(like_pat, escape="\\"),
+                GatewayTask.upstream_task_id.ilike(like_pat, escape="\\"),
+                GatewayTask.logical_model.ilike(like_pat, escape="\\"),
+                GatewayTask.provider_name.ilike(like_pat, escape="\\"),
+                GatewayTask.department.ilike(like_pat, escape="\\"),
+                GatewayTask.caller_user.ilike(like_pat, escape="\\"),
+            )
+        )
+
+    total = int((await db.scalar(select(func.count(GatewayTask.id)).where(*filters))) or 0)
+    rows = (
+        await db.execute(
+            select(GatewayTask)
+            .where(*filters)
+            .order_by(desc(GatewayTask.id))
+            .offset(offset)
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    status_counts = {s: 0 for s in ("queued", "running", "succeeded", "failed", "canceled", "expired")}
+    sc_rows = (
+        await db.execute(
+            select(GatewayTask.status, func.count(GatewayTask.id))
+            .where(*scope_filters)
+            .group_by(GatewayTask.status)
+        )
+    ).all()
+    for st, cnt in sc_rows:
+        if st in status_counts:
+            status_counts[st] = int(cnt or 0)
+
+    total_reserved = float(
+        (
+            await db.scalar(
+                select(func.coalesce(func.sum(GatewayTask.reserved_cny), 0.0)).where(
+                    *scope_filters, GatewayTask.billing_status == "reserved"
+                )
+            )
+        )
+        or 0.0
+    )
+    total_settled = float(
+        (
+            await db.scalar(
+                select(func.coalesce(func.sum(GatewayTask.final_cost_cny), 0.0)).where(
+                    *scope_filters, GatewayTask.billing_status == "settled"
+                )
+            )
+        )
+        or 0.0
+    )
+
+    return {
+        "items": [
+            serialize_gateway_task_admin(r, app_name=app_name_map.get(r.app_key_id, ""))
+            for r in rows
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "summary": {
+            **status_counts,
+            "total_reserved_cny": round(total_reserved, 6),
+            "total_settled_cny": round(total_settled, 6),
+        },
+    }
+
+
+@router.post("/async-tasks/{task_id}/reconcile")
+async def admin_reconcile_async_task(
+    task_id: str,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """手动立即向绑定上游同步一次异步任务状态并在到达终态时完成 CAS 结算。"""
+    allowed_app_ids, app_name_map = await _visible_app_id_map(db, principal)
+    task = (await db.execute(select(GatewayTask).where(GatewayTask.task_id == task_id))).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="异步任务不存在")
+    if allowed_app_ids is not None and task.app_key_id not in allowed_app_ids:
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权操作该异步任务")
+
+    await poll_gateway_task(db, task_id, is_admin=True, force_upstream=True)
+    refreshed = (await db.execute(select(GatewayTask).where(GatewayTask.task_id == task_id))).scalar_one()
+    await record_admin_audit(
+        db,
+        principal,
+        action="async_task.reconcile",
+        resource_type="async_task",
+        resource_name=task_id,
+        detail=f"status={refreshed.status}, billing={refreshed.billing_status}, cost=¥{refreshed.final_cost_cny:.6f}",
+        request=request,
+    )
+    return serialize_gateway_task_admin(refreshed, app_name=app_name_map.get(refreshed.app_key_id, ""))
+
+
+@router.post("/async-tasks/{task_id}/cancel")
+async def admin_cancel_async_task(
+    task_id: str,
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """管理员强制取消异步任务并原子释放预冻结预算。"""
+    allowed_app_ids, app_name_map = await _visible_app_id_map(db, principal)
+    task = (await db.execute(select(GatewayTask).where(GatewayTask.task_id == task_id))).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="异步任务不存在")
+    if allowed_app_ids is not None and task.app_key_id not in allowed_app_ids:
+        raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权取消该异步任务")
+
+    await cancel_gateway_task(
+        db,
+        task_id,
+        is_admin=True,
+        reason=f"canceled by admin {principal.username}",
+    )
+    refreshed = (await db.execute(select(GatewayTask).where(GatewayTask.task_id == task_id))).scalar_one()
+    await record_admin_audit(
+        db,
+        principal,
+        action="async_task.cancel",
+        resource_type="async_task",
+        resource_name=task_id,
+        detail=f"status={refreshed.status}, billing={refreshed.billing_status}",
+        request=request,
+    )
+    return serialize_gateway_task_admin(refreshed, app_name=app_name_map.get(refreshed.app_key_id, ""))

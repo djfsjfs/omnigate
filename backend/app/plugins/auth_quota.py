@@ -80,7 +80,9 @@ async def _atomic_reset_periodic_budget(db: Any, model_cls: type[Any], rec: Any)
         anchor = anchor.astimezone(timezone.utc)
     if anchor >= period_start:
         return False
-    # Conditional UPDATE ensures at most ONE concurrent request resets used_cny to 0.0 per period
+    # Conditional UPDATE ensures at most ONE concurrent request resets used_cny to 0.0 per period.
+    # NOTE: VirtualKey.reserved_cny is intentionally NOT cleared here because unsettled async tasks
+    # still hold budget reservations until they reach a terminal state.
     res = await db.execute(
         update(model_cls)
         .where(
@@ -431,7 +433,8 @@ class AuthQuotaPlugin(BasePlugin):
         # concurrency slots or in-flight budget reservations.
         max_conc = int(getattr(key_rec, "max_concurrency", 0) or 0)
         cur_conc = 0
-        remaining = key_rec.budget_cny - key_rec.used_cny
+        db_reserved = max(0.0, float(getattr(key_rec, "reserved_cny", 0.0) or 0.0))
+        remaining = key_rec.budget_cny - key_rec.used_cny - db_reserved
         downgrade_note = ""
         dept_pool: DepartmentBudget | None = None
         if not is_shadow:
@@ -461,14 +464,15 @@ class AuthQuotaPlugin(BasePlugin):
                     inflight = self.get_inflight_reserved(key_rec.id)
             else:
                 inflight = self.get_inflight_reserved(key_rec.id)
-            remaining = key_rec.budget_cny - key_rec.used_cny - inflight
+            remaining = key_rec.budget_cny - key_rec.used_cny - db_reserved - inflight
             if config.get("check_budget", True):
                 if remaining <= 0:
                     await self._release_reservation_async(ctx)
+                    reserve_hint = f" + 异步预冻结 ¥{db_reserved:.4f}" if db_reserved > 0 else ""
                     raise PluginBlockError(
                         402,
                         "budget_exceeded",
-                        f"应用「{key_rec.name}」预算已耗尽或已被并发在途请求占满（已用 ¥{key_rec.used_cny:.4f} + 在途 ¥{inflight:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
+                        f"应用「{key_rec.name}」预算已耗尽或已被并发在途请求占满（已用 ¥{key_rec.used_cny:.4f}{reserve_hint} + 在途 ¥{inflight:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
                         self.name,
                     )
                 min_reserve = max(0.0, float(config.get("min_reserve_cny", 0.0005) or 0.0))
@@ -479,14 +483,14 @@ class AuthQuotaPlugin(BasePlugin):
                             f"app:{key_rec.id}",
                             ctx.request_id,
                             amount=reserve_amt,
-                            available_limit=max(0.0, key_rec.budget_cny - key_rec.used_cny),
+                            available_limit=max(0.0, key_rec.budget_cny - key_rec.used_cny - db_reserved),
                         )
                         if not ok_res:
                             await self._release_reservation_async(ctx)
                             raise PluginBlockError(
                                 402,
                                 "budget_exceeded",
-                                f"应用「{key_rec.name}」预算已被集群并发在途请求占满（已用 ¥{key_rec.used_cny:.4f} + 在途 ¥{cur_res:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
+                                f"应用「{key_rec.name}」预算已被集群并发在途请求占满（已用 ¥{key_rec.used_cny:.4f} + 异步预冻结 ¥{db_reserved:.4f} + 在途 ¥{cur_res:.4f} / 上限 ¥{key_rec.budget_cny:.2f}）",
                                 self.name,
                             )
                         ctx.extra_params["_dist_app_budget_reserved"] = True
