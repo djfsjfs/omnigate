@@ -1292,7 +1292,10 @@ onMounted(() => {
 
         <!-- Right Main Content with Sticky Context Header (UI-09) -->
         <div ref="rightPaneRef" class="flex-1 overflow-y-auto min-w-0 flex flex-col">
-          <div class="sticky top-0 z-10 px-5 py-2.5 border-b og-border og-card/95 backdrop-blur-xs flex items-center justify-between gap-2 shrink-0">
+          <div
+            class="sticky top-0 z-10 px-5 py-2.5 border-b og-border backdrop-blur-xs flex items-center justify-between gap-2 shrink-0"
+            style="background-color: color-mix(in srgb, var(--og-card) 92%, transparent)"
+          >
             <div class="min-w-0 flex items-center gap-2 flex-wrap">
               <span class="og-muted text-[11px]">{{ currentNavMeta.group }}</span>
               <span class="og-muted">/</span>

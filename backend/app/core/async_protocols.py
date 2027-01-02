@@ -152,6 +152,8 @@ def _preset_entry(
     content: dict[str, Any] | None = None,
     extractors: dict[str, Any] | None = None,
     status_map: dict[str, str] | None = None,
+    sample_submit_response: dict[str, Any] | None = None,
+    sample_poll_response: dict[str, Any] | None = None,
     response_mode: str = "normalized",
     wait_mode: str = "async_only",
     sync_wait_timeout_sec: int = 30,
@@ -165,6 +167,8 @@ def _preset_entry(
         "label": label,
         "vendor": vendor,
         "description": description,
+        "sample_submit_response": copy.deepcopy(sample_submit_response or {}),
+        "sample_poll_response": copy.deepcopy(sample_poll_response or {}),
         "execution_config": {
             "execution_mode": "async",
             "protocol_preset": preset_id,
@@ -218,6 +222,26 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
             "status": ["response.state|lower", "response.status|lower", "response.data.state|lower"],
             "video_url": ["response.creations.0.url", "response.data.0.url", "response.video_url"],
         },
+        sample_submit_response={
+            "task_id": "vidu_task_884210",
+            "state": "created",
+            "model": "viduq1",
+            "created_at": "2026-03-01T10:00:00Z",
+        },
+        sample_poll_response={
+            "task_id": "vidu_task_884210",
+            "state": "success",
+            "progress": 100,
+            "creations": [
+                {
+                    "id": "vidu_creation_01",
+                    "url": "https://cdn.tokenhub.tencentcloud.com/vidu/vidu_task_884210.mp4",
+                    "cover_url": "https://cdn.tokenhub.tencentcloud.com/vidu/vidu_task_884210.jpg",
+                }
+            ],
+            "video_meta": {"duration": 5, "resolution": "1080p"},
+            "usage": {"video_tokens": 250000, "total_tokens": 250000},
+        },
     ),
     _preset_entry(
         preset_id="tencent_tokenhub_hunyuan",
@@ -227,6 +251,20 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
         submit={"method": "POST", "url": "/v1/videos/generations", "headers": {}},
         poll={"method": "GET", "url": "/v1/videos/generations/{task_id}", "headers": {}},
         cancel={"method": "POST", "url": "/v1/videos/generations/{task_id}/cancel", "headers": {}},
+        sample_submit_response={
+            "task_id": "hy_vid_990123",
+            "status": "queued",
+            "model": "hunyuan-video",
+            "created": 1740823200,
+        },
+        sample_poll_response={
+            "task_id": "hy_vid_990123",
+            "status": "succeeded",
+            "progress": 100,
+            "data": [{"url": "https://cdn.tokenhub.tencentcloud.com/hunyuan/hy_vid_990123.mp4"}],
+            "video_meta": {"duration": 5, "resolution": "720p"},
+            "usage": {"video_tokens": 125000, "total_tokens": 125000},
+        },
     ),
     _preset_entry(
         preset_id="dashscope_wanx_async",
@@ -247,6 +285,24 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
             "video_url": ["response.output.video_url", "response.output.results.0.url", "response.video_url"],
             "error_message": ["response.output.message", "response.message", "response.code"],
         },
+        sample_submit_response={
+            "request_id": "ds-req-20260301-001",
+            "output": {
+                "task_id": "ds_wanx_task_773109",
+                "task_status": "PENDING",
+            },
+        },
+        sample_poll_response={
+            "request_id": "ds-req-20260301-002",
+            "output": {
+                "task_id": "ds_wanx_task_773109",
+                "task_status": "SUCCEEDED",
+                "video_url": "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/wanx/ds_wanx_task_773109.mp4",
+                "duration": 5,
+                "resolution": "720p",
+            },
+            "usage": {"video_tokens": 120000},
+        },
     ),
     _preset_entry(
         preset_id="volcengine_ark_video",
@@ -261,6 +317,22 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
             "task_id": ["response.id", "response.task_id"],
             "status": ["response.status|lower"],
             "video_url": ["response.content.video_url", "response.video_url", "response.data.0.url"],
+        },
+        sample_submit_response={
+            "id": "cgt-20260301100000-ark98",
+            "status": "queued",
+            "model": "doubao-seedance-1-0-pro-250528",
+        },
+        sample_poll_response={
+            "id": "cgt-20260301100000-ark98",
+            "model": "doubao-seedance-1-0-pro-250528",
+            "status": "succeeded",
+            "content": {
+                "video_url": "https://ark-content-generation.tos-cn-beijing.volces.com/cgt-20260301100000-ark98.mp4",
+            },
+            "duration": 5,
+            "resolution": "1080p",
+            "usage": {"completion_tokens": 240000, "total_tokens": 240000},
         },
     ),
     _preset_entry(
@@ -277,6 +349,34 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
             "status": ["response.data.task_status|lower", "response.status|lower"],
             "video_url": ["response.data.task_result.videos.0.url", "response.video_url"],
             "error_message": ["response.data.task_status_msg", "response.message"],
+        },
+        sample_submit_response={
+            "code": 0,
+            "message": "",
+            "request_id": "kling-req-001",
+            "data": {
+                "task_id": "kling_7428195601",
+                "task_status": "submitted",
+            },
+        },
+        sample_poll_response={
+            "code": 0,
+            "message": "",
+            "request_id": "kling-req-002",
+            "data": {
+                "task_id": "kling_7428195601",
+                "task_status": "succeed",
+                "task_status_msg": "",
+                "task_result": {
+                    "videos": [
+                        {
+                            "id": "kling_vid_01",
+                            "url": "https://cdn.klingai.com/bs2/upload-ylab-stunt/kling_7428195601.mp4",
+                            "duration": "5.0",
+                        }
+                    ]
+                },
+            },
         },
     ),
     _preset_entry(
@@ -295,6 +395,21 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
             "file_id": ["response.file_id", "response.data.file_id"],
             "error_message": ["response.base_resp.status_msg", "response.message"],
         },
+        sample_submit_response={
+            "task_id": "234567890123456",
+            "status": "Queueing",
+            "base_resp": {"status_code": 0, "status_msg": ""},
+        },
+        sample_poll_response={
+            "task_id": "234567890123456",
+            "status": "Success",
+            "file_id": "file_minimax_998877",
+            "video_width": 1280,
+            "video_height": 720,
+            "duration": 6,
+            "resolution": "720p",
+            "base_resp": {"status_code": 0, "status_msg": ""},
+        },
     ),
     _preset_entry(
         preset_id="openai_videos_async",
@@ -305,6 +420,23 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
         poll={"method": "GET", "url": "/v1/videos/{task_id}", "headers": {}},
         cancel={"method": "DELETE", "url": "/v1/videos/{task_id}", "headers": {}},
         content={"method": "GET", "url": "/v1/videos/{task_id}/content", "headers": {}},
+        sample_submit_response={
+            "id": "video_67c8a1f2e3d40001",
+            "object": "video",
+            "model": "sora-2",
+            "status": "queued",
+            "progress": 0,
+        },
+        sample_poll_response={
+            "id": "video_67c8a1f2e3d40001",
+            "object": "video",
+            "model": "sora-2",
+            "status": "completed",
+            "progress": 100,
+            "video_url": "https://api.openai.com/v1/videos/video_67c8a1f2e3d40001/content",
+            "duration": 8,
+            "resolution": "1080p",
+        },
     ),
     _preset_entry(
         preset_id="custom_async",
@@ -314,10 +446,29 @@ ASYNC_PROTOCOL_PRESETS: list[dict[str, Any]] = [
         submit={"method": "POST", "url": "/v1/videos/generations", "headers": {}},
         poll={"method": "GET", "url": "/v1/videos/generations/{task_id}", "headers": {}},
         cancel={"method": "POST", "url": "", "headers": {}},
+        sample_submit_response={
+            "task_id": "custom_task_20260301_001",
+            "status": "queued",
+            "progress": 0,
+        },
+        sample_poll_response={
+            "task_id": "custom_task_20260301_001",
+            "status": "succeeded",
+            "progress": 100,
+            "video_url": "https://cdn.example.com/videos/custom_task_20260301_001.mp4",
+            "duration": 5,
+            "resolution": "720p",
+            "usage": {"video_tokens": 125000},
+        },
     ),
 ]
 
 ASYNC_PROTOCOL_PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in ASYNC_PROTOCOL_PRESETS}
+
+
+def list_async_protocol_presets() -> list[dict[str, Any]]:
+    """Return a deep copy of all built-in async protocol presets including vendor dry-run samples."""
+    return copy.deepcopy(ASYNC_PROTOCOL_PRESETS)
 
 
 SKU_FAMILY_TEMPLATES: list[dict[str, Any]] = [

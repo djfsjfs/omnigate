@@ -19,6 +19,7 @@ const emit = defineEmits<{
   (e: 'prev'): void
   (e: 'next'): void
   (e: 'filter', payload: { kind: 'model' | 'tag' | 'plugin' | 'q'; value: string }): void
+  (e: 'open-async-task', taskId: string): void
 }>()
 
 const copiedKey = ref('')
@@ -202,7 +203,7 @@ function copyLocal(key: string, text: string, label: string) {
           <div class="flex items-center gap-1.5 flex-wrap">
             <span id="og-audit-drawer-title" class="font-semibold text-sm mr-1">审计日志详情</span>
             <span
-              :class="log.status_code === 200 ? 'og-badge-success' : 'og-badge-danger'"
+              :class="log.status_code >= 200 && log.status_code < 300 ? 'og-badge-success' : 'og-badge-danger'"
               class="px-2 py-0.5 rounded font-mono font-semibold"
             >
               HTTP {{ log.status_code }}
@@ -350,6 +351,35 @@ function copyLocal(key: string, text: string, label: string) {
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- Async Task Link Strip (UE-01) -->
+        <div
+          v-if="log.async_task_id"
+          class="og-callout-info rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5 text-[11px]"
+        >
+          <div class="flex items-center gap-2 flex-wrap min-w-0">
+            <span class="font-semibold shrink-0">异步任务关联</span>
+            <span v-if="log.task_phase" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">
+              {{ log.task_phase }}
+            </span>
+            <span class="font-mono break-all text-[11px]">{{ log.async_task_id }}</span>
+            <button
+              type="button"
+              @click="copyLocal('async_task_id', log.async_task_id, '异步任务 ID')"
+              class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer shrink-0"
+              :style="copiedKey === 'async_task_id' ? 'color: var(--og-success-text)' : ''"
+            >
+              {{ copiedKey === 'async_task_id' ? '✓ 已复制' : '复制' }}
+            </button>
+          </div>
+          <button
+            type="button"
+            @click="$emit('open-async-task', log.async_task_id)"
+            class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer shrink-0"
+          >
+            前往异步任务监控查看 →
+          </button>
         </div>
 
         <!-- 4 KPI tiles -->
@@ -627,7 +657,7 @@ function copyLocal(key: string, text: string, label: string) {
                   </button>
                   <span
                     v-if="item.status === 'skipped'"
-                    class="text-[10px] og-surface border px-1 py-0.2 rounded og-muted"
+                    class="text-[10px] og-surface border px-1 py-0.5 rounded og-muted"
                   >
                     已跳过
                   </span>
