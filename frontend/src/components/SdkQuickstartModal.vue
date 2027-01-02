@@ -7,6 +7,9 @@ const props = defineProps<{
   keyHint: string
   gatewayOrigin: string
   models: ModelSummaryItem[]
+  accessMode?: 'all' | 'restricted'
+  allowedModels?: string[]
+  billingModeMap?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
@@ -14,34 +17,90 @@ const emit = defineEmits<{
   (e: 'copy', text: string, label: string): void
 }>()
 
-const tab = ref<'python' | 'anthropic' | 'curl' | 'realtime' | 'multimodal'>('python')
+type SdkTab = 'python' | 'node' | 'responses' | 'anthropic' | 'realtime' | 'multimodal' | 'curl'
+
+const SDK_TABS: { id: SdkTab; label: string; lang: string }[] = [
+  { id: 'python', label: 'Python SDK', lang: 'Python' },
+  { id: 'node', label: 'Node.js / TS', lang: 'TypeScript' },
+  { id: 'responses', label: 'Responses API', lang: 'Python' },
+  { id: 'anthropic', label: 'Anthropic', lang: 'Shell / Python' },
+  { id: 'realtime', label: 'Realtime WS', lang: 'Python WebSocket' },
+  { id: 'multimodal', label: '多模态 / Embed', lang: 'cURL' },
+  { id: 'curl', label: 'cURL', lang: 'Shell' },
+]
+
+const tab = ref<SdkTab>('python')
 const selectedModel = ref(props.models[0]?.model || 'chat-fast')
+const includeGovernanceHeaders = ref(false)
+const tempPlainKey = ref('')
+
+const allowedSet = computed(() => {
+  if (props.accessMode !== 'restricted') return null
+  return new Set(props.allowedModels || [])
+})
+
+function isModelAllowed(modelName: string): boolean {
+  if (!allowedSet.value) return true
+  return allowedSet.value.has(modelName)
+}
+
+const orderedModels = computed(() => {
+  const list = props.models || []
+  if (!allowedSet.value) return list
+  const permitted = list.filter((m) => allowedSet.value!.has(m.model))
+  const restricted = list.filter((m) => !allowedSet.value!.has(m.model))
+  return [...permitted, ...restricted]
+})
 
 watch(
-  () => props.models,
-  (list) => {
-    if (list.length && !list.some((m) => m.model === selectedModel.value)) {
-      selectedModel.value = list[0].model
+  () => [props.models, props.accessMode, props.allowedModels] as const,
+  () => {
+    const list = orderedModels.value
+    if (!list.length) return
+    const firstAllowed = list.find((m) => isModelAllowed(m.model)) || list[0]
+    if (!list.some((m) => m.model === selectedModel.value) || !isModelAllowed(selectedModel.value)) {
+      selectedModel.value = firstAllowed.model
     }
   },
   { immediate: true }
 )
 
-const cleanOrigin = computed(() => (props.gatewayOrigin || 'http://127.0.0.1:8081').replace(/\/+$/, ''))
+const selectedModelBillingMode = computed(() => props.billingModeMap?.[selectedModel.value] || 'token')
+
+const recommendedTabHint = computed<{ target: SdkTab; label: string } | null>(() => {
+  const bm = selectedModelBillingMode.value
+  if (bm === 'realtime_ws' && tab.value !== 'realtime') {
+    return { target: 'realtime', label: '该模型为 Realtime WebSocket 实时语音模型，点此切换到 Realtime WS 示例 →' }
+  }
+  if (['per_image', 'per_10k_chars', 'per_minute'].includes(bm) && tab.value !== 'multimodal') {
+    return { target: 'multimodal', label: '该模型为多模态媒体计费模型，点此切换到多模态接口示例 →' }
+  }
+  return null
+})
+
+const cleanOrigin = computed(() => (props.gatewayOrigin || 'http://127.0.0.1:8080').replace(/\/+$/, ''))
 const wsOrigin = computed(() => cleanOrigin.value.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://'))
 const isMaskedKey = computed(() => !props.keyHint || /[•*]/.test(props.keyHint))
+const effectiveKey = computed(() => tempPlainKey.value.trim() || props.keyHint || 'sk-omni-your-app-key')
+const effectiveKeyStillMasked = computed(() => !tempPlainKey.value.trim() && isMaskedKey.value)
 
 const code = computed(() => {
   const origin = cleanOrigin.value
-  const key = props.keyHint || 'sk-omni-your-app-key'
-  const keyNote = isMaskedKey.value ? '  # 请替换为创建/重置时保存的完整明文 App Key' : ''
+  const key = effectiveKey.value
+  const keyNote = effectiveKeyStillMasked.value ? '  # 请替换为创建/重置时保存的完整明文 App Key' : ''
+  const jsKeyNote = effectiveKeyStillMasked.value ? '  // 请替换为完整明文 App Key' : ''
   const model = selectedModel.value || 'chat-fast'
+  const gov = includeGovernanceHeaders.value
+
   if (tab.value === 'python') {
+    const pyHeaders = gov
+      ? `\n    default_headers={\n        "X-OmniGate-User": "emp_10086",\n        "X-OmniGate-Tags": "project:crm,env:prod",\n    },`
+      : ''
     return `from openai import OpenAI
 
 client = OpenAI(
     base_url="${origin}/v1",
-    api_key="${key}",${keyNote}
+    api_key="${key}",${keyNote}${pyHeaders}
 )
 
 resp = client.chat.completions.create(
@@ -53,7 +112,52 @@ for chunk in resp:
     if chunk.choices and chunk.choices[0].delta.content:
         print(chunk.choices[0].delta.content, end="", flush=True)`
   }
+
+  if (tab.value === 'node') {
+    const tsHeaders = gov
+      ? `\n  defaultHeaders: {\n    "X-OmniGate-User": "emp_10086",\n    "X-OmniGate-Tags": "project:crm,env:prod",\n  },`
+      : ''
+    return `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${origin}/v1",
+  apiKey: "${key}",${jsKeyNote}${tsHeaders}
+});
+
+const stream = await client.chat.completions.create({
+  model: "${model}",
+  messages: [{ role: "user", content: "你好，介绍一下你自己" }],
+  stream: true,
+});
+
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}`
+  }
+
+  if (tab.value === 'responses') {
+    const pyHeaders = gov
+      ? `\n    default_headers={"X-OmniGate-User": "emp_10086", "X-OmniGate-Tags": "project:agent"},`
+      : ''
+    return `# OpenAI Responses API (/v1/responses) 原生代理接入
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="${origin}/v1",
+    api_key="${key}",${keyNote}${pyHeaders}
+)
+
+resp = client.responses.create(
+    model="${model}",
+    input="用三句话解释 AI 网关的熔断与降级机制",
+)
+print(resp.output_text)`
+  }
+
   if (tab.value === 'anthropic') {
+    const anthHeaders = gov
+      ? `\n    default_headers={"X-OmniGate-User": "emp_10086", "X-OmniGate-Tags": "project:claude-code"},`
+      : ''
     return `# 方式一：Claude Code / Anthropic CLI 环境变量直接接入
 export ANTHROPIC_BASE_URL="${origin}"
 export ANTHROPIC_API_KEY="${key}"${keyNote}
@@ -63,7 +167,7 @@ import anthropic
 
 client = anthropic.Anthropic(
     base_url="${origin}",
-    api_key="${key}",${keyNote}
+    api_key="${key}",${keyNote}${anthHeaders}
 )
 msg = client.messages.create(
     model="${model}",
@@ -72,13 +176,19 @@ msg = client.messages.create(
 )
 print(msg.content[0].text)`
   }
+
   if (tab.value === 'realtime') {
+    const wsGov = gov
+      ? `,\n        "X-OmniGate-User": "emp_10086",\n        "X-OmniGate-Tags": "channel:voice"`
+      : ''
     return `# Python asyncio + websockets 接入 OmniGate /v1/realtime 全双工实时语音
 import asyncio, json, websockets
 
 async def main():
     url = "${wsOrigin.value}/v1/realtime?model=${model}"
-    headers = {"Authorization": "Bearer ${key}"}${keyNote}
+    headers = {
+        "Authorization": "Bearer ${key}"${wsGov}
+    }${keyNote}
     async with websockets.connect(url, additional_headers=headers) as ws:
         print("Connected:", await ws.recv())  # session.created
         await ws.send(json.dumps({
@@ -94,34 +204,52 @@ async def main():
 
 asyncio.run(main())`
   }
+
   if (tab.value === 'multimodal') {
+    const curlGov = gov
+      ? ` \\\n  -H "X-OmniGate-User: emp_10086" \\\n  -H "X-OmniGate-Tags: project:media"`
+      : ''
     return `# 1. 文生图 (/v1/images/generations)
 curl -X POST "${origin}/v1/images/generations" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
   -d '{"model":"${model}","prompt":"赛博朋克未来城市","n":1,"size":"1024x1024","quality":"hd"}'
 
 # 2. 语音合成 TTS (/v1/audio/speech)
 curl -X POST "${origin}/v1/audio/speech" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
   -d '{"model":"${model}","input":"欢迎使用 OmniGate 多模态网关","voice":"alloy","response_format":"wav"}' \\
   --output speech.wav
 
 # 3. 语音转写 STT (/v1/audio/transcriptions)
 curl -X POST "${origin}/v1/audio/transcriptions" \\
-  -H "Authorization: Bearer ${key}" \\
-  -F "model=${model}" -F "file=@speech.wav"`
-  }
-  return `${isMaskedKey.value ? '# 注意：请将下方 Authorization 中的脱敏 Key 替换为真实明文 App Key\n' : ''}curl -X POST "${origin}/v1/chat/completions" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -F "model=${model}" -F "file=@speech.wav"
+
+# 4. 文本向量化 Embeddings (/v1/embeddings)
+curl -X POST "${origin}/v1/embeddings" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -d '{"model":"${model}","input":"OmniGate AI 模型网关"}'`
+  }
+
+  const curlGov = gov
+    ? ` \\\n  -H "X-OmniGate-User: emp_10086" \\\n  -H "X-OmniGate-Tags: project:crm,env:prod"`
+    : ''
+  return `${effectiveKeyStillMasked.value ? '# 注意：请将下方 Authorization 中的脱敏 Key 替换为真实明文 App Key\n' : ''}curl -X POST "${origin}/v1/chat/completions" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
   -d '{
     "model": "${model}",
     "stream": false,
     "messages": [{"role": "user", "content": "你好，测试连通性"}]
   }'`
 })
+
+const currentTabMeta = computed(() => SDK_TABS.find((t) => t.id === tab.value) || SDK_TABS[0])
+const codeLineCount = computed(() => code.value.split('\n').length)
+
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -155,22 +283,16 @@ onUnmounted(() => {
       <div class="px-5 py-4 border-b og-border flex items-center justify-between gap-3 shrink-0">
         <div class="min-w-0">
           <h3 id="og-sdk-guide-title" class="font-semibold text-sm truncate">快速接入代码 · {{ appName }}</h3>
-          <div class="og-muted mt-0.5">网关原生兼容 OpenAI 与 Anthropic 双协议，修改 base_url 与 api_key 即可零改造接入。</div>
+          <div class="og-muted mt-0.5">原生兼容 OpenAI（Chat / Responses / Embeddings / Media / Realtime WS）与 Anthropic 协议，修改 base_url 即可零改造接入。</div>
         </div>
         <button type="button" aria-label="关闭接入代码引导" @click="$emit('close')" class="og-icon-btn">✕</button>
       </div>
 
-      <div class="p-5 overflow-y-auto flex-1 space-y-4">
+      <div class="p-5 overflow-y-auto flex-1 space-y-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap p-0.5 rounded-lg og-surface border gap-0.5">
             <button
-              v-for="t in [
-                { id: 'python' as const, label: 'Python SDK' },
-                { id: 'anthropic' as const, label: 'Anthropic' },
-                { id: 'realtime' as const, label: 'Realtime WS' },
-                { id: 'multimodal' as const, label: '多模态 (图/音)' },
-                { id: 'curl' as const, label: 'cURL' },
-              ]"
+              v-for="t in SDK_TABS"
               :key="t.id"
               type="button"
               @click="tab = t.id"
@@ -182,18 +304,83 @@ onUnmounted(() => {
           </div>
           <div class="flex items-center gap-2">
             <span class="og-muted">示例模型</span>
-            <select v-model="selectedModel" class="og-input border rounded-lg px-2.5 py-1 font-mono cursor-pointer">
-              <option v-if="!models.length" value="chat-fast">chat-fast (默认)</option>
-              <option v-for="m in models" :key="m.model" :value="m.model">{{ m.model }}</option>
+            <select v-model="selectedModel" class="og-input border rounded-lg px-2.5 py-1 font-mono cursor-pointer max-w-[200px]">
+              <option v-if="!orderedModels.length" value="chat-fast">chat-fast (默认)</option>
+              <option v-for="m in orderedModels" :key="m.model" :value="m.model">
+                {{ m.model }}{{ isModelAllowed(m.model) ? '' : ' (未授权 · 403)' }}
+              </option>
             </select>
           </div>
         </div>
 
-        <div v-if="isMaskedKey" class="og-badge-warn rounded-xl px-3 py-2 text-[11px] leading-relaxed">
-          当前示例中的 <code class="font-mono">{{ keyHint }}</code> 为脱敏占位值，直接执行将返回 401；请替换为创建/重置该应用时保存的完整明文 App Key。
+        <!-- Unauthorized model warning or smart modality tab guidance (UE-05) -->
+        <div v-if="!isModelAllowed(selectedModel)" class="og-badge-warn rounded-xl px-3 py-2 text-[11px]">
+          当前应用为白名单授权模式，所选模型 <code class="font-mono font-semibold">{{ selectedModel }}</code> 尚未授权，直接运行将返回 <code class="font-mono">403 model_not_allowed</code>。
+        </div>
+        <div v-if="recommendedTabHint" class="og-callout-info rounded-xl px-3 py-2 text-[11px] flex items-center justify-between gap-2">
+          <span>{{ recommendedTabHint.label }}</span>
+          <button
+            type="button"
+            @click="tab = recommendedTabHint.target"
+            class="og-badge-accent px-2 py-0.5 rounded font-medium cursor-pointer shrink-0"
+          >
+            立即切换
+          </button>
         </div>
 
-        <pre class="og-code border rounded-xl p-4 font-mono text-xs overflow-x-auto leading-relaxed">{{ code }}</pre>
+        <!-- Local in-memory plaintext key override + governance headers toggle (UE-05) -->
+        <div class="og-surface border rounded-xl p-3 space-y-2.5">
+          <div v-if="isMaskedKey" class="flex flex-col sm:flex-row sm:items-center gap-2">
+            <div class="flex-1 min-w-0">
+              <div class="text-[11px] font-medium flex items-center gap-1.5">
+                <span :class="tempPlainKey.trim() ? 'og-badge-success' : 'og-badge-warn'" class="px-1.5 py-0.5 rounded text-[10px]">
+                  {{ tempPlainKey.trim() ? '已本地注入明文 Key' : '当前为脱敏占位 Key' }}
+                </span>
+                <span class="og-muted">仅在浏览器内存中替换代码片段，不会上传或落盘</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 sm:w-64">
+              <input
+                v-model="tempPlainKey"
+                type="password"
+                autocomplete="off"
+                placeholder="临时粘贴明文 App Key 即可复制即跑"
+                class="og-input border rounded-lg px-2.5 py-1 font-mono text-[11px] w-full"
+              />
+              <button
+                v-if="tempPlainKey"
+                type="button"
+                @click="tempPlainKey = ''"
+                class="og-btn-ghost px-2 py-1 rounded-lg border text-[10px] cursor-pointer shrink-0"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <label class="inline-flex items-center gap-2 cursor-pointer text-[11px]">
+            <input v-model="includeGovernanceHeaders" type="checkbox" />
+            <span>附带企业治理请求头（<code class="font-mono">X-OmniGate-User</code> / <code class="font-mono">X-OmniGate-Tags</code>，用于单员工配额与成本分摊）</span>
+          </label>
+        </div>
+
+        <!-- Structured .og-code-frame chrome (UI-10) -->
+        <div class="og-code-frame">
+          <div class="og-code-frame-bar">
+            <div class="flex items-center gap-2">
+              <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">{{ currentTabMeta.lang }}</span>
+              <span class="og-muted font-mono text-[10px] og-tabular">{{ codeLineCount }} lines</span>
+            </div>
+            <button
+              type="button"
+              @click="copyCode"
+              class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+              :style="copied ? 'color: var(--og-success-text)' : ''"
+            >
+              {{ copied ? '✓ 已复制' : '复制代码' }}
+            </button>
+          </div>
+          <pre class="og-code p-4 font-mono text-xs overflow-x-auto leading-relaxed">{{ code }}</pre>
+        </div>
       </div>
 
       <div class="px-5 py-3.5 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   api,
+  type CleanupPreviewData,
   type LogStorageConfigData,
   type LogStorageSettingsPayload,
   type StorageInfoData,
@@ -42,6 +43,12 @@ const lastResult = ref<{
   db_size_after_kb: number
 } | null>(null)
 
+// Dry-run cleanup preview state (UE-03)
+const cleanupPreview = ref<CleanupPreviewData | null>(null)
+const previewLoading = ref(false)
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewSeq = 0
+
 // Online pluggable log storage config state
 const cfgLoading = ref(false)
 const cfgLoaded = ref(false)
@@ -50,6 +57,7 @@ const cfgSaving = ref(false)
 const cfgTesting = ref(false)
 const cfgMeta = ref<LogStorageConfigData | null>(null)
 const testResult = ref<{ ok: boolean; document: StorageTierStatus; object: StorageTierStatus } | null>(null)
+const savedSnapshot = ref('')
 
 const form = reactive({
   doc_store_backend: 'inline',
@@ -72,9 +80,24 @@ const form = reactive({
   capture_full_response: false,
 })
 
+const clearFlags = reactive({
+  mongo_url: false,
+  es_api_key: false,
+  s3_secret_key: false,
+})
+
+function serializeSettingsState(): string {
+  return JSON.stringify({ ...form, clearFlags: { ...clearFlags } })
+}
+
+const isSettingsDirty = computed(() => cfgLoaded.value && savedSnapshot.value !== '' && serializeSettingsState() !== savedSnapshot.value)
+
 watch(
-  form,
+  [form, clearFlags],
   () => {
+    if (form.mongo_url.trim() && clearFlags.mongo_url) clearFlags.mongo_url = false
+    if (form.es_api_key.trim() && clearFlags.es_api_key) clearFlags.es_api_key = false
+    if (form.s3_secret_key.trim() && clearFlags.s3_secret_key) clearFlags.s3_secret_key = false
     if (testResult.value) testResult.value = null
   },
   { deep: true }
@@ -85,8 +108,22 @@ const hasExternalObjectStore = computed(() => {
   return backend !== 'inline'
 })
 
+const isObjectFormInline = computed(() => form.object_store_backend === 'inline')
+
 const docBackends = computed(() => cfgMeta.value?.available_backends?.document || ['inline', 'mongodb', 'elasticsearch'])
 const objectBackends = computed(() => cfgMeta.value?.available_backends?.object || ['inline', 'local', 's3'])
+
+const DOC_DRIVER_META: Record<string, { title: string; subtitle: string; badge: string }> = {
+  inline: { title: 'Inline 主库', subtitle: '写入关系型主库列，零外部依赖', badge: '内嵌' },
+  mongodb: { title: 'MongoDB', subtitle: '文档检索 + TTL 自动过期', badge: '外置' },
+  elasticsearch: { title: 'Elasticsearch', subtitle: '全文检索 + 按月滚动索引', badge: '外置' },
+}
+
+const OBJ_DRIVER_META: Record<string, { title: string; subtitle: string; badge: string }> = {
+  inline: { title: 'Inline 主库', subtitle: '仅存轻量摘要，不支持冷归档', badge: '内嵌' },
+  local: { title: '本地目录', subtitle: 'gzip 压缩落盘，支持离线归档', badge: '外置' },
+  s3: { title: 'S3 对象存储', subtitle: 'MinIO / OSS / COS / AWS / R2', badge: '外置' },
+}
 
 const parsedRetentionDays = computed(() => {
   if (retentionDays.value === '' || retentionDays.value === null || retentionDays.value === undefined) return NaN
@@ -107,18 +144,22 @@ function formatSizeKb(kb: number): string {
   return `${v.toFixed(1)} KB`
 }
 
-function backendLabel(kind: 'doc' | 'obj', name: string): string {
-  if (kind === 'doc') {
-    if (name === 'inline') return 'inline（默认：关系型主库内嵌列）'
-    if (name === 'mongodb') return 'mongodb（MongoDB 文档库 + TTL）'
-    if (name === 'elasticsearch') return 'elasticsearch（ES / OpenSearch 检索库）'
-    return name
-  }
-  if (name === 'inline') return 'inline（默认：关系型主库内嵌列）'
-  if (name === 'local') return 'local（本地目录 + gzip 压缩）'
-  if (name === 's3') return 's3（S3 兼容协议：MinIO / OSS / COS / AWS / R2）'
-  return name
+function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '暂无记录'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
+
+const oldestAuditAgeLabel = computed(() => {
+  const iso = info.value?.oldest_audit_at
+  if (!iso) return ''
+  const ts = new Date(iso).getTime()
+  if (Number.isNaN(ts)) return ''
+  const days = Math.max(0, Math.floor((Date.now() - ts) / 86_400_000))
+  return days === 0 ? '今日' : `约 ${days} 天前`
+})
 
 function applyS3Preset(preset: 'minio' | 'oss' | 'cos' | 'r2') {
   if (preset === 'minio') {
@@ -140,10 +181,56 @@ function applyS3Preset(preset: 'minio' | 'oss' | 'cos' | 'r2') {
   }
 }
 
-defineExpose({
-  requestClose: () => {
-    if (!isBusy.value) emit('close')
-  },
+async function confirmDiscardSettings(actionLabel: string): Promise<boolean> {
+  if (!isSettingsDirty.value) return true
+  if (!props.confirmAction) return true
+  return await props.confirmAction({
+    title: '存在未保存的存储引擎配置',
+    message: `「存储引擎配置」中有尚未保存的更改，确定放弃并${actionLabel}吗？`,
+    confirmText: '放弃更改',
+    tone: 'warn',
+  })
+}
+
+async function requestClose() {
+  if (isBusy.value) return
+  if (!(await confirmDiscardSettings('关闭窗口'))) return
+  emit('close')
+}
+
+defineExpose({ requestClose })
+
+async function fetchCleanupPreview() {
+  if (!isValidRetentionDays.value) {
+    cleanupPreview.value = null
+    return
+  }
+  const seq = ++previewSeq
+  previewLoading.value = true
+  try {
+    const res = await api.getCleanupPreview({
+      retention_days: parsedRetentionDays.value,
+      include_admin_audit: includeAdminAudit.value,
+      archive_before_delete: hasExternalObjectStore.value ? archiveBeforeDelete.value : false,
+    })
+    if (seq === previewSeq) cleanupPreview.value = res
+  } catch {
+    if (seq === previewSeq) cleanupPreview.value = null
+  } finally {
+    if (seq === previewSeq) previewLoading.value = false
+  }
+}
+
+function scheduleCleanupPreview() {
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = setTimeout(() => {
+    previewTimer = null
+    fetchCleanupPreview()
+  }, 280)
+}
+
+watch([parsedRetentionDays, includeAdminAudit, archiveBeforeDelete], () => {
+  if (activeTab.value === 'cleanup' && info.value) scheduleCleanupPreview()
 })
 
 async function loadInfo() {
@@ -154,6 +241,7 @@ async function loadInfo() {
     if (typeof info.value.archive_on_cleanup_default === 'boolean') {
       archiveBeforeDelete.value = info.value.archive_on_cleanup_default
     }
+    fetchCleanupPreview()
   } catch (e: unknown) {
     loadError.value = `读取存储状态失败：${e instanceof Error ? e.message : String(e)}`
     emit('toast', loadError.value, 'error')
@@ -182,6 +270,10 @@ function syncFormFromConfig(cfg: LogStorageConfigData) {
   form.s3_addressing_style = cfg.s3_addressing_style || 'auto'
   form.archive_on_cleanup = Boolean(cfg.archive_on_cleanup)
   form.capture_full_response = Boolean(cfg.capture_full_response)
+  clearFlags.mongo_url = false
+  clearFlags.es_api_key = false
+  clearFlags.s3_secret_key = false
+  savedSnapshot.value = serializeSettingsState()
 }
 
 async function loadSettings() {
@@ -198,11 +290,17 @@ async function loadSettings() {
   }
 }
 
-function switchTab(tab: 'cleanup' | 'settings') {
-  if (isBusy.value) return
+async function switchTab(tab: 'cleanup' | 'settings') {
+  if (isBusy.value || activeTab.value === tab) return
+  if (activeTab.value === 'settings' && tab === 'cleanup') {
+    if (!(await confirmDiscardSettings('切换页签'))) return
+    if (cfgMeta.value) syncFormFromConfig(cfgMeta.value)
+  }
   activeTab.value = tab
   if (tab === 'settings' && !cfgLoaded.value && !cfgLoading.value) {
     loadSettings()
+  } else if (tab === 'cleanup' && info.value) {
+    fetchCleanupPreview()
   }
 }
 
@@ -210,9 +308,11 @@ function buildSettingsPayload(): LogStorageSettingsPayload {
   return {
     doc_store_backend: form.doc_store_backend,
     mongo_url: form.mongo_url.trim(),
+    clear_mongo_url: clearFlags.mongo_url && !form.mongo_url.trim(),
     mongo_db: form.mongo_db.trim() || 'omnigate_logs',
     es_url: form.es_url.trim(),
     es_api_key: form.es_api_key.trim(),
+    clear_es_api_key: clearFlags.es_api_key && !form.es_api_key.trim(),
     es_index_prefix: form.es_index_prefix.trim() || 'omnigate',
     doc_ttl_days: Math.max(0, Math.min(3650, Number(form.doc_ttl_days) || 0)),
     object_store_backend: form.object_store_backend,
@@ -222,10 +322,11 @@ function buildSettingsPayload(): LogStorageSettingsPayload {
     s3_region: form.s3_region.trim() || 'us-east-1',
     s3_access_key: form.s3_access_key.trim(),
     s3_secret_key: form.s3_secret_key.trim(),
+    clear_s3_secret_key: clearFlags.s3_secret_key && !form.s3_secret_key.trim(),
     s3_prefix: form.s3_prefix.trim(),
     s3_addressing_style: form.s3_addressing_style,
     archive_on_cleanup: form.archive_on_cleanup,
-    capture_full_response: form.capture_full_response,
+    capture_full_response: form.object_store_backend === 'inline' ? false : form.capture_full_response,
   }
 }
 
@@ -246,6 +347,17 @@ async function runTestConnection() {
 
 async function saveSettings() {
   if (isBusy.value) return
+  const usesExternal = form.doc_store_backend !== 'inline' || form.object_store_backend !== 'inline'
+  if (usesExternal && !testResult.value?.ok && props.confirmAction) {
+    const ok = await props.confirmAction({
+      title: '尚未通过外部存储连接测试',
+      message: '当前配置了外部存储后端，建议先点击「测试连接」验证连通性；仍要直接保存并热生效吗？',
+      detail: '即使外部后端暂时不可达，网关仍会自动 Fail-Open 回落主库写入，但查询或归档功能将暂不可用。',
+      confirmText: '仍然保存并热生效',
+      tone: 'warn',
+    })
+    if (!ok) return
+  }
   cfgSaving.value = true
   try {
     const res = await api.updateLogStorageSettings(buildSettingsPayload())
@@ -326,11 +438,14 @@ async function runCleanup() {
 }
 
 onMounted(loadInfo)
+onUnmounted(() => {
+  if (previewTimer) clearTimeout(previewTimer)
+})
 </script>
 
 <template>
   <div
-    @click.self="!isBusy && $emit('close')"
+    @click.self="requestClose"
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-log-maint-title"
@@ -358,74 +473,138 @@ onMounted(loadInfo)
               :disabled="isBusy"
               @click="switchTab('settings')"
               :class="activeTab === 'settings' ? 'og-seg-active' : 'og-muted hover:opacity-90'"
-              class="px-3 py-1 rounded-md font-medium cursor-pointer transition"
+              class="px-3 py-1 rounded-md font-medium cursor-pointer transition inline-flex items-center gap-1.5"
             >
-              存储引擎配置
+              <span>存储引擎配置</span>
+              <span v-if="isSettingsDirty" class="w-1.5 h-1.5 rounded-full bg-amber-400" title="存在未保存更改" />
             </button>
           </div>
         </div>
-        <button type="button" :disabled="isBusy" aria-label="关闭日志维护窗口" @click="!isBusy && $emit('close')" class="og-icon-btn disabled:opacity-40">✕</button>
+        <button type="button" :disabled="isBusy" aria-label="关闭日志维护窗口" @click="requestClose" class="og-icon-btn disabled:opacity-40">✕</button>
       </div>
 
       <!-- TAB 1: Overview & Cleanup -->
       <div v-if="activeTab === 'cleanup'" class="p-5 overflow-y-auto flex-1 space-y-4">
-        <div v-if="loading" class="og-muted text-center py-4">读取存储状态中...</div>
+        <!-- Geometry-matched skeleton loader (UI-03) -->
+        <div v-if="loading" class="space-y-3" aria-label="读取存储状态中">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div v-for="i in 4" :key="i" class="og-skeleton border og-border rounded-xl h-16" />
+          </div>
+          <div class="og-skeleton border og-border rounded-xl h-28" />
+        </div>
         <div v-else-if="loadError" class="og-badge-danger rounded-xl p-3 flex items-center justify-between gap-2">
           <span>{{ loadError }}</span>
           <button type="button" @click="loadInfo" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer shrink-0">重试</button>
         </div>
-        <div v-else-if="info" class="space-y-3">
-          <div class="grid grid-cols-3 gap-2.5">
+        <div v-else-if="info" class="space-y-3.5">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div class="og-surface border rounded-xl p-3">
-              <div class="og-muted">代理调用日志</div>
+              <div class="og-muted text-[11px]">代理调用日志</div>
               <div class="text-base font-bold font-mono og-tabular mt-1">{{ info.audit_logs_count.toLocaleString() }}</div>
             </div>
             <div class="og-surface border rounded-xl p-3">
-              <div class="og-muted">管理操作审计</div>
+              <div class="og-muted text-[11px]">管理操作审计</div>
               <div class="text-base font-bold font-mono og-tabular mt-1">{{ info.admin_audit_logs_count.toLocaleString() }}</div>
             </div>
             <div class="og-surface border rounded-xl p-3">
-              <div class="og-muted">数据库体积</div>
+              <div class="og-muted text-[11px]">数据库体积</div>
               <div class="text-base font-bold font-mono og-tabular mt-1">{{ formatSizeKb(info.db_size_kb) }}</div>
+            </div>
+            <div class="og-surface border rounded-xl p-3">
+              <div class="og-muted text-[11px] flex items-center justify-between gap-1">
+                <span>最早日志</span>
+                <span v-if="oldestAuditAgeLabel" class="font-mono text-[10px]">{{ oldestAuditAgeLabel }}</span>
+              </div>
+              <div class="text-[11px] font-semibold font-mono og-tabular mt-1.5 truncate" :title="info.oldest_audit_at || ''">
+                {{ formatDateTime(info.oldest_audit_at) }}
+              </div>
             </div>
           </div>
 
-          <div v-if="info.log_storage" class="og-surface border rounded-xl p-3 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-semibold">三层可插拔日志存储引擎</span>
-              <div class="flex items-center gap-1.5">
+          <!-- Directional 3-tier storage topology strip (UI-03) -->
+          <div v-if="info.log_storage" class="og-surface border rounded-xl p-3.5 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold">三层可插拔日志存储引擎</span>
                 <span v-if="info.capture_full_response" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">
                   完整响应留存已开启
                 </span>
-                <button type="button" @click="switchTab('settings')" class="og-btn-ghost px-2 py-0.5 rounded border text-[11px] cursor-pointer">
-                  配置引擎 →
-                </button>
               </div>
+              <button type="button" @click="switchTab('settings')" class="og-btn-ghost px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer">
+                配置引擎 →
+              </button>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div class="border og-border rounded-lg p-2 space-y-0.5">
-                <div class="og-muted text-[10px]">关系型账本主库</div>
-                <div class="font-mono font-semibold flex items-center justify-between">
-                  <span>{{ info.log_storage.relational.backend }}</span>
-                  <span class="og-badge-success px-1.5 py-0.5 rounded text-[10px]">OK</span>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <!-- L1 Relational -->
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+                <div class="h-0.5 w-full" style="background-color: var(--og-accent)" />
+                <div class="p-2.5 space-y-1.5 flex-1">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L1 热账本</span>
+                    <span class="og-badge-success px-1.5 py-0.5 rounded text-[10px]">OK</span>
+                  </div>
+                  <div class="font-mono font-semibold text-xs">{{ info.log_storage.relational.backend }}</div>
+                  <div class="og-muted text-[10px] truncate" :title="info.log_storage.relational.detail">
+                    {{ info.log_storage.relational.detail || '主账本指标与聚合统计' }}
+                  </div>
                 </div>
               </div>
-              <div class="border og-border rounded-lg p-2 space-y-0.5" :title="info.log_storage.document.detail">
-                <div class="og-muted text-[10px]">文档 / 检索库</div>
-                <div class="font-mono font-semibold flex items-center justify-between">
-                  <span>{{ info.log_storage.document.backend }}</span>
-                  <span :class="info.log_storage.document.ok ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded text-[10px]">
-                    {{ info.log_storage.document.ok ? 'OK' : '异常' }}
-                  </span>
+              <!-- L2 Document -->
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+                <div class="h-0.5 w-full" style="background-color: var(--og-info-text)" />
+                <div class="p-2.5 space-y-1.5 flex-1">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="og-badge-info px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L2 温检索</span>
+                    <span
+                      :class="info.log_storage.document.ok ? 'og-badge-success' : 'og-badge-danger'"
+                      class="px-1.5 py-0.5 rounded text-[10px]"
+                    >
+                      {{ info.log_storage.document.ok ? 'OK' : '异常' }}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="font-mono font-semibold text-xs">{{ info.log_storage.document.backend }}</span>
+                    <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">
+                      {{ info.log_storage.document.backend === 'inline' ? '主库内嵌' : '外置' }}
+                    </span>
+                  </div>
+                  <div
+                    class="text-[10px] truncate"
+                    :class="info.log_storage.document.ok ? 'og-muted' : ''"
+                    :style="!info.log_storage.document.ok ? 'color: var(--og-danger-text)' : ''"
+                    :title="info.log_storage.document.detail"
+                  >
+                    {{ info.log_storage.document.detail || '插件链路与质检明细' }}
+                  </div>
                 </div>
               </div>
-              <div class="border og-border rounded-lg p-2 space-y-0.5" :title="info.log_storage.object.detail">
-                <div class="og-muted text-[10px]">对象存储</div>
-                <div class="font-mono font-semibold flex items-center justify-between">
-                  <span>{{ info.log_storage.object.backend }}</span>
-                  <span :class="info.log_storage.object.ok ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded text-[10px]">
-                    {{ info.log_storage.object.ok ? 'OK' : '异常' }}
-                  </span>
+              <!-- L3 Object -->
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+                <div class="h-0.5 w-full" style="background-color: var(--og-success-text)" />
+                <div class="p-2.5 space-y-1.5 flex-1">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="og-badge-success px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L3 冷归档</span>
+                    <span
+                      :class="info.log_storage.object.ok ? 'og-badge-success' : 'og-badge-danger'"
+                      class="px-1.5 py-0.5 rounded text-[10px]"
+                    >
+                      {{ info.log_storage.object.ok ? 'OK' : '异常' }}
+                    </span>
+                  </div>
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="font-mono font-semibold text-xs">{{ info.log_storage.object.backend }}</span>
+                    <span class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">
+                      {{ info.log_storage.object.backend === 'inline' ? '主库内嵌' : '外置' }}
+                    </span>
+                  </div>
+                  <div
+                    class="text-[10px] truncate"
+                    :class="info.log_storage.object.ok ? 'og-muted' : ''"
+                    :style="!info.log_storage.object.ok ? 'color: var(--og-danger-text)' : ''"
+                    :title="info.log_storage.object.detail"
+                  >
+                    {{ info.log_storage.object.detail || '完整载荷与离线归档' }}
+                  </div>
                 </div>
               </div>
             </div>
@@ -453,16 +632,51 @@ onMounted(loadInfo)
               min="0"
               max="3650"
               :class="!isValidRetentionDays ? 'og-input-error' : ''"
-              class="og-input border rounded-lg px-2.5 py-1 w-24 font-mono"
+              class="og-input border rounded-lg px-2.5 py-1 w-24 font-mono og-tabular"
             />
           </div>
           <div v-if="!isValidRetentionDays" class="text-[11px]" style="color: var(--og-danger-text)">
             请输入 0 ~ 3650 之间的整数保留天数。
           </div>
 
-          <div v-if="parsedRetentionDays === 0" class="og-badge-danger px-3 py-2 rounded-lg">
-            高危提示：保留天数为 0 将清空全部历史审计日志，请确认后再操作！
+          <!-- Dry-Run Cleanup Preview Banner (UE-03) -->
+          <div v-if="parsedRetentionDays === 0" class="og-badge-danger px-3 py-2.5 rounded-xl space-y-1">
+            <div class="font-semibold">高危提示：保留天数为 0 将清空全部历史审计日志！</div>
+            <div v-if="cleanupPreview" class="font-mono text-[11px] og-tabular">
+              预计删除：代理日志 {{ cleanupPreview.audit_logs_count.toLocaleString() }} 条
+              <template v-if="includeAdminAudit"> · 管理审计 {{ cleanupPreview.admin_audit_logs_count.toLocaleString() }} 条</template>
+              <template v-if="cleanupPreview.quality_eval_count || cleanupPreview.shadow_compare_count">
+                · 抽检/影子 {{ (cleanupPreview.quality_eval_count + cleanupPreview.shadow_compare_count).toLocaleString() }} 条
+              </template>
+              · {{ cleanupPreview.will_archive ? `清理前归档至 ${cleanupPreview.object_store_backend}` : '不会归档' }}
+            </div>
           </div>
+          <div
+            v-else-if="isValidRetentionDays && (cleanupPreview || previewLoading)"
+            class="og-callout-info rounded-xl px-3.5 py-2.5 text-[11px] leading-relaxed"
+          >
+            <div v-if="previewLoading && !cleanupPreview" class="og-muted">正在预估清理影响条数...</div>
+            <template v-else-if="cleanupPreview">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold">清理影响预估（Dry-Run）</span>
+                <span class="font-mono og-muted og-tabular">截止时间：{{ formatDateTime(cleanupPreview.cutoff_at) }}</span>
+              </div>
+              <div class="mt-1 font-mono og-tabular">
+                <template v-if="cleanupPreview.total_records_count === 0">
+                  <span class="og-muted">当前无早于该时间点的超期日志，执行清理不会删除数据。</span>
+                </template>
+                <template v-else>
+                  将清理代理日志 <strong>{{ cleanupPreview.audit_logs_count.toLocaleString() }}</strong> 条
+                  <template v-if="includeAdminAudit">、管理审计 <strong>{{ cleanupPreview.admin_audit_logs_count.toLocaleString() }}</strong> 条</template>
+                  <template v-if="cleanupPreview.quality_eval_count + cleanupPreview.shadow_compare_count > 0">
+                    、抽检/影子 <strong>{{ (cleanupPreview.quality_eval_count + cleanupPreview.shadow_compare_count).toLocaleString() }}</strong> 条
+                  </template>
+                  （{{ cleanupPreview.will_archive ? `清理前将归档至 ${cleanupPreview.object_store_backend}` : '不执行对象归档' }}）
+                </template>
+              </div>
+            </template>
+          </div>
+
           <label class="flex items-center gap-2 cursor-pointer pt-1">
             <input v-model="includeAdminAudit" :disabled="cleaning" type="checkbox" />
             <span>同时清理超期的「管理操作审计」记录（默认仅清理代理调用日志）</span>
@@ -485,7 +699,7 @@ onMounted(loadInfo)
 
         <div v-if="lastResult" class="og-badge-success rounded-xl p-3 space-y-1">
           <div class="font-semibold">最近一次清理结果</div>
-          <div>
+          <div class="og-tabular">
             已删除代理日志 <span class="font-mono font-semibold">{{ lastResult.deleted_audit_logs.toLocaleString() }}</span> 条，
             管理审计 <span class="font-mono font-semibold">{{ lastResult.deleted_admin_audit_logs.toLocaleString() }}</span> 条
             （库体积 {{ formatSizeKb(lastResult.db_size_before_kb) }} → {{ formatSizeKb(lastResult.db_size_after_kb) }}）。
@@ -499,15 +713,22 @@ onMounted(loadInfo)
 
       <!-- TAB 2: Pluggable Storage Engine Configuration -->
       <div v-else class="p-5 overflow-y-auto flex-1 space-y-4">
-        <div v-if="cfgLoading" class="og-muted text-center py-6">加载存储引擎配置中...</div>
+        <div v-if="cfgLoading" class="space-y-3" aria-label="加载存储引擎配置中">
+          <div class="og-skeleton border og-border rounded-xl h-14" />
+          <div class="og-skeleton border og-border rounded-xl h-36" />
+          <div class="og-skeleton border og-border rounded-xl h-36" />
+        </div>
         <div v-else-if="cfgError" class="og-badge-danger rounded-xl p-3 flex items-center justify-between gap-2">
           <span>{{ cfgError }}</span>
           <button type="button" @click="loadSettings" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer shrink-0">重试</button>
         </div>
         <template v-else>
-          <div class="og-surface border rounded-xl p-3 flex items-center justify-between gap-2">
-            <div>
-              <div class="font-semibold">关系型账本主库（只读）</div>
+          <div class="og-surface border rounded-xl p-3.5 flex items-center justify-between gap-2">
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L1</span>
+                <span class="font-semibold">关系型账本主库（只读）</span>
+              </div>
               <div class="og-muted text-[11px]">由启动环境变量 <span class="font-mono">OMNIGATE_DATABASE_URL</span> 决定（SQLite / PostgreSQL / MySQL）。</div>
             </div>
             <span class="og-badge-accent px-2 py-0.5 rounded font-mono font-semibold">
@@ -515,33 +736,71 @@ onMounted(loadInfo)
             </span>
           </div>
 
-          <!-- Document / Search Store -->
+          <!-- L2 Document / Search Store -->
           <div class="og-surface border rounded-xl p-3.5 space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div>
-                <div class="font-semibold">文档 / 检索库（插件链路、质检与影子对比明细）</div>
-                <div class="og-muted text-[11px]">写入失败自动 Fail-Open 回落主库，不阻塞代理转发。</div>
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="og-badge-info px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L2</span>
+                <span class="font-semibold">文档 / 检索库（插件链路、质检与影子对比明细）</span>
               </div>
+              <div class="og-muted text-[11px]">写入失败自动 Fail-Open 回落主库，不阻塞代理转发。</div>
             </div>
-            <div>
-              <label class="block og-muted mb-1">文档库驱动</label>
-              <select v-model="form.doc_store_backend" :disabled="isBusy" class="og-input border rounded-lg px-2.5 py-1.5 w-full">
-                <option v-for="b in docBackends" :key="b" :value="b">{{ backendLabel('doc', b) }}</option>
-              </select>
+            <!-- 3-option segmented driver cards (UI-03) -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                v-for="b in docBackends"
+                :key="b"
+                type="button"
+                :disabled="isBusy"
+                @click="form.doc_store_backend = b"
+                :class="form.doc_store_backend === b ? 'og-card-selected' : 'og-card hover:border-[var(--og-border-strong)]'"
+                class="border rounded-xl p-2.5 text-left cursor-pointer transition space-y-1 disabled:opacity-50"
+              >
+                <div class="flex items-center justify-between gap-1">
+                  <span class="font-semibold">{{ DOC_DRIVER_META[b]?.title || b }}</span>
+                  <span
+                    :class="form.doc_store_backend === b ? 'og-badge-accent' : 'og-surface og-muted border'"
+                    class="px-1.5 py-0.5 rounded text-[10px]"
+                  >
+                    {{ form.doc_store_backend === b ? '✓ 已选' : (DOC_DRIVER_META[b]?.badge || b) }}
+                  </span>
+                </div>
+                <div class="og-muted text-[10px] leading-snug">{{ DOC_DRIVER_META[b]?.subtitle || b }}</div>
+              </button>
             </div>
 
             <div v-if="form.doc_store_backend === 'mongodb'" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div class="sm:col-span-2">
-                <label class="block og-muted mb-1">
-                  MongoDB 连接 URI
-                  <span v-if="cfgMeta?.has_mongo_url" class="og-badge-success px-1.5 py-0.5 rounded text-[10px] ml-1">已加密保存，留空保持不变</span>
-                </label>
+                <div class="flex items-center justify-between gap-2 mb-1">
+                  <label class="og-muted flex items-center gap-1.5">
+                    <span>MongoDB 连接 URI</span>
+                    <span
+                      v-if="cfgMeta?.has_mongo_url && !clearFlags.mongo_url"
+                      class="og-badge-success px-1.5 py-0.5 rounded text-[10px]"
+                    >
+                      已加密保存，留空保持不变
+                    </span>
+                    <span v-else-if="clearFlags.mongo_url" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">
+                      保存后将清除已存 URI
+                    </span>
+                  </label>
+                  <button
+                    v-if="cfgMeta?.has_mongo_url"
+                    type="button"
+                    :disabled="isBusy"
+                    @click="clearFlags.mongo_url = !clearFlags.mongo_url"
+                    class="og-action-link text-[11px]"
+                    :style="clearFlags.mongo_url ? 'color: var(--og-accent-text)' : 'color: var(--og-danger-text)'"
+                  >
+                    {{ clearFlags.mongo_url ? '撤销清除' : '清除已存密钥' }}
+                  </button>
+                </div>
                 <input
                   v-model="form.mongo_url"
                   :disabled="isBusy"
                   type="password"
                   autocomplete="off"
-                  :placeholder="cfgMeta?.mongo_url_masked || 'mongodb://user:pass@127.0.0.1:27017'"
+                  :placeholder="clearFlags.mongo_url ? '已标记清除（输入新 URI 可取消清除）' : (cfgMeta?.mongo_url_masked || 'mongodb://user:pass@127.0.0.1:27017')"
                   class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono"
                 />
               </div>
@@ -551,7 +810,7 @@ onMounted(loadInfo)
               </div>
               <div>
                 <label class="block og-muted mb-1">TTL 自动过期天数（0=不过期）</label>
-                <input v-model.number="form.doc_ttl_days" :disabled="isBusy" type="number" min="0" max="3650" class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono" />
+                <input v-model.number="form.doc_ttl_days" :disabled="isBusy" type="number" min="0" max="3650" class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono og-tabular" />
               </div>
             </div>
 
@@ -567,16 +826,36 @@ onMounted(loadInfo)
                 />
               </div>
               <div>
-                <label class="block og-muted mb-1">
-                  API Key / Authorization（可选）
-                  <span v-if="cfgMeta?.has_es_api_key" class="og-badge-success px-1.5 py-0.5 rounded text-[10px] ml-1">已加密保存</span>
-                </label>
+                <div class="flex items-center justify-between gap-1 mb-1">
+                  <label class="og-muted flex items-center gap-1">
+                    <span>API Key（可选）</span>
+                    <span
+                      v-if="cfgMeta?.has_es_api_key && !clearFlags.es_api_key"
+                      class="og-badge-success px-1.5 py-0.5 rounded text-[10px]"
+                    >
+                      已保存
+                    </span>
+                    <span v-else-if="clearFlags.es_api_key" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">
+                      将清除
+                    </span>
+                  </label>
+                  <button
+                    v-if="cfgMeta?.has_es_api_key"
+                    type="button"
+                    :disabled="isBusy"
+                    @click="clearFlags.es_api_key = !clearFlags.es_api_key"
+                    class="og-action-link text-[10px]"
+                    :style="clearFlags.es_api_key ? 'color: var(--og-accent-text)' : 'color: var(--og-danger-text)'"
+                  >
+                    {{ clearFlags.es_api_key ? '撤销' : '清除密钥' }}
+                  </button>
+                </div>
                 <input
                   v-model="form.es_api_key"
                   :disabled="isBusy"
                   type="password"
                   autocomplete="off"
-                  :placeholder="cfgMeta?.has_es_api_key ? '留空保持原有密钥不变' : 'ApiKey xxx 或 Bearer xxx'"
+                  :placeholder="clearFlags.es_api_key ? '保存后清除旧密钥' : (cfgMeta?.has_es_api_key ? '留空保持原有密钥不变' : 'ApiKey xxx 或 Bearer xxx')"
                   class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono"
                 />
               </div>
@@ -587,17 +866,37 @@ onMounted(loadInfo)
             </div>
           </div>
 
-          <!-- Object Storage -->
+          <!-- L3 Object Storage -->
           <div class="og-surface border rounded-xl p-3.5 space-y-3">
-            <div>
-              <div class="font-semibold">对象存储（重放快照、完整响应、批处理文件与冷归档）</div>
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="og-badge-success px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold">L3</span>
+                <span class="font-semibold">对象存储（重放快照、完整响应、批处理文件与冷归档）</span>
+              </div>
               <div class="og-muted text-[11px]">自动 gzip 压缩存储，历史数据双读兼容。</div>
             </div>
-            <div>
-              <label class="block og-muted mb-1">对象存储驱动</label>
-              <select v-model="form.object_store_backend" :disabled="isBusy" class="og-input border rounded-lg px-2.5 py-1.5 w-full">
-                <option v-for="b in objectBackends" :key="b" :value="b">{{ backendLabel('obj', b) }}</option>
-              </select>
+            <!-- 3-option segmented driver cards (UI-03) -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                v-for="b in objectBackends"
+                :key="b"
+                type="button"
+                :disabled="isBusy"
+                @click="form.object_store_backend = b"
+                :class="form.object_store_backend === b ? 'og-card-selected' : 'og-card hover:border-[var(--og-border-strong)]'"
+                class="border rounded-xl p-2.5 text-left cursor-pointer transition space-y-1 disabled:opacity-50"
+              >
+                <div class="flex items-center justify-between gap-1">
+                  <span class="font-semibold">{{ OBJ_DRIVER_META[b]?.title || b }}</span>
+                  <span
+                    :class="form.object_store_backend === b ? 'og-badge-accent' : 'og-surface og-muted border'"
+                    class="px-1.5 py-0.5 rounded text-[10px]"
+                  >
+                    {{ form.object_store_backend === b ? '✓ 已选' : (OBJ_DRIVER_META[b]?.badge || b) }}
+                  </span>
+                </div>
+                <div class="og-muted text-[10px] leading-snug">{{ OBJ_DRIVER_META[b]?.subtitle || b }}</div>
+              </button>
             </div>
 
             <div v-if="form.object_store_backend === 'local'">
@@ -631,16 +930,36 @@ onMounted(loadInfo)
                   <input v-model="form.s3_access_key" :disabled="isBusy" type="text" autocomplete="off" placeholder="AKIA / LTAI / minioadmin" class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono" />
                 </div>
                 <div>
-                  <label class="block og-muted mb-1">
-                    Secret Key
-                    <span v-if="cfgMeta?.has_s3_secret_key" class="og-badge-success px-1.5 py-0.5 rounded text-[10px] ml-1">已加密保存</span>
-                  </label>
+                  <div class="flex items-center justify-between gap-1 mb-1">
+                    <label class="og-muted flex items-center gap-1">
+                      <span>Secret Key</span>
+                      <span
+                        v-if="cfgMeta?.has_s3_secret_key && !clearFlags.s3_secret_key"
+                        class="og-badge-success px-1.5 py-0.5 rounded text-[10px]"
+                      >
+                        已保存
+                      </span>
+                      <span v-else-if="clearFlags.s3_secret_key" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">
+                        将清除
+                      </span>
+                    </label>
+                    <button
+                      v-if="cfgMeta?.has_s3_secret_key"
+                      type="button"
+                      :disabled="isBusy"
+                      @click="clearFlags.s3_secret_key = !clearFlags.s3_secret_key"
+                      class="og-action-link text-[10px]"
+                      :style="clearFlags.s3_secret_key ? 'color: var(--og-accent-text)' : 'color: var(--og-danger-text)'"
+                    >
+                      {{ clearFlags.s3_secret_key ? '撤销' : '清除密钥' }}
+                    </button>
+                  </div>
                   <input
                     v-model="form.s3_secret_key"
                     :disabled="isBusy"
                     type="password"
                     autocomplete="off"
-                    :placeholder="cfgMeta?.has_s3_secret_key ? '留空保持原有密钥不变' : '填写 Secret Key'"
+                    :placeholder="clearFlags.s3_secret_key ? '保存后清除旧密钥' : (cfgMeta?.has_s3_secret_key ? '留空保持原有密钥不变' : '填写 Secret Key')"
                     class="og-input border rounded-lg px-2.5 py-1.5 w-full font-mono"
                   />
                 </div>
@@ -660,16 +979,52 @@ onMounted(loadInfo)
             </div>
           </div>
 
-          <!-- Policy Switches -->
-          <div class="og-surface border rounded-xl p-3.5 space-y-2">
-            <label class="flex items-center gap-2 cursor-pointer">
-              <input v-model="form.archive_on_cleanup" :disabled="isBusy" type="checkbox" />
-              <span>清理超期日志前默认归档为 <span class="font-mono">.jsonl.gz</span> 到对象存储</span>
-            </label>
-            <label class="flex items-center gap-2 cursor-pointer">
-              <input v-model="form.capture_full_response" :disabled="isBusy" type="checkbox" />
-              <span>启用脱敏完整模型回复（Response + Reasoning）留存至对象存储（需启用 local / s3）</span>
-            </label>
+          <!-- Policy Switches using .og-switch rows (UI-03 + UE-03 inline guard) -->
+          <div class="og-surface border rounded-xl divide-y og-border overflow-hidden">
+            <div
+              class="px-3.5 py-3 flex items-center justify-between gap-3"
+              :class="isObjectFormInline ? 'opacity-60' : ''"
+            >
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-medium">清理前自动打包归档（<span class="font-mono">.jsonl.gz</span>）</div>
+                <div class="og-muted text-[11px]">
+                  {{ isObjectFormInline ? '需先将 L3 对象存储切换为 local 或 s3 后生效' : '执行日志清理前自动导出压缩归档到 L3 对象存储' }}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="form.archive_on_cleanup && !isObjectFormInline"
+                :disabled="isBusy || isObjectFormInline"
+                :data-on="form.archive_on_cleanup && !isObjectFormInline"
+                @click="form.archive_on_cleanup = !form.archive_on_cleanup"
+                class="og-switch disabled:opacity-50"
+              >
+                <span class="og-switch-knob" />
+              </button>
+            </div>
+            <div
+              class="px-3.5 py-3 flex items-center justify-between gap-3"
+              :class="isObjectFormInline ? 'opacity-60' : ''"
+            >
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-medium">完整脱敏模型回复留存（Response + Reasoning）</div>
+                <div class="og-muted text-[11px]">
+                  {{ isObjectFormInline ? '需先将 L3 对象存储切换为 local 或 s3 后才可开启' : '将脱敏后的完整模型回复与思考链压缩写入 L3，供审计抽屉按需查阅' }}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="form.capture_full_response && !isObjectFormInline"
+                :disabled="isBusy || isObjectFormInline"
+                :data-on="form.capture_full_response && !isObjectFormInline"
+                @click="form.capture_full_response = !form.capture_full_response"
+                class="og-switch disabled:opacity-50"
+              >
+                <span class="og-switch-knob" />
+              </button>
+            </div>
           </div>
 
           <!-- Test / Live Health Result -->
@@ -686,20 +1041,21 @@ onMounted(loadInfo)
       </div>
 
       <!-- Footer -->
-      <div class="px-5 py-3.5 border-t og-border flex items-center justify-between gap-2 shrink-0">
-        <span v-if="activeTab === 'settings' && cfgMeta" class="og-muted text-[11px]">
-          当前配置来源：{{ cfgMeta.source === 'database' ? '控制台持久化（加密）' : '环境变量默认' }}
+      <div class="px-5 py-3.5 border-t og-border flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <span v-if="activeTab === 'settings' && cfgMeta" class="og-muted text-[11px] flex items-center gap-2">
+          <span>配置来源：{{ cfgMeta.source === 'database' ? '控制台持久化（加密）' : '环境变量默认' }}</span>
+          <span v-if="isSettingsDirty" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">未保存</span>
         </span>
         <span v-else />
         <div class="flex items-center gap-2">
-          <button type="button" :disabled="isBusy" @click="!isBusy && $emit('close')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">关闭</button>
+          <button type="button" :disabled="isBusy" @click="requestClose" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50">关闭</button>
           <template v-if="activeTab === 'cleanup'">
             <button
               type="button"
               @click="runCleanup"
               :disabled="cleaning || !isValidRetentionDays"
-              :class="parsedRetentionDays === 0 ? 'bg-rose-600 hover:bg-rose-500' : 'bg-amber-600 hover:bg-amber-500'"
-              class="text-white px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+              :class="parsedRetentionDays === 0 ? 'og-btn-danger' : 'og-btn-warn'"
+              class="px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
             >
               {{
                 cleaning

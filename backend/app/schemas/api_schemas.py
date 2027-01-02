@@ -61,6 +61,9 @@ class PlaygroundChatRequest(BaseModel):
     enable_thinking: bool | None = None
     stream: bool = False
     simulate_429: bool = False
+    caller_user: str | None = Field(default=None, max_length=120)
+    cost_tags: str | list[str] | None = None
+    caller_trace_id: str | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def _strip_internal_extra_keys(self) -> "PlaygroundChatRequest":

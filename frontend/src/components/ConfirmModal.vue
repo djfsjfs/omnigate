@@ -95,9 +95,9 @@ function handleDialogKeydown(e: KeyboardEvent) {
           @click="$emit('confirm')"
           :class="
             tone === 'danger'
-              ? 'bg-rose-600 hover:bg-rose-500 text-white'
+              ? 'og-btn-danger'
               : tone === 'warn'
-                ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                ? 'og-btn-warn'
                 : 'og-btn-primary'
           "
           class="px-4 py-1.5 rounded-lg font-medium cursor-pointer transition"

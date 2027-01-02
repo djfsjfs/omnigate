@@ -401,11 +401,25 @@ class LogStorageFacade:
         plugin_trace: list[dict[str, Any]],
         replay_payload_json: str,
         full_response_payload: dict[str, Any] | None = None,
+        billing_breakdown: dict[str, Any] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> AuditArtifactRefs:
+        inline_payload_json = replay_payload_json
+        payload_obj: dict[str, Any] | None = None
+        if replay_payload_json:
+            parsed = _safe_json_loads(replay_payload_json, None)
+            if isinstance(parsed, dict):
+                payload_obj = dict(parsed)
+        if billing_breakdown:
+            if payload_obj is None:
+                payload_obj = {}
+            payload_obj["billing_breakdown"] = billing_breakdown
+            if not self._blob_store.is_external:
+                inline_payload_json = json.dumps(payload_obj, ensure_ascii=False)
+
         refs = AuditArtifactRefs(
             inline_trace_json=json.dumps(plugin_trace, ensure_ascii=False),
-            inline_payload_json=replay_payload_json,
+            inline_payload_json=inline_payload_json,
         )
 
         # 1. Document store: plugin_trace + searchable metadata (Fail-Open fallback to inline column)
@@ -429,23 +443,19 @@ class LogStorageFacade:
                     exc,
                 )
 
-        # 2. Object store: replay snapshot + optional full response (Fail-Open fallback to inline column)
+        # 2. Object store: replay snapshot + optional full response + billing breakdown (Fail-Open fallback)
         if self._blob_store.is_external:
-            payload_obj: dict[str, Any] | None = None
-            if replay_payload_json:
-                parsed = _safe_json_loads(replay_payload_json, None)
-                if isinstance(parsed, dict):
-                    payload_obj = dict(parsed)
+            ext_payload_obj: dict[str, Any] | None = dict(payload_obj) if payload_obj is not None else None
             if full_response_payload:
-                if payload_obj is None:
-                    payload_obj = {}
-                payload_obj["response_capture"] = full_response_payload
+                if ext_payload_obj is None:
+                    ext_payload_obj = {}
+                ext_payload_obj["response_capture"] = full_response_payload
 
-            if payload_obj is not None:
+            if ext_payload_obj is not None:
                 day_path = datetime.now(timezone.utc).strftime("%Y/%m/%d")
                 obj_key = f"replay/{day_path}/{request_id}.json.gz"
                 try:
-                    uri = await self._blob_store.put_json_gz(obj_key, payload_obj)
+                    uri = await self._blob_store.put_json_gz(obj_key, ext_payload_obj)
                     if uri:
                         refs.payload_uri = uri
                         refs.inline_payload_json = ""

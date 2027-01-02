@@ -161,11 +161,46 @@ export interface BillingSimulateResult {
   matched_tier: string
   formula_used: string
   extracted_metrics: Record<string, unknown>
+  extracted_sources?: Record<string, string>
   base_cost_cny: number
   applied_discount: number
   in_off_peak: boolean
   cost_cny: number
   summary: string
+}
+
+export interface CleanupPreviewData {
+  retention_days: number
+  include_admin_audit: boolean
+  clear_all: boolean
+  cutoff_at: string
+  audit_logs_count: number
+  admin_audit_logs_count: number
+  quality_eval_count: number
+  shadow_compare_count: number
+  total_records_count: number
+  will_archive: boolean
+  archive_on_cleanup_default: boolean
+  object_store_backend: string
+  doc_store_backend: string
+  will_cleanup_doc_store: boolean
+}
+
+export interface BillingBreakdownData {
+  source?: 'recorded' | 'synthesized' | string
+  billing_mode?: string
+  plugin_name?: string
+  matched_tier?: string
+  formula_used?: string
+  extracted_metrics?: Record<string, unknown>
+  extracted_sources?: Record<string, string>
+  base_cost_cny?: number
+  applied_discount?: number
+  in_off_peak?: boolean
+  free_tokens_consumed?: number
+  cutoff_reason?: string
+  cost_cny?: number
+  summary?: string
 }
 
 export interface ModelSummaryItem {
@@ -1062,6 +1097,8 @@ export const api = {
     status?: string
     q?: string
     model?: string
+    plugin?: string
+    hours?: number
     limit?: number
     offset?: number
   }) => {
@@ -1070,6 +1107,8 @@ export const api = {
     if (params.status && params.status !== 'all') qs.set('status', params.status)
     if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     if (params.model && params.model.trim()) qs.set('model', params.model.trim())
+    if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
+    if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
     qs.set('limit', String(params.limit ?? 25))
     qs.set('offset', String(params.offset ?? 0))
     return req<PaginatedLogsResponse>(`/api/logs?${qs.toString()}`)
@@ -1188,6 +1227,20 @@ export const api = {
       config: LogStorageConfigData
       health: NonNullable<StorageInfoData['log_storage']>
     }>('/api/settings/log-storage', { method: 'PUT', body: JSON.stringify(body) }),
+  getCleanupPreview: (params: {
+    retention_days: number
+    include_admin_audit?: boolean
+    archive_before_delete?: boolean
+  }) => {
+    const qs = new URLSearchParams({
+      retention_days: String(params.retention_days),
+      include_admin_audit: params.include_admin_audit ? 'true' : 'false',
+    })
+    if (typeof params.archive_before_delete === 'boolean') {
+      qs.set('archive_before_delete', params.archive_before_delete ? 'true' : 'false')
+    }
+    return req<CleanupPreviewData>(`/api/maintenance/cleanup-preview?${qs.toString()}`)
+  },
   cleanupLogs: (body: {
     retention_days: number
     include_admin_audit?: boolean
@@ -1351,6 +1404,7 @@ export const api = {
         reasoning_text?: string
         finish_reason?: string
       } | null
+      billing_breakdown?: BillingBreakdownData | null
     }>(`/api/logs/${logId}/replay-payload`),
 
   getBatchJobs: () => req<{ items: BatchJobItem[] }>('/api/batches'),

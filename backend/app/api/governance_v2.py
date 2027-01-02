@@ -643,13 +643,52 @@ async def get_log_replay_payload(
         raise HTTPException(status_code=403, detail="权限不足：当前数据范围无权查看该请求的回放负载")
     loaded = await log_storage.load_audit_payload(row)
     response_capture = loaded.get("response_capture") if isinstance(loaded, dict) else None
+    recorded_billing = loaded.get("billing_breakdown") if isinstance(loaded, dict) else None
+    if not isinstance(recorded_billing, dict):
+        tags_list = [t.strip() for t in (row.tags or "").split(",") if t.strip()]
+        inferred_mode = next(
+            (t.split(":", 1)[1] for t in tags_list if t.startswith("billing:") and ":" in t),
+            "realtime_ws" if "realtime_ws" in tags_list else ("cache_hit" if "cache_hit" in tags_list else "token"),
+        )
+        traces = (await log_storage.load_audit_traces([row])).get(row.request_id, [])
+        billing_detail = next(
+            (
+                str(t.get("detail") or "")
+                for t in reversed(traces)
+                if isinstance(t, dict) and t.get("plugin") in {"billing_audit", "realtime_ws"}
+            ),
+            "",
+        )
+        recorded_billing = {
+            "source": "synthesized",
+            "billing_mode": inferred_mode,
+            "plugin_name": "realtime_ws" if inferred_mode == "realtime_ws" else "",
+            "matched_tier": "",
+            "formula_used": "",
+            "extracted_metrics": {
+                "prompt_tokens": int(row.prompt_tokens or 0),
+                "completion_tokens": int(row.completion_tokens or 0),
+                "cached_tokens": int(getattr(row, "cached_tokens", 0) or 0),
+                "cache_write_tokens": int(getattr(row, "cache_write_tokens", 0) or 0),
+            },
+            "extracted_sources": {},
+            "base_cost_cny": round(float(row.cost_cny or 0.0), 6),
+            "applied_discount": 1.0,
+            "in_off_peak": False,
+            "free_tokens_consumed": int(getattr(row, "free_tokens_consumed", 0) or 0),
+            "cost_cny": round(float(row.cost_cny or 0.0), 6),
+            "summary": billing_detail or f"¥{float(row.cost_cny or 0.0):.6f}",
+        }
+
+    _internal_envelope_keys = {"response_capture", "billing_breakdown"}
     if isinstance(loaded, dict) and loaded.get("messages"):
-        clean_payload = {k: v for k, v in loaded.items() if k != "response_capture"}
+        clean_payload = {k: v for k, v in loaded.items() if k not in _internal_envelope_keys}
         return {
             "full_captured": True,
             "payload": clean_payload,
             "payload_uri": getattr(row, "payload_uri", "") or "",
             "response_capture": response_capture,
+            "billing_breakdown": recorded_billing,
         }
     return {
         "full_captured": False,
@@ -661,6 +700,7 @@ async def get_log_replay_payload(
         },
         "payload_uri": getattr(row, "payload_uri", "") or "",
         "response_capture": response_capture,
+        "billing_breakdown": recorded_billing,
     }
 
 

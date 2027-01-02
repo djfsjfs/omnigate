@@ -269,6 +269,12 @@ function errMsg(e: unknown): string {
 const qualityConfigLoaded = ref(false)
 const otelLoaded = ref(false)
 const ssoLoaded = ref(false)
+const qualityConfigSaved = ref('')
+const otelSaved = ref('')
+const ssoSaved = ref('')
+const v2TabsRef = ref<{ hasUnsavedChanges: () => boolean; resetDrafts: () => void } | null>(null)
+const v2Dirty = ref(false)
+const mcpWhitelistDrafts = ref<Record<number, string[]>>({})
 
 async function loadTabData(tab: HubTab) {
   const seq = ++loadSeq
@@ -301,6 +307,7 @@ async function loadTabData(tab: HubTab) {
       if (seq !== loadSeq) return
       if (cfgRes.status === 'fulfilled' && cfgRes.value?.config) {
         qualityConfig.value = { ...cfgRes.value.config }
+        qualityConfigSaved.value = JSON.stringify(qualityConfig.value)
         qualityConfigLoaded.value = true
       }
       if (listRes.status === 'fulfilled' && listRes.value) {
@@ -308,6 +315,7 @@ async function loadTabData(tab: HubTab) {
         qualityByModel.value = listRes.value.by_model || []
         if (listRes.value.config) {
           qualityConfig.value = { ...listRes.value.config }
+          qualityConfigSaved.value = JSON.stringify(qualityConfig.value)
           qualityConfigLoaded.value = true
         }
       }
@@ -333,6 +341,7 @@ async function loadTabData(tab: HubTab) {
           api.getOtelSettings().then((r) => {
             if (seq === loadSeq) {
               otelForm.value = { ...r.config }
+              otelSaved.value = JSON.stringify(otelForm.value)
               otelLoaded.value = true
             }
           })
@@ -343,6 +352,7 @@ async function loadTabData(tab: HubTab) {
           api.getSsoSettings().then((r) => {
             if (seq === loadSeq) {
               ssoForm.value = { ...r.config }
+              ssoSaved.value = JSON.stringify(ssoForm.value)
               ssoPresets.value = r.presets || {}
               ssoLoaded.value = true
             }
@@ -369,7 +379,87 @@ async function loadTabData(tab: HubTab) {
 const V2_TABS: readonly V2Tab[] = ['adaptive_shadow', 'users_invoice', 'batches', 'snapshots']
 const isV2Tab = computed(() => (V2_TABS as readonly string[]).includes(activeTab.value))
 
-function switchTab(tab: HubTab) {
+const currentNavMeta = computed(() => {
+  for (const grp of NAV_GROUPS) {
+    const found = grp.items.find((it) => it.id === activeTab.value)
+    if (found) return { group: grp.group, label: found.label, desc: found.desc }
+  }
+  return { group: '企业治理', label: activeTab.value, desc: '' }
+})
+
+const isV1TabDirty = computed(() => {
+  if (activeTab.value === 'routing') {
+    return editingRuleId.value !== null || ruleForm.value.name.trim().length > 0 || ruleForm.value.target_models_text.trim().length > 0
+  }
+  if (activeTab.value === 'finops') {
+    return editingDeptId.value !== null || deptForm.value.department.trim().length > 0
+  }
+  if (activeTab.value === 'approvals') {
+    return approvalForm.value.selected_models.length > 0 || approvalForm.value.reason.trim().length > 0
+  }
+  if (activeTab.value === 'quality') {
+    return qualityConfigLoaded.value && qualityConfigSaved.value !== '' && JSON.stringify(qualityConfig.value) !== qualityConfigSaved.value
+  }
+  if (activeTab.value === 'mcp') {
+    return (
+      editingMcpId.value !== null ||
+      mcpForm.value.name.trim().length > 0 ||
+      mcpForm.value.upstream_url.trim().length > 0 ||
+      Object.keys(mcpWhitelistDrafts.value).length > 0
+    )
+  }
+  if (activeTab.value === 'sso_otel') {
+    const ssoChanged = ssoLoaded.value && ssoSaved.value !== '' && JSON.stringify(ssoForm.value) !== ssoSaved.value
+    const otelChanged = otelLoaded.value && otelSaved.value !== '' && JSON.stringify(otelForm.value) !== otelSaved.value
+    return ssoChanged || otelChanged
+  }
+  return false
+})
+
+const hasUnsavedChanges = computed(() =>
+  isV2Tab.value ? Boolean(v2Dirty.value || v2TabsRef.value?.hasUnsavedChanges()) : isV1TabDirty.value
+)
+
+function resetCurrentTabDrafts() {
+  if (isV2Tab.value) {
+    v2TabsRef.value?.resetDrafts()
+    v2Dirty.value = false
+    return
+  }
+  if (activeTab.value === 'routing') cancelEditRoutingRule()
+  else if (activeTab.value === 'finops') cancelEditDeptBudget()
+  else if (activeTab.value === 'approvals') {
+    approvalForm.value.selected_models = []
+    approvalForm.value.reason = ''
+  } else if (activeTab.value === 'quality' && qualityConfigSaved.value) {
+    try { qualityConfig.value = JSON.parse(qualityConfigSaved.value) } catch { /* ignore */ }
+  } else if (activeTab.value === 'mcp') {
+    cancelEditMcp()
+    mcpWhitelistDrafts.value = {}
+  } else if (activeTab.value === 'sso_otel') {
+    if (ssoSaved.value) { try { ssoForm.value = JSON.parse(ssoSaved.value) } catch { /* ignore */ } }
+    if (otelSaved.value) { try { otelForm.value = JSON.parse(otelSaved.value) } catch { /* ignore */ } }
+  }
+}
+
+async function confirmDiscardHubDraft(actionLabel: string): Promise<boolean> {
+  if (!hasUnsavedChanges.value) return true
+  return await askHubConfirm({
+    title: '放弃未保存的配置草稿？',
+    message: `当前页签「${currentNavMeta.value.label}」有尚未保存的更改，确定放弃并${actionLabel}吗？`,
+    confirmText: '放弃并离开',
+    tone: 'warn',
+  })
+}
+
+async function switchTab(tab: HubTab, force = false): Promise<boolean> {
+  if (tab === activeTab.value) return true
+  if (!force) {
+    const ok = await confirmDiscardHubDraft('切换页签')
+    if (!ok) return false
+    resetCurrentTabDrafts()
+  }
+  v2Dirty.value = false
   activeTab.value = tab
   if (rightPaneRef.value) rightPaneRef.value.scrollTop = 0
   if (!(V2_TABS as readonly string[]).includes(tab)) {
@@ -378,13 +468,31 @@ function switchTab(tab: HubTab) {
     loadSeq++
     busy.value = false
   }
+  return true
 }
+
+async function onMobileTabSelect(e: Event) {
+  const sel = e.target as HTMLSelectElement
+  const next = sel.value as HubTab
+  const switched = await switchTab(next)
+  if (!switched) {
+    sel.value = activeTab.value
+  }
+}
+
+async function requestClose() {
+  if (actionBusy.value) return
+  if (!(await confirmDiscardHubDraft('关闭企业治理中心'))) return
+  emit('close')
+}
+
+defineExpose({ requestClose })
 
 watch(
   () => props.initialTab,
   (nextTab) => {
     if (nextTab && nextTab !== activeTab.value) {
-      switchTab(nextTab)
+      switchTab(nextTab, true)
     }
   }
 )
@@ -786,6 +894,7 @@ async function saveQualityConfig() {
       min_score_alert: minScore,
     })
     qualityConfig.value = { ...res.config }
+    qualityConfigSaved.value = JSON.stringify(qualityConfig.value)
     emit('toast', '线上质量抽检策略已保存', 'success')
   } catch (e) {
     emit('toast', `保存失败：${errMsg(e)}`, 'error')
@@ -911,6 +1020,76 @@ async function probeMcp(s: McpServerItem) {
   }
 }
 
+function getEffectiveMcpWhitelist(s: McpServerItem): string[] {
+  return mcpWhitelistDrafts.value[s.id] ?? (s.allowed_tools || ['*'])
+}
+
+function isMcpToolAllowed(s: McpServerItem, toolName: string): boolean {
+  const list = getEffectiveMcpWhitelist(s)
+  return list.includes('*') || list.includes(toolName)
+}
+
+function toggleMcpToolWhitelist(s: McpServerItem, toolName: string) {
+  if (!props.canManagePlugins || actionBusy.value) return
+  const current = getEffectiveMcpWhitelist(s)
+  const allNames = (s.cached_tools || []).map((t) => t.name)
+  let next: string[]
+  if (current.includes('*')) {
+    next = allNames.filter((n) => n !== toolName)
+  } else if (current.includes(toolName)) {
+    next = current.filter((n) => n !== toolName)
+  } else {
+    next = [...current, toolName]
+  }
+  mcpWhitelistDrafts.value = { ...mcpWhitelistDrafts.value, [s.id]: next }
+}
+
+function resetMcpWhitelistDraft(serverId: number) {
+  const copy = { ...mcpWhitelistDrafts.value }
+  delete copy[serverId]
+  mcpWhitelistDrafts.value = copy
+}
+
+async function saveMcpWhitelist(s: McpServerItem, allowAll = false) {
+  if (actionBusy.value) return
+  const tools = allowAll ? ['*'] : (mcpWhitelistDrafts.value[s.id] || [])
+  if (!tools.length) {
+    emit('toast', '白名单至少需保留 1 个允许调用的工具，或点击「恢复全部放行 (*)」', 'warn')
+    return
+  }
+  actionBusy.value = `mcpWhitelist:${s.id}`
+  try {
+    await api.updateMcpServer(s.id, { allowed_tools: tools })
+    resetMcpWhitelistDraft(s.id)
+    emit('toast', allowAll ? `已恢复「${s.title}」全部工具放行 (*)` : `已更新「${s.title}」工具白名单 (${tools.length} 项)`, 'success')
+    await loadTabData('mcp')
+  } catch (e) {
+    emit('toast', `保存白名单失败：${errMsg(e)}`, 'error')
+  } finally {
+    actionBusy.value = null
+  }
+}
+
+function copyMcpClientJson(s: McpServerItem) {
+  const origin = (props.gatewayOrigin || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080')).replace(/\/+$/, '')
+  const snippet = JSON.stringify(
+    {
+      mcpServers: {
+        [s.name]: {
+          url: `${origin}${s.endpoint_path}`,
+          transport: s.transport || 'streamable_http',
+          headers: {
+            Authorization: 'Bearer <替换为你的 OmniGate App Key>',
+          },
+        },
+      },
+    },
+    null,
+    2
+  )
+  emit('copy', snippet, `${s.title} 客户端接入 JSON`)
+}
+
 async function removeMcp(id: number) {
   if (actionBusy.value) return
   const ok = await askHubConfirm({
@@ -957,6 +1136,7 @@ async function saveSso() {
   try {
     const res = await api.updateSsoSettings(ssoForm.value as unknown as Record<string, unknown>)
     ssoForm.value = { ...res.config }
+    ssoSaved.value = JSON.stringify(ssoForm.value)
     emit('toast', '企业 SSO 配置已保存', 'success')
   } catch (e) {
     emit('toast', `保存 SSO 失败：${errMsg(e)}`, 'error')
@@ -980,6 +1160,7 @@ async function saveOtel() {
       headers: otelForm.value.headers,
     })
     otelForm.value = { ...res.config }
+    otelSaved.value = JSON.stringify(otelForm.value)
     emit('toast', 'OpenTelemetry (OTLP) 导出配置已保存', 'success')
   } catch (e) {
     emit('toast', `保存 OTel 失败：${errMsg(e)}`, 'error')
@@ -1020,7 +1201,7 @@ onMounted(() => {
 
 <template>
   <div
-    @click.self="$emit('close')"
+    @click.self="requestClose"
     role="dialog"
     aria-modal="true"
     aria-labelledby="og-enterprise-hub-title"
@@ -1030,9 +1211,10 @@ onMounted(() => {
       <!-- Top Header -->
       <div class="px-5 py-3.5 border-b og-border flex items-center justify-between gap-3 shrink-0">
         <div>
-          <div id="og-enterprise-hub-title" class="font-semibold text-sm flex items-center gap-2">
+          <div id="og-enterprise-hub-title" class="font-semibold text-sm flex items-center gap-2 flex-wrap">
             <span>企业治理中心</span>
             <span class="og-badge-accent px-2 py-0.5 rounded-full text-[10px] font-mono">Enterprise Hub</span>
+            <span v-if="hasUnsavedChanges" class="og-badge-warn px-2 py-0.5 rounded-full text-[10px] font-medium">当前页有未保存草稿</span>
           </div>
           <div class="og-muted text-[11px] mt-0.5">
             所有企业级进阶能力集中在此管理，每一项均附带「用途说明」与「操作步骤」。
@@ -1046,48 +1228,96 @@ onMounted(() => {
           >
             {{ guidesHidden ? '显示使用指引' : '收起使用指引' }}
           </button>
-          <button type="button" @click="$emit('close')" class="og-icon-btn" aria-label="关闭企业治理中心">✕</button>
+          <button type="button" @click="requestClose" class="og-icon-btn" aria-label="关闭企业治理中心">✕</button>
         </div>
       </div>
 
-      <!-- Body: Left Grouped Navigation + Right Content -->
+      <!-- Mobile (< md) Grouped Select replacing cramped dual-scroll nav (UI-09) -->
+      <div class="md:hidden px-4 py-2.5 border-b og-border og-surface shrink-0 flex items-center gap-2">
+        <label for="og-hub-mobile-select" class="og-muted text-[11px] shrink-0 font-medium">治理模块</label>
+        <select
+          id="og-hub-mobile-select"
+          :value="activeTab"
+          @change="onMobileTabSelect"
+          class="og-input flex-1 border rounded-lg px-2.5 py-1.5 font-medium cursor-pointer"
+        >
+          <optgroup v-for="grp in NAV_GROUPS" :key="grp.group" :label="grp.group">
+            <option v-for="item in grp.items" :key="item.id" :value="item.id">
+              {{ item.label }}
+            </option>
+          </optgroup>
+        </select>
+      </div>
+
+      <!-- Body: Left Grouped Navigation (md+) + Right Content -->
       <div class="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
-        <!-- Left Vertical Sidebar -->
-        <aside class="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r og-border p-2 md:p-3 max-h-24 md:max-h-none overflow-y-auto og-surface">
-          <div class="flex md:flex-col gap-2 md:gap-3 overflow-x-auto md:overflow-x-visible og-scroll-fade-x md:no-fade">
-            <div v-for="grp in NAV_GROUPS" :key="grp.group" class="space-y-1 shrink-0 md:shrink">
-              <div class="hidden md:block px-2.5 text-[10px] font-semibold uppercase tracking-wider og-muted">
+        <!-- Left Vertical Sidebar (md+) -->
+        <aside class="hidden md:block w-56 shrink-0 border-r og-border p-3 overflow-y-auto og-surface">
+          <div class="flex flex-col gap-3.5">
+            <div v-for="grp in NAV_GROUPS" :key="grp.group" class="space-y-1">
+              <div class="px-2.5 text-[10px] font-semibold uppercase tracking-wider og-muted">
                 {{ grp.group }}
               </div>
-              <div class="flex md:flex-col gap-1">
+              <div class="flex flex-col gap-1">
                 <button
                   v-for="item in grp.items"
                   :key="item.id"
                   type="button"
                   @click="switchTab(item.id)"
-                  :class="activeTab === item.id ? 'og-nav-active font-semibold' : 'og-muted og-row-hover border-transparent'"
-                  class="px-2.5 py-2 rounded-lg border text-left cursor-pointer transition flex items-center justify-between gap-1.5 whitespace-nowrap md:whitespace-normal"
+                  :class="
+                    activeTab === item.id
+                      ? 'og-card border og-border font-semibold relative before:content-[\'\'] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r before:bg-[var(--og-accent)]'
+                      : 'og-muted og-row-hover border-transparent'
+                  "
+                  class="px-3 py-2 rounded-xl border text-left cursor-pointer transition flex items-center justify-between gap-1.5"
                 >
                   <div class="min-w-0">
-                    <div class="text-xs leading-snug">{{ item.label }}</div>
-                    <div class="hidden md:block text-[10px] og-muted font-normal mt-0.5 leading-tight">{{ item.desc }}</div>
+                    <div class="text-xs leading-snug flex items-center gap-1.5">
+                      <span>{{ item.label }}</span>
+                      <span
+                        v-if="activeTab === item.id && hasUnsavedChanges"
+                        class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
+                        title="存在未保存修改"
+                      />
+                    </div>
+                    <div class="text-[10px] og-muted font-normal mt-0.5 leading-tight">{{ item.desc }}</div>
                   </div>
-                  <span v-if="item.id === 'routing' && frozenApps.length" class="og-badge-danger px-1.5 py-0.5 rounded-full text-[10px] shrink-0">{{ frozenApps.length }}</span>
-                  <span v-if="item.id === 'approvals' && pendingCount" class="og-badge-warn px-1.5 py-0.5 rounded-full text-[10px] shrink-0">{{ pendingCount }}</span>
+                  <span v-if="item.id === 'routing' && frozenApps.length" class="og-badge-danger px-1.5 py-0.5 rounded-full text-[10px] shrink-0 og-tabular">{{ frozenApps.length }}</span>
+                  <span v-if="item.id === 'approvals' && pendingCount" class="og-badge-warn px-1.5 py-0.5 rounded-full text-[10px] shrink-0 og-tabular">{{ pendingCount }}</span>
                 </button>
               </div>
             </div>
           </div>
         </aside>
 
-        <!-- Right Main Content -->
-        <div ref="rightPaneRef" class="flex-1 p-5 overflow-y-auto space-y-5 min-w-0">
+        <!-- Right Main Content with Sticky Context Header (UI-09) -->
+        <div ref="rightPaneRef" class="flex-1 overflow-y-auto min-w-0 flex flex-col">
+          <div class="sticky top-0 z-10 px-5 py-2.5 border-b og-border og-card/95 backdrop-blur-xs flex items-center justify-between gap-2 shrink-0">
+            <div class="min-w-0 flex items-center gap-2 flex-wrap">
+              <span class="og-muted text-[11px]">{{ currentNavMeta.group }}</span>
+              <span class="og-muted">/</span>
+              <span class="font-semibold text-xs">{{ currentNavMeta.label }}</span>
+              <span v-if="hasUnsavedChanges" class="og-badge-warn px-1.5 py-0 rounded text-[10px]">未保存</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                @click="toggleGuidesHidden"
+                class="og-btn-ghost px-2 py-0.5 rounded-md border text-[11px] cursor-pointer"
+                title="显示或隐藏当前页面的操作指引"
+              >
+                ? 指引
+              </button>
+            </div>
+          </div>
+          <div class="p-5 space-y-5 flex-1">
           <div v-if="busy && !isV2Tab" class="og-surface border rounded-xl px-3.5 py-2 flex items-center gap-2 og-muted">
             <span class="w-2 h-2 rounded-full bg-indigo-500 animate-pulse" />
             <span>正在加载最新治理数据...</span>
           </div>
           <EnterpriseGovernanceV2Tabs
             v-if="isV2Tab"
+            ref="v2TabsRef"
             :tab="activeTab as V2Tab"
             :apps="apps"
             :models="models"
@@ -1103,11 +1333,12 @@ onMounted(() => {
             :confirm-action="confirmAction"
             @toast="(m, t) => $emit('toast', m, t)"
             @refresh-all="$emit('refresh-apps')"
+            @dirty-change="(d) => (v2Dirty = d)"
           />
 
           <!-- TAB 1: Routing Rules & Anomaly Freeze -->
           <template v-else-if="activeTab === 'routing'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">这个页面用来干什么？</div>
               <div class="leading-relaxed opacity-90">
                 ① <strong>规则路由</strong>：按「请求模型 / 所属部门 / 输入字数 / 是否含工具或图片」自动改派模型，并按顺序逐级降级（例如首选模型挂了自动切第二个）。
@@ -1259,7 +1490,7 @@ onMounted(() => {
 
           <!-- TAB 2: Department Budgets & FinOps Reports -->
           <template v-else-if="activeTab === 'finops'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">使用步骤：给整个部门设一个“总钱包封顶”</div>
               <div class="leading-relaxed opacity-90">
                 1. 在「应用管理」给各个 App Key 填好所属部门（例如都填 <span class="font-mono">默认部门</span> 或 <span class="font-mono">研发部</span>）。
@@ -1281,18 +1512,18 @@ onMounted(() => {
                   取消编辑
                 </button>
               </div>
-              <div class="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 <div>
                   <label class="block og-muted mb-1">部门名称 <span class="og-required">*</span></label>
-                  <input v-model="deptForm.department" :disabled="editingDeptId !== null" autocomplete="off" placeholder="如：默认部门" class="og-input w-full border rounded-lg px-2.5 py-1.5 disabled:opacity-60" />
+                  <input v-model="deptForm.department" :disabled="editingDeptId !== null" autocomplete="off" placeholder="如：默认部门" class="og-input w-full border rounded-lg px-2.5 py-2 disabled:opacity-60" />
                 </div>
                 <div>
                   <label class="block og-muted mb-1">预算硬上限（元）<span class="og-required">*</span></label>
-                  <input v-model.number="deptForm.budget_cny" type="number" min="0.01" step="any" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+                  <input v-model.number="deptForm.budget_cny" type="number" min="0.01" step="any" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
                 </div>
                 <div>
                   <label class="block og-muted mb-1">自动重置周期</label>
-                  <select v-model="deptForm.budget_period" class="og-input w-full border rounded-lg px-2.5 py-1.5">
+                  <select v-model="deptForm.budget_period" class="og-input w-full border rounded-lg px-2.5 py-2">
                     <option value="monthly">按月自动清零</option>
                     <option value="daily">按日自动清零</option>
                     <option value="total">累计总额封顶</option>
@@ -1300,16 +1531,11 @@ onMounted(() => {
                 </div>
                 <div>
                   <label class="block og-muted mb-1">负责人邮箱（收报表）</label>
-                  <input v-model="deptForm.owner_email" autocomplete="off" placeholder="lead@company.com" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
+                  <input v-model="deptForm.owner_email" autocomplete="off" placeholder="lead@company.com" class="og-input w-full border rounded-lg px-2.5 py-2" />
                 </div>
-                <button type="submit" :disabled="actionBusy === 'createDept'" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
-                  {{ actionBusy === 'createDept' ? '保存中...' : editingDeptId !== null ? '保存修改' : '创建预算池' }}
-                </button>
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
                   <label class="block og-muted mb-1">定时成本报表周期</label>
-                  <select v-model="deptForm.report_schedule" class="og-input w-full border rounded-lg px-2.5 py-1.5">
+                  <select v-model="deptForm.report_schedule" class="og-input w-full border rounded-lg px-2.5 py-2">
                     <option value="weekly">每周自动发送</option>
                     <option value="monthly">每月自动发送</option>
                     <option value="none">仅手动发送</option>
@@ -1317,15 +1543,20 @@ onMounted(() => {
                 </div>
                 <div>
                   <label class="block og-muted mb-1">软上限自动降级阈值（%，0=不降级）</label>
-                  <input v-model.number="deptForm.soft_budget_pct" type="number" min="0" max="99" placeholder="如：85" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+                  <input v-model.number="deptForm.soft_budget_pct" type="number" min="0" max="99" placeholder="如：85" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono og-tabular" />
                 </div>
-                <div>
+              </div>
+              <div class="flex flex-wrap items-end justify-between gap-3 pt-1">
+                <div class="flex-1 min-w-[200px] max-w-sm">
                   <label class="block og-muted mb-1">软上限触发后降级目标模型</label>
-                  <input v-model="deptForm.downgrade_model" list="hub-downgrade-models" autocomplete="off" placeholder="如：chat-fast" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+                  <input v-model="deptForm.downgrade_model" list="hub-downgrade-models" autocomplete="off" placeholder="如：chat-fast" class="og-input w-full border rounded-lg px-2.5 py-2 font-mono" />
                   <datalist id="hub-downgrade-models">
                     <option v-for="m in models" :key="m.model" :value="m.model" />
                   </datalist>
                 </div>
+                <button type="submit" :disabled="actionBusy === 'createDept'" class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50">
+                  {{ actionBusy === 'createDept' ? '保存中...' : editingDeptId !== null ? '保存修改' : '创建预算池' }}
+                </button>
               </div>
             </form>
 
@@ -1386,7 +1617,7 @@ onMounted(() => {
 
           <!-- TAB 3: Self-Service Approvals -->
           <template v-else-if="activeTab === 'approvals'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">使用步骤：开发者自助提单 → 管理员一键批准自动生效</div>
               <div class="leading-relaxed opacity-90">
                 ① <strong>谁来审批？</strong>拥有 <span class="font-mono">apps:write</span>（应用管理）权限的管理员负责审批（默认角色：<strong>超级管理员 super_admin</strong>、<strong>运维工程师 ops_engineer</strong>；可在左侧「权限中心 → 角色管理」自定义）。
@@ -1497,7 +1728,7 @@ onMounted(() => {
 
           <!-- TAB 4: Quality Eval -->
           <template v-else-if="activeTab === 'quality'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">使用步骤：自动抽查模型回答质量，防“模型暗降智 / 拒答 / 复读”</div>
               <div class="leading-relaxed opacity-90">
                 开启左侧「线上响应异步自动质检」并设好抽样比例（例如 0.1 = 抽检 10% 线上请求）后保存；你也可以直接在右侧点「立即评估并记录」测试打分效果。
@@ -1626,7 +1857,7 @@ onMounted(() => {
 
           <!-- TAB 5: MCP Tool Gateway -->
           <template v-else-if="activeTab === 'mcp'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">什么是 MCP 工具网关？3 步用起来</div>
               <div class="leading-relaxed opacity-90">
                 如果你有外部/内网的 HTTP MCP 工具服务（例如 GitHub、数据库查询、内部工单 MCP），不用把它的密钥发给每个员工：
@@ -1697,16 +1928,49 @@ onMounted(() => {
                     <button @click="$emit('copy', `${gatewayOrigin}${s.endpoint_path}`, 'MCP 网关入口')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
                       复制入口
                     </button>
+                    <button type="button" @click="copyMcpClientJson(s)" class="og-badge-info px-2.5 py-1 rounded-lg cursor-pointer" title="复制 Cursor / Claude Desktop 标准 mcpServers JSON 配置">
+                      复制接入 JSON
+                    </button>
                     <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="startEditMcp(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">编辑</button>
                     <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="toggleMcpEnabled(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">{{ s.enabled ? '停用' : '启用' }}</button>
                     <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="probeMcp(s)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">探测工具</button>
                     <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="removeMcp(s.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
                   </div>
                 </div>
-                <div v-if="s.cached_tools.length" class="flex flex-wrap gap-1.5 pt-1">
-                  <span v-for="t in s.cached_tools" :key="t.name" :title="t.description" class="og-code px-2 py-0.5 rounded font-mono text-[11px]">
-                    {{ t.name }}
-                  </span>
+                <!-- Interactive Clickable Whitelist Tool Chips (UE-09) -->
+                <div v-if="s.cached_tools.length" class="space-y-2 pt-1">
+                  <div class="flex items-center justify-between gap-2 text-[11px] og-muted">
+                    <span>
+                      已探测工具 ({{ s.cached_tools.length }})
+                      <template v-if="canManagePlugins"> · 点击工具芯片即可切换放行/拦截白名单</template>
+                    </span>
+                    <span v-if="mcpWhitelistDrafts[s.id]" class="og-badge-warn px-1.5 py-0 rounded text-[10px]">白名单待保存</span>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="t in s.cached_tools"
+                      :key="t.name"
+                      type="button"
+                      :disabled="!canManagePlugins"
+                      @click="toggleMcpToolWhitelist(s, t.name)"
+                      :title="`${t.description || t.name}（当前：${isMcpToolAllowed(s, t.name) ? '已放行' : '已拦截'}）`"
+                      :class="isMcpToolAllowed(s, t.name) ? 'og-badge-success' : 'og-surface og-muted border line-through opacity-75'"
+                      class="px-2 py-0.5 rounded-md font-mono text-[11px] cursor-pointer disabled:cursor-default transition inline-flex items-center gap-1"
+                    >
+                      <span>{{ isMcpToolAllowed(s, t.name) ? '✓' : '✕' }}</span>
+                      <span>{{ t.name }}</span>
+                    </button>
+                  </div>
+                  <div v-if="mcpWhitelistDrafts[s.id] && canManagePlugins" class="og-surface border rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span class="og-muted">已选允许调用 <strong>{{ mcpWhitelistDrafts[s.id].length }}</strong> / {{ s.cached_tools.length }} 个工具</span>
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" @click="resetMcpWhitelistDraft(s.id)" class="og-btn-ghost border px-2 py-0.5 rounded cursor-pointer">取消</button>
+                      <button type="button" :disabled="actionBusy !== null" @click="saveMcpWhitelist(s, true)" class="og-btn-ghost border px-2 py-0.5 rounded cursor-pointer">恢复全部放行 (*)</button>
+                      <button type="button" :disabled="actionBusy !== null" @click="saveMcpWhitelist(s, false)" class="og-btn-primary px-2.5 py-0.5 rounded font-medium cursor-pointer">
+                        {{ actionBusy === `mcpWhitelist:${s.id}` ? '保存中...' : '保存白名单' }}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1714,7 +1978,7 @@ onMounted(() => {
 
           <!-- TAB 6: Enterprise SSO & OpenTelemetry -->
           <template v-else-if="activeTab === 'sso_otel'">
-            <div v-if="!guidesHidden" class="og-badge-accent rounded-xl p-3.5 space-y-1">
+            <div v-if="!guidesHidden" class="og-callout-info rounded-xl p-3.5 space-y-1">
               <div class="font-semibold">使用步骤：对接公司单点登录（SSO）与监控追踪平台（OTel）</div>
               <div class="leading-relaxed opacity-90">
                 ① <strong>企业 SSO</strong>：点选「飞书 / 钉钉 / 企微 / OIDC」预设自动填好接口地址，填入应用的 Client ID 与 Secret 并开启，登录页就会出现企业一键登录按钮。
@@ -1858,6 +2122,7 @@ onMounted(() => {
               </div>
             </div>
           </template>
+          </div>
         </div>
       </div>
     </div>

@@ -79,6 +79,7 @@ class BillingAuditPlugin(BasePlugin):
         cand = ctx.selected_candidate
         cost_summary = "¥0.000000"
         free_consumed = 0
+        billing_breakdown_payload: dict[str, Any] | None = None
 
         # Snapshot VirtualKey fields BEFORE any DB query/bulk SQL update so we never
         # touch expired ORM attributes on an AsyncSession (avoids MissingGreenlet).
@@ -99,6 +100,22 @@ class BillingAuditPlugin(BasePlugin):
         )
         if ctx.cache_hit or cand is None or (ctx.status_code != 200 and not has_billable_tokens):
             ctx.cost_cny = 0.0
+            if ctx.cache_hit:
+                billing_breakdown_payload = {
+                    "source": "recorded",
+                    "billing_mode": "cache_hit",
+                    "plugin_name": "response_cache",
+                    "matched_tier": "",
+                    "formula_used": "",
+                    "extracted_metrics": {},
+                    "extracted_sources": {},
+                    "base_cost_cny": 0.0,
+                    "applied_discount": 0.0,
+                    "in_off_peak": False,
+                    "free_tokens_consumed": 0,
+                    "cost_cny": 0.0,
+                    "summary": "语义/精确缓存命中（¥0）",
+                }
         else:
             # Z11: Refresh free quota balance from DB (no_autoflush) to avoid stale snapshot over-granting
             if ctx.db is not None and int(getattr(cand.provider_model, "free_quota_tokens", 0) or 0) > 0:
@@ -130,6 +147,33 @@ class BillingAuditPlugin(BasePlugin):
             )
             if not has_billable_tokens and not has_billable_metrics and not used_custom_rule:
                 ctx.cost_cny = 0.0
+            compact_metrics: dict[str, Any] = {}
+            for mk, mv in (breakdown.extracted_metrics or {}).items():
+                if isinstance(mv, (int, float, bool)):
+                    compact_metrics[str(mk)[:64]] = mv
+                elif isinstance(mv, str):
+                    compact_metrics[str(mk)[:64]] = mv[:120]
+            billing_breakdown_payload = {
+                "source": "recorded",
+                "billing_mode": breakdown.billing_mode or "token",
+                "plugin_name": breakdown.plugin_name or "",
+                "matched_tier": breakdown.matched_tier or "",
+                "formula_used": (breakdown.formula_used or "")[:240],
+                "extracted_metrics": compact_metrics,
+                "extracted_sources": {
+                    str(k)[:64]: str(v)[:120]
+                    for k, v in (breakdown.extracted_sources or {}).items()
+                },
+                "base_cost_cny": round(float(breakdown.base_cost_cny or 0.0), 6),
+                "applied_discount": breakdown.applied_discount,
+                "in_off_peak": bool(breakdown.in_off_peak),
+                "free_tokens_consumed": free_consumed,
+                "billable_prompt_tokens": breakdown.billable_prompt_tokens,
+                "billable_cached_tokens": breakdown.billable_cached_tokens,
+                "billable_completion_tokens": breakdown.billable_completion_tokens,
+                "cost_cny": round(float(ctx.cost_cny or 0.0), 6),
+                "summary": cost_summary[:240],
+            }
 
         if ctx.db is None:
             return f"已计量：{cost_summary}"
@@ -223,6 +267,7 @@ class BillingAuditPlugin(BasePlugin):
             plugin_trace=trace_snapshot,
             replay_payload_json=replay_json,
             full_response_payload=full_resp_payload,
+            billing_breakdown=billing_breakdown_payload if not is_shadow else None,
             meta={
                 "logical_model": (ctx.logical_model or "")[:120],
                 "provider_name": (provider_label or "")[:100],

@@ -35,6 +35,7 @@ class CostBreakdown:
     extracted_metrics: dict[str, Any] | None = None
     formula_used: str = ""
     base_cost_cny: float = 0.0
+    extracted_sources: dict[str, str] | None = None
 
 
 def _parse_hhmm(raw: str, fallback: dt_time) -> dt_time:
@@ -205,6 +206,7 @@ def calculate_model_cost(
             extracted_metrics=rule_res.extracted_metrics,
             formula_used=rule_res.formula_used,
             base_cost_cny=rule_res.base_cost_cny,
+            extracted_sources=rule_res.extracted_sources or {},
         )
 
     total_tokens = max(0, prompt_tokens) + max(0, completion_tokens)
@@ -281,4 +283,5 @@ def calculate_model_cost(
         applied_discount=discount,
         in_off_peak=in_off_peak,
         summary=f"¥{final_cost:.6f}{suffix}",
+        base_cost_cny=round(raw_cost, 6),
     )

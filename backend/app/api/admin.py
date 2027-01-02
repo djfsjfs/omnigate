@@ -2370,6 +2370,7 @@ async def list_logs(
     q: str = Query(default=""),
     model: str = Query(default=""),
     plugin: str = Query(default=""),
+    hours: int | None = Query(default=None, ge=1, le=720),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     paginated: bool = Query(default=False),
@@ -2392,6 +2393,9 @@ async def list_logs(
         filters.append(AuditLog.status_code != 200)
     if model.strip():
         filters.append(AuditLog.logical_model == model.strip())
+    if hours is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        filters.append(AuditLog.created_at >= cutoff)
     plugin_clean = plugin.strip()
     q_clean = q.strip()
     if plugin_clean:
