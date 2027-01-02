@@ -85,6 +85,24 @@ function batchProgressPct(b: BatchJobItem): number {
   return Math.min(100, Math.round(((b.completed_items + b.failed_items) / b.total_items) * 100))
 }
 
+function quotaPct(used: number, limit: number): number {
+  if (!limit || limit <= 0) return 0
+  return Math.min(100, Math.round((used / limit) * 100))
+}
+
+function quotaBarClass(used: number, limit: number): string {
+  const pct = quotaPct(used, limit)
+  if (pct >= 90) return 'bg-rose-500'
+  if (pct >= 70) return 'bg-amber-500'
+  return 'bg-indigo-500'
+}
+
+function healthScoreBadgeClass(score: number): string {
+  if (score >= 0.8) return 'og-badge-success'
+  if (score >= 0.5) return 'og-badge-warn'
+  return 'og-badge-danger'
+}
+
 // #1 Adaptive Routing & #2 Shadow Traffic
 const adaptiveNodes = ref<AdaptiveNodeMetric[]>([])
 const shadowItems = ref<ShadowCompareItem[]>([])
@@ -841,19 +859,25 @@ defineExpose({
       </div>
       <div v-if="!adaptiveNodes.length" class="og-muted py-2">暂无近 5 分钟上游节点采样数据，发起几次调用后即可看到实时 EWMA / P95 延迟与健康分。</div>
       <div v-else class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div v-for="n in adaptiveNodes" :key="n.provider_model_id" class="og-card border rounded-xl p-3 space-y-1">
-          <div class="font-mono font-semibold truncate">{{ n.label }}</div>
+        <div v-for="n in adaptiveNodes" :key="n.provider_model_id" class="og-card border rounded-xl p-3 space-y-1 og-tabular">
+          <div class="font-mono font-semibold truncate" :title="n.label">{{ n.label }}</div>
           <div class="flex items-center justify-between text-[11px]">
             <span class="og-muted">EWMA / P95</span>
             <span class="font-mono font-semibold">{{ n.ewma_ms }}ms / {{ n.p95_ms }}ms</span>
           </div>
           <div class="flex items-center justify-between text-[11px]">
             <span class="og-muted">错误率 / 样本</span>
-            <span class="font-mono">{{ n.error_rate }}% ({{ n.samples }})</span>
+            <span
+              class="font-mono"
+              :class="n.error_rate > 0 ? 'font-semibold' : ''"
+              :style="n.error_rate > 0 ? 'color: var(--og-danger-text)' : ''"
+            >
+              {{ n.error_rate }}% ({{ n.samples }})
+            </span>
           </div>
           <div class="flex items-center justify-between text-[11px]">
             <span class="og-muted">动态健康分</span>
-            <span class="og-badge-success px-1.5 py-0.5 rounded font-mono">{{ n.health_score }}</span>
+            <span :class="healthScoreBadgeClass(n.health_score)" class="px-1.5 py-0.5 rounded font-mono font-semibold">{{ n.health_score }}</span>
           </div>
         </div>
       </div>
@@ -1003,20 +1027,108 @@ defineExpose({
         </div>
       </div>
       <div v-if="!endUsers.length" class="og-muted py-1">暂未配置终端用户独立限额规则。</div>
-      <div v-else class="space-y-1.5 pt-1">
-        <div v-for="u in endUsers" :key="u.id" :class="editingEndUserId === u.id ? 'og-card-selected' : ''" class="og-card border rounded-lg px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap">
-          <div class="flex items-center gap-1.5 flex-wrap">
-            <span class="font-semibold">{{ u.display_name }}</span>
-            <span class="og-muted font-mono">({{ u.user_id }})</span>
-            <span :class="u.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded text-[10px]">{{ u.enabled ? '启用' : '停用' }}</span>
-            <span class="og-muted ml-1">今日 ¥{{ u.used_daily_cny.toFixed(4) }}/{{ u.daily_budget_cny || '∞' }} · 本月 ¥{{ u.used_monthly_cny.toFixed(4) }}/{{ u.monthly_budget_cny || '∞' }} · RPM={{ u.rpm_limit || '∞' }}</span>
-          </div>
-          <div v-if="canManageApps" class="flex items-center gap-1.5">
-            <button :disabled="v2Busy !== null" @click="startEditEndUser(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">编辑</button>
-            <button :disabled="v2Busy !== null" @click="toggleEndUserEnabled(u)" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer disabled:opacity-50">{{ u.enabled ? '停用' : '启用' }}</button>
-            <button v-if="u.used_daily_cny > 0 || u.used_monthly_cny > 0" :disabled="v2Busy !== null" @click="resetEndUserUsage(u)" class="og-badge-warn px-2 py-0.5 rounded cursor-pointer disabled:opacity-50">清零已用</button>
-            <button :disabled="v2Busy !== null" @click="deleteEndUser(u.id)" class="og-badge-danger px-2 py-0.5 rounded cursor-pointer disabled:opacity-50">删除</button>
-          </div>
+      <div v-else class="og-card border rounded-xl overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left min-w-[680px] og-tabular">
+            <thead class="og-surface og-muted border-b og-border">
+              <tr>
+                <th class="px-3 py-2 font-medium">用户 / 部门</th>
+                <th class="px-3 py-2 font-medium">日额度</th>
+                <th class="px-3 py-2 font-medium">月额度</th>
+                <th class="px-3 py-2 font-medium text-right">RPM</th>
+                <th class="px-3 py-2 font-medium">状态</th>
+                <th v-if="canManageApps" class="px-3 py-2 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y og-border">
+              <tr
+                v-for="u in endUsers"
+                :key="u.id"
+                class="og-row-hover"
+                :style="editingEndUserId === u.id ? 'background-color: var(--og-accent-soft)' : ''"
+              >
+                <td class="px-3 py-2.5">
+                  <div class="font-semibold leading-snug">{{ u.display_name || u.user_id }}</div>
+                  <div class="flex items-center gap-1.5 mt-0.5 text-[10px]">
+                    <span class="font-mono og-muted">{{ u.user_id }}</span>
+                    <span v-if="u.department" class="og-surface border px-1.5 py-0 rounded og-muted">{{ u.department }}</span>
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 min-w-[136px]">
+                  <div class="font-mono text-[11px] flex items-baseline gap-1" :title="`精确已用：¥${u.used_daily_cny.toFixed(4)}`">
+                    <span class="font-semibold">¥{{ u.used_daily_cny.toFixed(2) }}</span>
+                    <span class="og-muted text-[10px]">/ {{ u.daily_budget_cny ? `¥${u.daily_budget_cny}` : '∞' }}</span>
+                  </div>
+                  <div v-if="u.daily_budget_cny > 0" class="w-full h-1.5 rounded-full og-surface overflow-hidden mt-1">
+                    <div
+                      class="h-full rounded-full transition-all"
+                      :class="quotaBarClass(u.used_daily_cny, u.daily_budget_cny)"
+                      :style="{ width: `${quotaPct(u.used_daily_cny, u.daily_budget_cny)}%` }"
+                    />
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 min-w-[136px]">
+                  <div class="font-mono text-[11px] flex items-baseline gap-1" :title="`精确已用：¥${u.used_monthly_cny.toFixed(4)}`">
+                    <span class="font-semibold">¥{{ u.used_monthly_cny.toFixed(2) }}</span>
+                    <span class="og-muted text-[10px]">/ {{ u.monthly_budget_cny ? `¥${u.monthly_budget_cny}` : '∞' }}</span>
+                  </div>
+                  <div v-if="u.monthly_budget_cny > 0" class="w-full h-1.5 rounded-full og-surface overflow-hidden mt-1">
+                    <div
+                      class="h-full rounded-full transition-all"
+                      :class="quotaBarClass(u.used_monthly_cny, u.monthly_budget_cny)"
+                      :style="{ width: `${quotaPct(u.used_monthly_cny, u.monthly_budget_cny)}%` }"
+                    />
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 font-mono text-right">{{ u.rpm_limit || '∞' }}</td>
+                <td class="px-3 py-2.5">
+                  <span :class="u.enabled ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded text-[10px]">
+                    {{ u.enabled ? '启用' : '停用' }}
+                  </span>
+                </td>
+                <td v-if="canManageApps" class="px-3 py-2.5 text-right whitespace-nowrap">
+                  <div class="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      :disabled="v2Busy !== null"
+                      @click="startEditEndUser(u)"
+                      class="og-action-link disabled:opacity-50"
+                      style="color: var(--og-accent-text)"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="v2Busy !== null"
+                      @click="toggleEndUserEnabled(u)"
+                      class="og-action-link og-muted disabled:opacity-50"
+                    >
+                      {{ u.enabled ? '停用' : '启用' }}
+                    </button>
+                    <button
+                      v-if="u.used_daily_cny > 0 || u.used_monthly_cny > 0"
+                      type="button"
+                      :disabled="v2Busy !== null"
+                      @click="resetEndUserUsage(u)"
+                      class="og-action-link disabled:opacity-50"
+                      style="color: var(--og-warn-text)"
+                    >
+                      清零已用
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="v2Busy !== null"
+                      @click="deleteEndUser(u.id)"
+                      class="og-action-link disabled:opacity-50"
+                      style="color: var(--og-danger-text)"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

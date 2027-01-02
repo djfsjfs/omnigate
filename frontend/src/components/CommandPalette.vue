@@ -148,12 +148,15 @@ function executeSelected(ev?: KeyboardEvent) {
         >
           ✕
         </button>
-        <kbd class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted shrink-0">ESC</kbd>
+        <kbd class="og-kbd shrink-0">ESC</kbd>
       </div>
       <div id="og-cmd-listbox" role="listbox" class="max-h-80 overflow-y-auto p-2 space-y-2">
         <div v-if="!items.length" class="og-muted py-8 text-center">无匹配项，请尝试其他关键词</div>
         <div v-for="grp in groupedItems" :key="grp.group" class="space-y-0.5">
-          <div class="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider og-muted sticky top-0 z-10 bg-[var(--og-card)]/95 backdrop-blur-xs">
+          <div
+            class="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider og-muted sticky top-0 z-10 backdrop-blur-xs"
+            style="background-color: color-mix(in srgb, var(--og-card) 94%, transparent)"
+          >
             {{ grp.group }}
           </div>
           <button

@@ -142,6 +142,11 @@ input[type="number"] {
   background-color: var(--og-sidebar);
   border-color: var(--og-border);
 }
+@media (max-width: 1023px) {
+  .og-sidebar {
+    background-color: color-mix(in srgb, var(--og-sidebar) 88%, transparent);
+  }
+}
 .og-card {
   background-color: var(--og-card);
   border-color: var(--og-border);
@@ -837,6 +842,19 @@ tr[tabindex]:focus-visible {
   outline: none;
   box-shadow: inset 3px 0 0 var(--og-accent), inset 0 0 0 1px var(--og-accent-border);
   background-color: var(--og-accent-soft);
+}
+
+.og-cot-details summary {
+  list-style: none;
+}
+.og-cot-details summary::-webkit-details-marker {
+  display: none;
+}
+.og-cot-details .og-cot-chevron {
+  transition: transform 0.16s ease;
+}
+.og-cot-details[open] .og-cot-chevron {
+  transform: rotate(90deg);
 }
 
 @media (prefers-reduced-motion: reduce) {

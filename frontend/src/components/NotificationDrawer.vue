@@ -49,6 +49,7 @@ watch(
   }
 )
 const inboxFilter = ref<'all' | 'unread' | 'sunset' | 'approval' | 'finops_report'>('all')
+const inboxSearchQuery = ref('')
 const checkingSunsets = ref(false)
 const markingAll = ref(false)
 
@@ -67,15 +68,30 @@ const categoryCounts = computed(() => {
   return { sunset, approval, finops }
 })
 
-const filteredNotifications = computed(() =>
-  props.items.filter((it) => {
-    if (inboxFilter.value === 'unread') return !it.is_read
-    if (inboxFilter.value === 'sunset') return isSunsetCategory(it.category)
-    if (inboxFilter.value === 'approval') return it.category === 'approval'
-    if (inboxFilter.value === 'finops_report') return it.category === 'finops_report'
-    return true
-  })
+const hasActiveInboxFilter = computed(
+  () => inboxFilter.value !== 'all' || inboxSearchQuery.value.trim().length > 0
 )
+
+function resetInboxFilters() {
+  inboxFilter.value = 'all'
+  inboxSearchQuery.value = ''
+}
+
+const filteredNotifications = computed(() => {
+  const q = inboxSearchQuery.value.trim().toLowerCase()
+  return props.items.filter((it) => {
+    if (inboxFilter.value === 'unread' && it.is_read) return false
+    if (inboxFilter.value === 'sunset' && !isSunsetCategory(it.category)) return false
+    if (inboxFilter.value === 'approval' && it.category !== 'approval') return false
+    if (inboxFilter.value === 'finops_report' && it.category !== 'finops_report') return false
+    if (!q) return true
+    return (
+      (it.title || '').toLowerCase().includes(q) ||
+      (it.content || '').toLowerCase().includes(q) ||
+      (it.related_model || '').toLowerCase().includes(q)
+    )
+  })
+})
 
 async function guardLeaveSmtp(): Promise<boolean> {
   if (activeSubTab.value !== 'smtp' || !smtpDirty.value) return true
@@ -409,31 +425,62 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- Inbox Filter Pills -->
-        <div v-if="items.length" class="flex flex-wrap items-center gap-1.5">
-          <button
-            v-for="ft in [
-              { id: 'all' as const, label: `全部 (${items.length})` },
-              { id: 'unread' as const, label: `仅未读 (${unreadCount})` },
-              { id: 'sunset' as const, label: `下线预警 (${categoryCounts.sunset})` },
-              { id: 'approval' as const, label: `审批通知 (${categoryCounts.approval})` },
-              { id: 'finops_report' as const, label: `成本报表 (${categoryCounts.finops})` },
-            ]"
-            :key="ft.id"
-            type="button"
-            @click="inboxFilter = ft.id"
-            :class="inboxFilter === ft.id ? 'og-seg-active' : 'og-btn-ghost'"
-            class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
-          >
-            {{ ft.label }}
-          </button>
+        <!-- Inbox Search & Filter Pills -->
+        <div v-if="items.length" class="space-y-2">
+          <div class="og-search-box">
+            <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              v-model="inboxSearchQuery"
+              placeholder="搜索通知标题、正文或关联模型..."
+              class="og-input w-full border rounded-lg py-1.5"
+            />
+            <button
+              v-if="inboxSearchQuery"
+              type="button"
+              aria-label="清空搜索"
+              @click="inboxSearchQuery = ''"
+              class="og-search-clear"
+            >
+              ✕
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-for="ft in [
+                { id: 'all' as const, label: `全部 (${items.length})` },
+                { id: 'unread' as const, label: `仅未读 (${unreadCount})` },
+                { id: 'sunset' as const, label: `下线预警 (${categoryCounts.sunset})` },
+                { id: 'approval' as const, label: `审批通知 (${categoryCounts.approval})` },
+                { id: 'finops_report' as const, label: `成本报表 (${categoryCounts.finops})` },
+              ]"
+              :key="ft.id"
+              type="button"
+              @click="inboxFilter = ft.id"
+              :class="inboxFilter === ft.id ? 'og-seg-active' : 'og-btn-ghost'"
+              class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+            >
+              {{ ft.label }}
+            </button>
+          </div>
         </div>
 
         <!-- Notification Feed -->
-        <div v-if="!filteredNotifications.length" class="og-surface border rounded-xl py-12 text-center og-muted space-y-1">
+        <div v-if="!filteredNotifications.length" class="og-surface border rounded-xl py-12 text-center og-muted space-y-2">
           <div>{{ items.length ? '当前筛选条件下暂无通知' : '暂无站内通知' }}</div>
           <div class="text-[11px]">
-            {{ items.length ? '可切换上方筛选条件查看全部历史消息。' : '当模型到达下线提前预警窗口或发生重要状态变更时，所有用户将在这里收到实时通知。' }}
+            {{ items.length ? '可调整搜索关键词或切换上方筛选条件查看全部历史消息。' : '当模型到达下线提前预警窗口或发生重要状态变更时，所有用户将在这里收到实时通知。' }}
+          </div>
+          <div v-if="hasActiveInboxFilter" class="pt-1">
+            <button
+              type="button"
+              @click="resetInboxFilters"
+              class="og-btn-ghost border px-3 py-1 rounded-lg text-[11px] cursor-pointer"
+            >
+              重置筛选
+            </button>
           </div>
         </div>
 
@@ -442,7 +489,11 @@ onMounted(() => {
             v-for="item in filteredNotifications"
             :key="item.id"
             @click="handleNotificationCardClick(item)"
-            :class="item.is_read ? 'og-surface opacity-80' : 'og-card border-[var(--og-accent-border)]'"
+            :class="[
+              item.is_read ? 'og-surface opacity-80' : 'og-card border-[var(--og-accent-border)]',
+              item.level === 'critical' ? 'border-l-[3px]' : '',
+            ]"
+            :style="item.level === 'critical' ? 'border-left-color: var(--og-danger-text)' : ''"
             class="border rounded-xl p-3.5 space-y-1.5 cursor-pointer transition"
           >
             <div class="flex items-start justify-between gap-2">
