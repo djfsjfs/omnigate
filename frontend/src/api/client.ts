@@ -122,6 +122,8 @@ export interface AsyncProtocolPresetItem {
   vendor: string
   description: string
   execution_config: ModelExecutionConfig
+  sample_submit_response?: Record<string, unknown>
+  sample_poll_response?: Record<string, unknown>
 }
 
 export interface SkuFamilySkuItem {
@@ -1270,6 +1272,11 @@ export const api = {
   },
   reconcileAsyncTask: (taskId: string) =>
     req<GatewayTaskItem>(`/api/async-tasks/${encodeURIComponent(taskId)}/reconcile`, { method: 'POST' }),
+  reconcileActiveAsyncTasks: () =>
+    req<{ ok: boolean; reconciled: number; settled: number; still_active: number; failed_errors: string[] }>(
+      '/api/async-tasks/reconcile-active',
+      { method: 'POST' }
+    ),
   cancelAsyncTask: (taskId: string) =>
     req<GatewayTaskItem>(`/api/async-tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
   triggerModelSunsetNotify: (modelId: number) =>
@@ -1385,13 +1392,18 @@ export const api = {
   deleteKey: (id: number) => req<{ ok: boolean; id: number; name: string }>(`/api/keys/${id}`, { method: 'DELETE' }),
   resetKeyBudget: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/reset-budget`, { method: 'POST' }),
 
-  getLogs: (tag = 'all') => req<AuditLogItem[]>(`/api/logs?tag=${encodeURIComponent(tag)}`),
+  getLogs: (tag = 'all', task_phase?: string) => {
+    const qs = new URLSearchParams({ tag })
+    if (task_phase && task_phase !== 'all') qs.set('task_phase', task_phase)
+    return req<AuditLogItem[]>(`/api/logs?${qs.toString()}`)
+  },
   getLogsPaginated: (params: {
     tag?: string
     status?: string
     q?: string
     model?: string
     plugin?: string
+    task_phase?: string
     hours?: number
     limit?: number
     offset?: number
@@ -1402,6 +1414,7 @@ export const api = {
     if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     if (params.model && params.model.trim()) qs.set('model', params.model.trim())
     if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
+    if (params.task_phase && params.task_phase !== 'all') qs.set('task_phase', params.task_phase)
     if (params.hours && params.hours > 0) qs.set('hours', String(Math.trunc(params.hours)))
     qs.set('limit', String(params.limit ?? 25))
     qs.set('offset', String(params.offset ?? 0))

@@ -23,6 +23,9 @@
   --og-info-soft: #ecfeff;
   --og-info-text: #0e7490;
   --og-info-border: #a5f3fc;
+  --og-violet-soft: #f5f3ff;
+  --og-violet-text: #6d28d9;
+  --og-violet-border: #ddd6fe;
   --og-selection-bg: rgba(79, 70, 229, 0.24);
   --og-selection-text: #1e1b4b;
   --og-success-soft: #ecfdf5;
@@ -64,6 +67,9 @@
   --og-info-soft: rgba(6, 182, 212, 0.14);
   --og-info-text: #22d3ee;
   --og-info-border: rgba(34, 211, 238, 0.32);
+  --og-violet-soft: rgba(139, 92, 246, 0.16);
+  --og-violet-text: #c4b5fd;
+  --og-violet-border: rgba(167, 139, 250, 0.36);
   --og-selection-bg: rgba(129, 140, 248, 0.38);
   --og-selection-text: #ffffff;
   --og-success-soft: rgba(16, 185, 129, 0.14);
@@ -104,6 +110,10 @@ input[type="checkbox"],
 input[type="radio"],
 input[type="range"] {
   accent-color: var(--og-accent);
+}
+
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Custom sleek scrollbars */
@@ -346,6 +356,11 @@ table tbody td {
   color: var(--og-info-text);
   border: 1px solid var(--og-info-border);
 }
+.og-badge-violet {
+  background-color: var(--og-violet-soft);
+  color: var(--og-violet-text);
+  border: 1px solid var(--og-violet-border);
+}
 .og-badge-success {
   background-color: var(--og-success-soft);
   color: var(--og-success-text);
@@ -367,6 +382,8 @@ button.og-badge-accent,
 a.og-badge-accent,
 button.og-badge-info,
 a.og-badge-info,
+button.og-badge-violet,
+a.og-badge-violet,
 button.og-badge-success,
 a.og-badge-success,
 button.og-badge-warn,
@@ -379,6 +396,8 @@ button.og-badge-accent:hover:not(:disabled),
 a.og-badge-accent:hover,
 button.og-badge-info:hover:not(:disabled),
 a.og-badge-info:hover,
+button.og-badge-violet:hover:not(:disabled),
+a.og-badge-violet:hover,
 button.og-badge-success:hover:not(:disabled),
 a.og-badge-success:hover,
 button.og-badge-warn:hover:not(:disabled),
@@ -391,6 +410,8 @@ a.og-badge-danger:hover {
 [data-theme="dark"] a.og-badge-accent:hover,
 [data-theme="dark"] button.og-badge-info:hover:not(:disabled),
 [data-theme="dark"] a.og-badge-info:hover,
+[data-theme="dark"] button.og-badge-violet:hover:not(:disabled),
+[data-theme="dark"] a.og-badge-violet:hover,
 [data-theme="dark"] button.og-badge-success:hover:not(:disabled),
 [data-theme="dark"] a.og-badge-success:hover,
 [data-theme="dark"] button.og-badge-warn:hover:not(:disabled),
@@ -401,6 +422,7 @@ a.og-badge-danger:hover {
 }
 button.og-badge-accent:active:not(:disabled),
 button.og-badge-info:active:not(:disabled),
+button.og-badge-violet:active:not(:disabled),
 button.og-badge-success:active:not(:disabled),
 button.og-badge-warn:active:not(:disabled),
 button.og-badge-danger:active:not(:disabled) {

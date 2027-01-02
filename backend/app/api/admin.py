@@ -59,7 +59,9 @@ from app.core.async_protocols import (
     DEFAULT_STATUS_MAP,
     SKU_FAMILY_TEMPLATES,
     SKU_FAMILY_TEMPLATE_MAP,
+    TERMINAL_TASK_STATUSES,
     extract_async_fields,
+    list_async_protocol_presets as get_async_protocol_presets,
     merge_preset_execution_config,
     parse_execution_config,
     render_body_template,
@@ -2628,6 +2630,7 @@ async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> se
 async def list_logs(
     tag: str = Query(default="all"),
     status: str = Query(default="all"),  # all | ok | error
+    task_phase: str = Query(default="all"),  # all | async | sync
     q: str = Query(default=""),
     model: str = Query(default=""),
     plugin: str = Query(default=""),
@@ -2649,9 +2652,14 @@ async def list_logs(
         escaped_tag = tag.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         filters.append(("," + func.coalesce(AuditLog.tags, "") + ",").like(f"%,{escaped_tag},%", escape="\\"))
     if status == "ok":
-        filters.append(AuditLog.status_code == 200)
+        filters.append(AuditLog.status_code.between(200, 299))
     elif status == "error":
-        filters.append(AuditLog.status_code != 200)
+        filters.append(~AuditLog.status_code.between(200, 299))
+    task_phase_clean = (task_phase or "all").strip().lower()
+    if task_phase_clean == "async":
+        filters.append(AuditLog.async_task_id != "")
+    elif task_phase_clean == "sync":
+        filters.append(or_(AuditLog.async_task_id == "", AuditLog.async_task_id.is_(None)))
     if model.strip():
         filters.append(AuditLog.logical_model == model.strip())
     if hours is not None:
@@ -2683,6 +2691,7 @@ async def list_logs(
             AuditLog.caller_trace_id.ilike(like_pat, escape="\\"),
             AuditLog.cost_tags.ilike(like_pat, escape="\\"),
             AuditLog.prompt_preview.ilike(like_pat, escape="\\"),
+            AuditLog.async_task_id.ilike(like_pat, escape="\\"),
         ]
         doc_q_rids = await log_storage.search_audit_request_ids(query=q_clean, limit=200)
         if doc_q_rids:
@@ -2749,6 +2758,7 @@ async def get_stats(
     if allowed_keys is not None and not allowed_keys:
         return {
             "total_requests": 0,
+            "ok_requests": 0,
             "success_rate": 100.0,
             "cache_hits": 0,
             "cache_hit_rate": 0.0,
@@ -2786,7 +2796,9 @@ async def get_stats(
 
     tags_padded = "," + func.coalesce(AuditLog.tags, "") + ","
     total_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters))) or 0
-    ok_reqs = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.status_code == 200))) or 0
+    ok_reqs = (
+        await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, AuditLog.status_code.between(200, 299)))
+    ) or 0
     cache_hits = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,cache,%")))) or 0
     fallback_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,fallback,%")))) or 0
     pii_count = (await db.scalar(select(func.count(AuditLog.id)).where(*base_filters, tags_padded.like("%,pii,%")))) or 0
@@ -2806,7 +2818,11 @@ async def get_stats(
     ) or 0
     total_tokens = int(total_prompt_tokens) + int(total_completion_tokens)
     avg_ttft = (
-        await db.scalar(select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(*base_filters, AuditLog.status_code == 200))
+        await db.scalar(
+            select(func.coalesce(func.avg(AuditLog.ttft_ms), 0.0)).where(
+                *base_filters, AuditLog.status_code.between(200, 299)
+            )
+        )
     ) or 0.0
 
     pv_rows = await db.execute(
@@ -2889,9 +2905,9 @@ async def get_stats(
             select(
                 bucket_expr.label("bucket"),
                 func.count(AuditLog.id),
-                func.coalesce(func.sum(case((AuditLog.status_code != 200, 1), else_=0)), 0),
-                func.coalesce(func.sum(case((AuditLog.status_code == 200, 1), else_=0)), 0),
-                func.coalesce(func.sum(case((AuditLog.status_code == 200, AuditLog.ttft_ms), else_=0)), 0),
+                func.coalesce(func.sum(case((~AuditLog.status_code.between(200, 299), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((AuditLog.status_code.between(200, 299), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((AuditLog.status_code.between(200, 299), AuditLog.ttft_ms), else_=0)), 0),
                 func.coalesce(func.sum(AuditLog.cost_cny), 0.0),
                 func.coalesce(func.sum(AuditLog.prompt_tokens), 0),
                 func.coalesce(func.sum(AuditLog.completion_tokens), 0),
@@ -3014,7 +3030,7 @@ async def get_stats(
             )
             .where(
                 *base_filters,
-                AuditLog.status_code == 200,
+                AuditLog.status_code.between(200, 299),
                 AuditLog.ttft_ms > 0,
                 ~tags_padded.like("%,cache,%"),
                 ~tags_padded.like("%,mcp,%"),
@@ -3083,7 +3099,7 @@ async def get_stats(
     err_rows = (
         await db.execute(
             select(AuditLog.status_code, func.count(AuditLog.id))
-            .where(*base_filters, AuditLog.status_code != 200)
+            .where(*base_filters, ~AuditLog.status_code.between(200, 299))
             .group_by(AuditLog.status_code)
             .order_by(desc(func.count(AuditLog.id)))
             .limit(8)
@@ -3102,6 +3118,7 @@ async def get_stats(
 
     return {
         "total_requests": int(total_reqs),
+        "ok_requests": int(ok_reqs),
         "success_rate": round((ok_reqs / total_reqs) * 100, 2) if total_reqs else 100.0,
         "cache_hits": int(cache_hits),
         "cache_hit_rate": round((cache_hits / total_reqs) * 100, 2) if total_reqs else 0.0,
@@ -5697,7 +5714,7 @@ async def test_smtp_settings(
 async def list_async_protocol_presets() -> dict[str, Any]:
     """返回所有内置异步视频/多模态协议预设、SKU 家族模板与默认字段提取规则。"""
     return {
-        "presets": ASYNC_PROTOCOL_PRESETS,
+        "presets": get_async_protocol_presets(),
         "sku_families": SKU_FAMILY_TEMPLATES,
         "default_extractors": DEFAULT_EXTRACTORS,
         "default_status_map": DEFAULT_STATUS_MAP,
@@ -6050,6 +6067,77 @@ async def list_async_tasks(
             "total_reserved_cny": round(total_reserved, 6),
             "total_settled_cny": round(total_settled, 6),
         },
+    }
+
+
+@router.post("/async-tasks/reconcile-active")
+async def admin_reconcile_active_async_tasks(
+    request: Request,
+    principal: AuthPrincipal = Depends(require_perm("models:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """批量立即向绑定上游对账最近 20 条进行中（queued/running）异步任务并在到达终态时完成 CAS 结算。"""
+    allowed_app_ids, _ = await _visible_app_id_map(db, principal)
+    if allowed_app_ids is not None and not allowed_app_ids:
+        return {
+            "ok": True,
+            "reconciled": 0,
+            "settled": 0,
+            "still_active": 0,
+            "failed_errors": [],
+        }
+
+    filters: list[Any] = [GatewayTask.status.in_(["queued", "running"])]
+    if allowed_app_ids is not None:
+        filters.append(GatewayTask.app_key_id.in_(allowed_app_ids))
+
+    task_ids = [
+        str(row[0])
+        for row in (
+            await db.execute(
+                select(GatewayTask.task_id)
+                .where(*filters)
+                .order_by(desc(GatewayTask.id))
+                .limit(20)
+            )
+        ).all()
+    ]
+
+    reconciled = 0
+    settled = 0
+    still_active = 0
+    failed_errors: list[str] = []
+
+    for tid in task_ids:
+        try:
+            res = await poll_gateway_task(db, tid, is_admin=True, force_upstream=True)
+            reconciled += 1
+            cur_status = str((res or {}).get("status") or "").strip().lower()
+            if cur_status in TERMINAL_TASK_STATUSES:
+                settled += 1
+            else:
+                still_active += 1
+        except Exception as exc:
+            if not isinstance(exc, HTTPException):
+                await db.rollback()
+            err_detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            failed_errors.append(f"{tid}: {err_detail}")
+
+    await record_admin_audit(
+        db,
+        principal,
+        action="async_task.reconcile_active",
+        resource_type="async_task",
+        resource_name="active_batch",
+        detail=f"reconciled={reconciled}, settled={settled}, still_active={still_active}, errors={len(failed_errors)}",
+        request=request,
+    )
+    return {
+        "ok": True,
+        "reconciled": reconciled,
+        "settled": settled,
+        "still_active": still_active,
+        "failed_errors": failed_errors,
     }
 
 

@@ -288,6 +288,7 @@ function jumpToModelByName(modelName: string) {
   modelFilterProviderId.value = 'all'
   modelStatusFilter.value = 'all'
   modelBillingFilter.value = 'all'
+  modelExecModeFilter.value = 'all'
 }
 
 const loading = ref(false)
@@ -542,6 +543,7 @@ const commandQuery = ref('')
 const providerSearchQuery = ref('')
 const modelStatusFilter = ref<'all' | 'routable' | 'issue'>('all')
 const modelBillingFilter = ref<'all' | 'token' | 'standard_mm' | 'advanced_rule' | 'realtime_ws'>('all')
+const modelExecModeFilter = ref<'all' | 'sync' | 'async'>('all')
 const modelSortBy = ref<'newest' | 'routable_first' | 'name_asc' | 'price_asc' | 'priority_asc'>('newest')
 const pluginSearchQuery = ref('')
 const pluginStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
@@ -599,6 +601,9 @@ const LOG_TAG_LABELS: Record<string, string> = {
   images: '图像生成',
   audio_speech: '语音合成',
   audio_transcription: '语音转写',
+  videos: '视频生成',
+  embeddings: '向量化',
+  responses: 'Responses API',
 }
 
 function formatModelBillingBrief(m: ManagedModelItem): { badge: string; badgeCls: string; detail: string; isNonToken: boolean } {
@@ -910,11 +915,20 @@ function appExpiryBadge(iso?: string | null): { text: string; cls: string } | nu
 // Server-side Paginated & Multi-Filter Audit Logs (UE-06)
 // F-01: Declare logFilter & logsSubTab BEFORE initialLogQuery and immediate syncBrowserHash watcher (no TDZ crash on #logs reload)
 const logFilter = ref('all')
-const logsSubTab = ref<'requests' | 'async_tasks'>('requests')
+const logsSubTab = ref<'requests' | 'async_tasks'>(
+  initialRoute.tab === 'logs' && initialRoute.sub === 'async_tasks' ? 'async_tasks' : 'requests'
+)
+const focusedAsyncTaskId = ref('')
+const asyncTasksModelFilter = ref('')
 const initialLogQuery = initialRoute.tab === 'logs' ? initialRoute.query : new URLSearchParams()
 const logStatusFilter = ref<'all' | 'ok' | 'error'>(
   initialLogQuery.get('status') === 'ok' || initialLogQuery.get('status') === 'error'
     ? (initialLogQuery.get('status') as 'ok' | 'error')
+    : 'all'
+)
+const logTaskPhaseFilter = ref<'all' | 'async' | 'sync'>(
+  initialLogQuery.get('task_phase') === 'async' || initialLogQuery.get('task_phase') === 'sync'
+    ? (initialLogQuery.get('task_phase') as 'async' | 'sync')
     : 'all'
 )
 const logModelFilter = ref<string>(initialLogQuery.get('model') || '')
@@ -937,10 +951,18 @@ const hasActiveLogFilters = computed(
     Boolean(logSearchQuery.value.trim()) ||
     logFilter.value !== 'all' ||
     logStatusFilter.value !== 'all' ||
+    logTaskPhaseFilter.value !== 'all' ||
     Boolean(logModelFilter.value) ||
     Boolean(logPluginFilter.value) ||
     logHoursFilter.value > 0
 )
+
+const allLogicalModelNames = computed<string[]>(() => {
+  const set = new Set<string>()
+  for (const m of modelsSummary.value) if (m.model) set.add(m.model)
+  for (const m of managedModels.value) if (m.model_name) set.add(m.model_name)
+  return Array.from(set).sort((a, b) => a.localeCompare(b))
+})
 
 const selectedAuditLogIndex = computed(() => {
   if (!selectedAuditLog.value) return -1
@@ -1011,6 +1033,7 @@ async function fetchPaginatedLogs(resetPage = false) {
       q: logSearchQuery.value,
       model: logModelFilter.value || undefined,
       plugin: logPluginFilter.value || undefined,
+      task_phase: logTaskPhaseFilter.value !== 'all' ? logTaskPhaseFilter.value : undefined,
       hours: logHoursFilter.value > 0 ? logHoursFilter.value : undefined,
       limit: logPageSize.value,
       offset: (logPage.value - 1) * logPageSize.value,
@@ -1190,6 +1213,8 @@ const sdkGuideApp = ref<{
   accessMode?: 'all' | 'restricted'
   allowedModels?: string[]
 } | null>(null)
+const sdkInitialModel = ref('')
+const sdkInitialTab = ref<'python' | 'node' | 'responses' | 'anthropic' | 'realtime' | 'multimodal' | 'curl' | ''>('')
 
 const modelBillingModeMap = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {}
@@ -1201,22 +1226,112 @@ const modelBillingModeMap = computed<Record<string, string>>(() => {
   return map
 })
 
-function openSdkGuide(app: {
-  name: string
-  key_masked?: string
-  plain_key?: string
-  model_access_mode?: 'all' | 'restricted'
-  model_grants?: AppModelGrantItem[]
-}) {
+const modelMetaMap = computed<
+  Record<
+    string,
+    {
+      billingMode?: string
+      executionMode?: string
+      outputModalities?: string[]
+    }
+  >
+>(() => {
+  const map: Record<
+    string,
+    {
+      billingMode?: string
+      executionMode?: string
+      outputModalities?: string[]
+    }
+  > = {}
+  for (const m of managedModels.value) {
+    if (!m.model_name) continue
+    const execMode: 'sync' | 'async' = m.execution_config?.execution_mode === 'async' ? 'async' : 'sync'
+    const prev = map[m.model_name]
+    if (!prev) {
+      map[m.model_name] = {
+        billingMode: m.billing_mode || 'token',
+        executionMode: execMode,
+        outputModalities: [...(m.output_modalities || ['text'])],
+      }
+    } else if (execMode === 'async' && prev.executionMode !== 'async') {
+      prev.executionMode = 'async'
+    }
+  }
+  return map
+})
+
+function openSdkGuide(
+  app: {
+    name: string
+    key_masked?: string
+    plain_key?: string
+    model_access_mode?: 'all' | 'restricted'
+    model_grants?: AppModelGrantItem[]
+  },
+  opts?: {
+    initialModel?: string
+    initialTab?: 'python' | 'node' | 'responses' | 'anthropic' | 'realtime' | 'multimodal' | 'curl' | ''
+  }
+) {
   const allowedModels =
     app.model_access_mode === 'restricted'
       ? (app.model_grants || []).filter((g) => g.enabled).map((g) => g.model_name)
       : undefined
+  sdkInitialModel.value = opts?.initialModel || ''
+  sdkInitialTab.value = opts?.initialTab || ''
   sdkGuideApp.value = {
     name: app.name,
     keyHint: app.plain_key || app.key_masked || 'sk-omni-your-app-key',
     accessMode: app.model_access_mode || 'all',
     allowedModels,
+  }
+}
+
+function isNonChatModel(m: ManagedModelItem): boolean {
+  if (m.execution_config?.execution_mode === 'async') return true
+  const bm = (m.billing_mode || 'token').toLowerCase()
+  if (['realtime_ws', 'per_image', 'per_10k_chars', 'per_minute'].includes(bm)) return true
+  const outMods = m.output_modalities || ['text']
+  if (outMods.length > 0 && !outMods.includes('text')) return true
+  return false
+}
+
+function openModelTestOrSdk(m: ManagedModelItem) {
+  if (!isNonChatModel(m)) {
+    jumpToTestModel(m.model_name)
+    return
+  }
+  const bm = (m.billing_mode || 'token').toLowerCase()
+  const targetTab: 'realtime' | 'multimodal' = bm === 'realtime_ws' ? 'realtime' : 'multimodal'
+  const preferredApp =
+    keys.value.find((k) => k.id === testerAppId.value && k.active) ||
+    keys.value.find((k) => k.active) ||
+    keys.value[0]
+  openSdkGuide(
+    preferredApp
+      ? {
+          name: preferredApp.name,
+          key_masked: preferredApp.key_masked,
+          model_access_mode: preferredApp.model_access_mode,
+          model_grants: preferredApp.model_grants,
+        }
+      : { name: `模型接入 · ${m.model_name}`, key_masked: 'sk-omni-your-app-key' },
+    { initialModel: m.model_name, initialTab: targetTab }
+  )
+}
+
+function onOpenPluginFromMicrokernel(pluginOrName: PluginItem | string) {
+  showMicrokernelModal.value = false
+  if (!can('plugins:read')) {
+    showToast('当前角色没有查看策略中心的权限', 'warn')
+    return
+  }
+  activeTab.value = 'plugins'
+  const pluginName = typeof pluginOrName === 'string' ? pluginOrName : pluginOrName.name
+  const target = plugins.value.find((p) => p.name === pluginName) || (typeof pluginOrName === 'string' ? null : pluginOrName)
+  if (target) {
+    nextTick(() => openPluginDrawer(target))
   }
 }
 
@@ -1229,6 +1344,7 @@ function jumpToLogsByQuery(query: string, tag = 'all') {
   logSearchQuery.value = query
   logFilter.value = tag
   logStatusFilter.value = 'all'
+  logTaskPhaseFilter.value = 'all'
   logModelFilter.value = ''
   logPluginFilter.value = ''
   logHoursFilter.value = 0
@@ -1236,6 +1352,18 @@ function jumpToLogsByQuery(query: string, tag = 'all') {
   activeTab.value = 'logs'
   fetchPaginatedLogs(true)
   showToast(query ? `已筛选「${query}」的调用审计日志` : '已跳转至审计日志', 'info')
+}
+
+function jumpToAsyncTask(taskId: string, modelFilter = '') {
+  if (!can('logs:read')) {
+    showToast('当前角色没有查看异步任务监控的权限', 'warn')
+    return
+  }
+  selectedAuditLog.value = null
+  focusedAsyncTaskId.value = taskId || ''
+  asyncTasksModelFilter.value = modelFilter || ''
+  activeTab.value = 'logs'
+  logsSubTab.value = 'async_tasks'
 }
 
 function jumpToProviderById(providerId: number) {
@@ -1256,15 +1384,20 @@ function syncBrowserHash() {
   } else if (activeTab.value === 'tester' && (testerMode.value === 'arena' || testerMode.value === 'eval')) {
     nextHash = `#tester/${testerMode.value}`
   } else if (activeTab.value === 'logs') {
-    const qs = new URLSearchParams()
-    if (logStatusFilter.value !== 'all') qs.set('status', logStatusFilter.value)
-    if (logFilter.value !== 'all') qs.set('tag', logFilter.value)
-    if (logModelFilter.value) qs.set('model', logModelFilter.value)
-    if (logPluginFilter.value) qs.set('plugin', logPluginFilter.value)
-    if (logHoursFilter.value > 0) qs.set('hours', String(logHoursFilter.value))
-    if (logSearchQuery.value.trim()) qs.set('q', logSearchQuery.value.trim())
-    const s = qs.toString()
-    if (s) nextHash = `#logs?${s}`
+    if (logsSubTab.value === 'async_tasks') {
+      nextHash = '#logs/async_tasks'
+    } else {
+      const qs = new URLSearchParams()
+      if (logStatusFilter.value !== 'all') qs.set('status', logStatusFilter.value)
+      if (logTaskPhaseFilter.value !== 'all') qs.set('task_phase', logTaskPhaseFilter.value)
+      if (logFilter.value !== 'all') qs.set('tag', logFilter.value)
+      if (logModelFilter.value) qs.set('model', logModelFilter.value)
+      if (logPluginFilter.value) qs.set('plugin', logPluginFilter.value)
+      if (logHoursFilter.value > 0) qs.set('hours', String(logHoursFilter.value))
+      if (logSearchQuery.value.trim()) qs.set('q', logSearchQuery.value.trim())
+      const s = qs.toString()
+      if (s) nextHash = `#logs?${s}`
+    }
   }
   if (window.location.hash !== nextHash) {
     window.history.replaceState(null, '', nextHash)
@@ -1272,7 +1405,7 @@ function syncBrowserHash() {
 }
 
 watch(
-  [activeTab, rbacSubTab, testerMode, flatSidebarMenus],
+  [activeTab, rbacSubTab, testerMode, logsSubTab, flatSidebarMenus],
   ([tab]) => {
     let title = '控制台'
     if (tab.startsWith('custom:')) {
@@ -1329,22 +1462,28 @@ function handleHashChange() {
     testerMode.value = sub === 'arena' ? 'arena' : sub === 'eval' ? 'eval' : 'single'
   }
   if (tab === 'logs') {
-    // F-07: Restore all #logs?... query filters on browser Back/Forward navigation
-    const qStatus = query.get('status')
-    logStatusFilter.value = qStatus === 'ok' || qStatus === 'error' ? qStatus : 'all'
-    logFilter.value = query.get('tag') || 'all'
-    logModelFilter.value = query.get('model') || ''
-    logPluginFilter.value = query.get('plugin') || ''
-    const qHours = Number(query.get('hours'))
-    logHoursFilter.value = [1, 24, 168, 720].includes(qHours) ? qHours : 0
-    logSearchQuery.value = query.get('q') || ''
-    logsSubTab.value = 'requests'
+    if (sub === 'async_tasks') {
+      logsSubTab.value = 'async_tasks'
+    } else {
+      // F-07: Restore all #logs?... query filters on browser Back/Forward navigation
+      const qStatus = query.get('status')
+      logStatusFilter.value = qStatus === 'ok' || qStatus === 'error' ? qStatus : 'all'
+      const qPhase = query.get('task_phase')
+      logTaskPhaseFilter.value = qPhase === 'async' || qPhase === 'sync' ? qPhase : 'all'
+      logFilter.value = query.get('tag') || 'all'
+      logModelFilter.value = query.get('model') || ''
+      logPluginFilter.value = query.get('plugin') || ''
+      const qHours = Number(query.get('hours'))
+      logHoursFilter.value = [1, 24, 168, 720].includes(qHours) ? qHours : 0
+      logSearchQuery.value = query.get('q') || ''
+      logsSubTab.value = 'requests'
+    }
   }
   if (isAuthenticated.value) {
     ensurePermittedActiveTab()
     if (activeTab.value === 'rbac' && (can('rbac:manage') || can('admin_audit:read'))) {
       loadRbacData().catch(() => {})
-    } else if (activeTab.value === 'logs' && can('logs:read')) {
+    } else if (activeTab.value === 'logs' && logsSubTab.value === 'requests' && can('logs:read')) {
       fetchPaginatedLogs(true).catch(() => {})
     } else if (activeTab.value === 'overview' && can('overview:read')) {
       fetchOverviewStats().catch(() => {})
@@ -3757,9 +3896,9 @@ interface ModelAsyncExecForm {
   content_url: string
   submit_headers_json: string
   poll_body_json: string
+  cancel_body_json: string
   poll_headers: Record<string, string>
   cancel_headers: Record<string, string>
-  cancel_body_template: Record<string, unknown> | unknown[] | string | null
   content_headers: Record<string, string>
   extractors_json: string
   status_map_json: string
@@ -3774,26 +3913,29 @@ const asyncDefaultStatusMap = ref<Record<string, string>>({})
 const billingRulePresets = ref<BillingRulePresetItem[]>([])
 const showBatchSkuModal = ref(false)
 
+const DEFAULT_ASYNC_SAMPLE_SUBMIT = JSON.stringify(
+  { task_id: 'up_task_demo_001', state: 'processing' },
+  null,
+  2
+)
+const DEFAULT_ASYNC_SAMPLE_POLL = JSON.stringify(
+  {
+    task_id: 'up_task_demo_001',
+    state: 'success',
+    creations: [{ url: 'https://cdn.example.com/demo-video.mp4' }],
+    video_meta: { resolution: '1080p', duration: 5 },
+    usage: { video_tokens: 120000 },
+  },
+  null,
+  2
+)
+
 const showAsyncAdvanced = ref(false)
 const asyncSimRunning = ref(false)
 const asyncSimError = ref('')
 const asyncSimResult = ref<AsyncProtocolSimulateResult | null>(null)
-const asyncSimSampleSubmit = ref(
-  JSON.stringify({ task_id: 'up_task_demo_001', state: 'processing' }, null, 2)
-)
-const asyncSimSamplePoll = ref(
-  JSON.stringify(
-    {
-      task_id: 'up_task_demo_001',
-      state: 'success',
-      creations: [{ url: 'https://cdn.example.com/demo-video.mp4' }],
-      video_meta: { resolution: '1080p', duration: 5 },
-      usage: { video_tokens: 120000 },
-    },
-    null,
-    2
-  )
-)
+const asyncSimSampleSubmit = ref(DEFAULT_ASYNC_SAMPLE_SUBMIT)
+const asyncSimSamplePoll = ref(DEFAULT_ASYNC_SAMPLE_POLL)
 
 function createDefaultAsyncExecForm(): ModelAsyncExecForm {
   return {
@@ -3816,9 +3958,9 @@ function createDefaultAsyncExecForm(): ModelAsyncExecForm {
     content_url: '',
     submit_headers_json: '{}',
     poll_body_json: '',
+    cancel_body_json: '',
     poll_headers: {},
     cancel_headers: {},
-    cancel_body_template: null,
     content_headers: {},
     extractors_json: '{}',
     status_map_json: '{}',
@@ -3853,13 +3995,13 @@ function hydrateExecutionConfigToForm(cfg?: ModelExecutionConfig | null): ModelA
       cfg.poll?.body_template !== undefined && cfg.poll?.body_template !== null
         ? JSON.stringify(cfg.poll.body_template, null, 2)
         : '',
-    // F-03: Preserve non-UI lifecycle headers & cancel.body_template across edit/save roundtrips
+    cancel_body_json:
+      cfg.cancel?.body_template !== undefined && cfg.cancel?.body_template !== null
+        ? JSON.stringify(cfg.cancel.body_template, null, 2)
+        : '',
+    // F-03: Preserve non-UI lifecycle headers across edit/save roundtrips
     poll_headers: { ...(cfg.poll?.headers || {}) },
     cancel_headers: { ...(cfg.cancel?.headers || {}) },
-    cancel_body_template:
-      cfg.cancel?.body_template !== undefined && cfg.cancel?.body_template !== null
-        ? JSON.parse(JSON.stringify(cfg.cancel.body_template))
-        : null,
     content_headers: { ...(cfg.content?.headers || {}) },
     extractors_json:
       cfg.extractors && Object.keys(cfg.extractors).length
@@ -3872,11 +4014,84 @@ function hydrateExecutionConfigToForm(cfg?: ModelExecutionConfig | null): ModelA
   }
 }
 
+type AsyncJsonFieldKey =
+  | 'submit_headers_json'
+  | 'poll_body_json'
+  | 'cancel_body_json'
+  | 'extractors_json'
+  | 'status_map_json'
+
+function validateJsonField(
+  raw: string,
+  opts: { requireObject?: boolean } = {}
+): { state: 'empty' | 'ok' | 'error'; error: string } {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return { state: 'empty', error: '' }
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (opts.requireObject && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+      return { state: 'error', error: '顶层必须是 JSON 对象 ({ ... })' }
+    }
+    return { state: 'ok', error: '' }
+  } catch (e: unknown) {
+    return { state: 'error', error: e instanceof Error ? e.message : 'JSON 语法错误' }
+  }
+}
+
+const asyncJsonValidation = computed(() => ({
+  submit_headers_json: validateJsonField(modelForm.value.execution_config.submit_headers_json, { requireObject: true }),
+  poll_body_json: validateJsonField(modelForm.value.execution_config.poll_body_json),
+  cancel_body_json: validateJsonField(modelForm.value.execution_config.cancel_body_json),
+  extractors_json: validateJsonField(modelForm.value.execution_config.extractors_json, { requireObject: true }),
+  status_map_json: validateJsonField(modelForm.value.execution_config.status_map_json, { requireObject: true }),
+}))
+
+function formatAsyncJsonField(field: AsyncJsonFieldKey) {
+  const raw = modelForm.value.execution_config[field]
+  if (!raw || !raw.trim()) return
+  try {
+    modelForm.value.execution_config[field] = JSON.stringify(JSON.parse(raw), null, 2)
+    showToast('已格式化 JSON', 'info')
+  } catch (e: unknown) {
+    showToast(`JSON 语法有误，无法格式化：${e instanceof Error ? e.message : String(e)}`, 'warn')
+  }
+}
+
+const asyncOverrideConflict = computed(() => {
+  if (modelForm.value.execution_config.execution_mode !== 'async') return false
+  const ov = (modelForm.value.upstream_endpoint_override || '').trim()
+  const sub = (modelForm.value.execution_config.submit_url || '').trim()
+  return Boolean(ov && sub && ov !== sub)
+})
+
+function syncOverrideToSubmit() {
+  const ov = (modelForm.value.upstream_endpoint_override || '').trim()
+  if (!ov) return
+  modelForm.value.execution_config.submit_url = ov
+  showToast('已将自定义覆盖路径同步至异步 Submit 提交端点', 'info')
+}
+
+function clearSyncOverride() {
+  modelForm.value.upstream_endpoint_override = ''
+  showToast('已清空同步接口覆盖，完全使用异步 Submit 配置', 'info')
+}
+
 function buildExecutionConfigPayload(
   form: ModelAsyncExecForm
 ): { ok: true; value: ModelExecutionConfig } | { ok: false; error: string } {
   if (form.execution_mode !== 'async') {
     return { ok: true, value: { execution_mode: 'sync' } }
+  }
+  const submitUrl = (form.submit_url || '').trim()
+  const pollUrl = (form.poll_url || '').trim()
+  if (!submitUrl) {
+    return { ok: false, error: '异步模式必须填写 Submit 提交端点 URL' }
+  }
+  if (!pollUrl) {
+    return { ok: false, error: '异步模式必须填写 Poll 轮询端点 URL' }
+  }
+  if (!pollUrl.includes('{task_id}') && !(form.poll_body_json || '').includes('{task_id}')) {
+    return { ok: false, error: 'Poll 轮询 URL 或 poll.body_template 必须包含 {task_id} 占位符，否则无法查询上游任务状态' }
   }
   let submitHeaders: Record<string, string> = {}
   if (form.submit_headers_json.trim()) {
@@ -3896,6 +4111,14 @@ function buildExecutionConfigPayload(
       pollBodyTemplate = JSON.parse(form.poll_body_json) as Record<string, unknown> | unknown[] | string | null
     } catch {
       return { ok: false, error: 'Poll 请求体模板 (poll.body_template) JSON 格式不合法' }
+    }
+  }
+  let cancelBodyTemplate: Record<string, unknown> | unknown[] | string | null = null
+  if (form.cancel_body_json.trim()) {
+    try {
+      cancelBodyTemplate = JSON.parse(form.cancel_body_json) as Record<string, unknown> | unknown[] | string | null
+    } catch {
+      return { ok: false, error: 'Cancel 请求体模板 (cancel.body_template) JSON 格式不合法' }
     }
   }
   let extractors: Record<string, string[]> | undefined
@@ -3934,12 +4157,12 @@ function buildExecutionConfigPayload(
     omit_model_field: Boolean(form.omit_model_field),
     submit: {
       method: form.submit_method || 'POST',
-      url: form.submit_url.trim(),
+      url: submitUrl,
       headers: submitHeaders,
     },
     poll: {
       method: form.poll_method || 'GET',
-      url: form.poll_url.trim(),
+      url: pollUrl,
       headers: { ...(form.poll_headers || {}) },
       body_template: pollBodyTemplate,
     },
@@ -3947,9 +4170,7 @@ function buildExecutionConfigPayload(
       method: form.cancel_method || 'POST',
       url: form.cancel_url.trim(),
       headers: { ...(form.cancel_headers || {}) },
-      ...(form.cancel_body_template !== null && form.cancel_body_template !== undefined
-        ? { body_template: JSON.parse(JSON.stringify(form.cancel_body_template)) }
-        : {}),
+      ...(cancelBodyTemplate !== null ? { body_template: cancelBodyTemplate } : {}),
     },
     content: {
       method: form.content_method || 'GET',
@@ -3966,6 +4187,22 @@ const selectedAsyncProtocolPreset = computed(
   () => asyncProtocolPresets.value.find((p) => p.id === modelForm.value.execution_config.protocol_preset) || null
 )
 
+function loadPresetDryRunSamples(preset: AsyncProtocolPresetItem | null, notify = false) {
+  if (preset?.sample_submit_response && Object.keys(preset.sample_submit_response).length) {
+    asyncSimSampleSubmit.value = JSON.stringify(preset.sample_submit_response, null, 2)
+  } else {
+    asyncSimSampleSubmit.value = DEFAULT_ASYNC_SAMPLE_SUBMIT
+  }
+  if (preset?.sample_poll_response && Object.keys(preset.sample_poll_response).length) {
+    asyncSimSamplePoll.value = JSON.stringify(preset.sample_poll_response, null, 2)
+  } else {
+    asyncSimSamplePoll.value = DEFAULT_ASYNC_SAMPLE_POLL
+  }
+  if (notify) {
+    showToast(preset ? `已恢复预设「${preset.label}」的 Dry-Run 样例` : '已恢复默认 Dry-Run 样例', 'info')
+  }
+}
+
 function applyAsyncProtocolPreset(presetId: string) {
   const preset = asyncProtocolPresets.value.find((p) => p.id === presetId)
   if (!preset) {
@@ -3978,6 +4215,7 @@ function applyAsyncProtocolPreset(presetId: string) {
     protocol_preset: preset.id,
   })
   modelForm.value.execution_config = hydrated
+  loadPresetDryRunSamples(preset, false)
   asyncSimResult.value = null
   asyncSimError.value = ''
 }
@@ -4053,9 +4291,31 @@ function auditAsyncPhaseBadge(row: AuditLogItem): { label: string; cls: string }
   return { label: '异步进行中', cls: 'og-badge-accent' }
 }
 
-async function onBatchSkuCreated() {
+const existingModelsByProvider = computed<Record<number, string[]>>(() => {
+  const map: Record<number, string[]> = {}
+  for (const m of managedModels.value) {
+    if (!map[m.provider_id]) map[m.provider_id] = []
+    if (!map[m.provider_id].includes(m.model_name)) {
+      map[m.provider_id].push(m.model_name)
+    }
+  }
+  return map
+})
+
+const asyncSimHasUrlError = computed(() =>
+  Object.values(asyncSimResult.value?.resolved_urls || {}).some((u) => String(u || '').startsWith('ERROR:'))
+)
+
+async function onBatchSkuCreated(res?: { provider_id: number; created_count: number; skipped: string[] }) {
   showBatchSkuModal.value = false
   await loadProvidersAndModels()
+  if (res && res.created_count > 0 && res.provider_id) {
+    modelFilterProviderId.value = res.provider_id
+    modelSearchQuery.value = ''
+    modelStatusFilter.value = 'all'
+    modelBillingFilter.value = 'all'
+    modelExecModeFilter.value = 'all'
+  }
 }
 
 function onBatchSkuToast(payload: { msg: string; type?: 'info' | 'warn' | 'error' }) {
@@ -4525,6 +4785,7 @@ function resetLogFilters() {
   logSearchQuery.value = ''
   logFilter.value = 'all'
   logStatusFilter.value = 'all'
+  logTaskPhaseFilter.value = 'all'
   logModelFilter.value = ''
   logPluginFilter.value = ''
   logHoursFilter.value = 0
@@ -4557,6 +4818,9 @@ const filteredModels = computed(() => {
     if (modelFilterProviderId.value !== 'all' && m.provider_id !== modelFilterProviderId.value) return false
     if (modelStatusFilter.value === 'routable' && !m.routable) return false
     if (modelStatusFilter.value === 'issue' && m.routable) return false
+    const execMode = m.execution_config?.execution_mode === 'async' ? 'async' : 'sync'
+    if (modelExecModeFilter.value === 'async' && execMode !== 'async') return false
+    if (modelExecModeFilter.value === 'sync' && execMode !== 'sync') return false
     const bMode = (m.billing_mode || 'token').toLowerCase()
     if (modelBillingFilter.value === 'token' && bMode !== 'token') return false
     if (
@@ -4571,7 +4835,9 @@ const filteredModels = computed(() => {
     return (
       m.model_name.toLowerCase().includes(q) ||
       m.upstream_model.toLowerCase().includes(q) ||
-      m.provider_name.toLowerCase().includes(q)
+      m.provider_name.toLowerCase().includes(q) ||
+      (m.execution_config?.protocol_preset || '').toLowerCase().includes(q) ||
+      (m.upstream_endpoint_override || '').toLowerCase().includes(q)
     )
   })
   const sorted = [...list]
@@ -4676,6 +4942,58 @@ const commandPaletteItems = computed<CommandPaletteItem[]>(() => {
   if (can('models:write')) {
     items.push({ id: 'act-new-model', group: '快捷操作', label: '新增模型', hint: '模型管理', run: () => { openCreateModel() } })
   }
+  if (can('models:write') && skuFamilyTemplates.value.length) {
+    items.push({
+      id: 'act-batch-sku',
+      group: '快捷操作',
+      label: '批量建视频模型族',
+      hint: '模型管理 · 视频 SKU',
+      run: () => {
+        activeTab.value = 'models'
+        modelPageMode.value = 'list'
+        showBatchSkuModal.value = true
+      },
+    })
+  }
+  if (can('logs:read')) {
+    items.push({
+      id: 'act-async-tasks',
+      group: '快捷操作',
+      label: '异步任务监控',
+      hint: '审计日志 · 异步多模态',
+      run: () => {
+        focusedAsyncTaskId.value = ''
+        asyncTasksModelFilter.value = ''
+        activeTab.value = 'logs'
+        logsSubTab.value = 'async_tasks'
+      },
+    })
+  }
+  if (can('plugins:read')) {
+    items.push({
+      id: 'act-microkernel',
+      group: '快捷操作',
+      label: '微内核架构与入站协议注册表',
+      hint: '策略中心 · 6 阶段微内核',
+      run: () => { showMicrokernelModal.value = true },
+    })
+  }
+  if (adminIsSuper.value) {
+    items.push({
+      id: 'act-log-maintenance',
+      group: '快捷操作',
+      label: '三层日志存储配置与清理维护',
+      hint: '审计日志 · 存储维护',
+      run: () => { showLogMaintenanceModal.value = true },
+    })
+  }
+  items.push({
+    id: 'act-error-catalog',
+    group: '快捷操作',
+    label: '网关错误码手册',
+    hint: '诊断排查',
+    run: () => { showErrorCatalogModal.value = true },
+  })
   if (can('apps:write')) {
     items.push({ id: 'act-new-app', group: '快捷操作', label: '新增应用 (App Key)', hint: '应用管理', run: () => { activeTab.value = 'keys'; openCreateKeyModal() } })
   }
@@ -5357,6 +5675,11 @@ async function loadAll() {
 // ==================== PROVIDER CRUD ====================
 
 const showDraftProvKeys = ref(false)
+const showProviderDetailOverrides = ref(false)
+
+watch(selectedProviderId, () => {
+  showProviderDetailOverrides.value = false
+})
 
 const selectedProviderModalPreset = computed(
   () => presets.value.find((p) => p.adapter_type === providerForm.value.adapter_type) || null
@@ -5368,9 +5691,54 @@ const providerModalOverrideCount = computed(() =>
   Object.values(providerForm.value.endpoint_overrides || {}).filter((v) => String(v || '').trim().length > 0).length
 )
 
+const providerCrossOriginWipeOrigins = computed<string[]>(() => {
+  const prev = editingProviderRef.value
+  if (!prev || !prev.api_keys.some((k) => k.has_api_key)) return []
+  const oldOrigins = new Set<string>()
+  const oldBase = canonicalOriginJs(prev.base_url)
+  if (oldBase) oldOrigins.add(oldBase)
+  for (const v of Object.values(prev.endpoint_overrides || {})) {
+    const o = canonicalOriginJs(String(v || '').replace(/\{model\}/g, 'model'))
+    if (o) oldOrigins.add(o)
+  }
+  const newOrigins = new Set<string>()
+  const newBase = canonicalOriginJs(providerForm.value.base_url)
+  if (newBase) newOrigins.add(newBase)
+  for (const v of Object.values(providerForm.value.endpoint_overrides || {})) {
+    const raw = String(v || '').trim()
+    if (/^(https?|wss?):\/\//i.test(raw)) {
+      const o = canonicalOriginJs(raw.replace(/\{model\}/g, 'model'))
+      if (o) newOrigins.add(o)
+    }
+  }
+  const added: string[] = []
+  for (const o of newOrigins) {
+    if (!oldOrigins.has(o)) added.push(o)
+  }
+  return added
+})
+
 function providerOverrideCount(p: ProviderItem | null | undefined): number {
   if (!p?.endpoint_overrides) return 0
   return Object.values(p.endpoint_overrides).filter((v) => String(v || '').trim().length > 0).length
+}
+
+function providerOverrideEntries(
+  p: ProviderItem | null | undefined
+): { key: string; label: string; method: string; value: string }[] {
+  if (!p?.endpoint_overrides) return []
+  const out: { key: string; label: string; method: string; value: string }[] = []
+  for (const field of ENDPOINT_CAPABILITY_FIELDS) {
+    const val = String(p.endpoint_overrides[field.key] || '').trim()
+    if (val) out.push({ key: field.key, label: field.shortLabel, method: field.method, value: val })
+  }
+  for (const [k, v] of Object.entries(p.endpoint_overrides)) {
+    const val = String(v || '').trim()
+    if (val && !out.some((x) => x.key === k)) {
+      out.push({ key: k, label: k, method: 'POST', value: val })
+    }
+  }
+  return out
 }
 
 function providerOverrideSummary(p: ProviderItem | null | undefined): string {
@@ -5406,6 +5774,7 @@ const inferredModelPreviewCap = computed(() => {
   if (mode === 'per_image') return 'images'
   if (mode === 'per_10k_chars') return 'audio_speech'
   if (mode === 'per_minute') return 'audio_transcriptions'
+  if (modelForm.value.execution_config.execution_mode === 'async') return 'videos'
   const outMods = modelForm.value.output_modalities || []
   if (outMods.includes('video')) return 'videos'
   if (outMods.includes('image') && !outMods.includes('text')) return 'images'
@@ -5482,6 +5851,8 @@ const modelEndpointPreview = computed(() => {
   const prov = modalSelectedProvider.value
   const upstreamModel = (modelForm.value.upstream_model || modelForm.value.model_name || 'your-model').trim()
   const modelOv = (modelForm.value.upstream_endpoint_override || '').trim()
+  const isAsyncVideos = cap === 'videos' && modelForm.value.execution_config.execution_mode === 'async'
+  const asyncSubmitUrl = isAsyncVideos ? (modelForm.value.execution_config.submit_url || '').trim() : ''
   const provOv = String(prov?.endpoint_overrides?.[cap] || '').trim()
   const defaultUrl = String(prov?.default_endpoints?.[cap] || '')
   const baseUrl = prov?.base_url || ''
@@ -5489,7 +5860,13 @@ const modelEndpointPreview = computed(() => {
   let sourceLabel = '供应商默认'
   let sourceCls = 'og-surface border og-muted'
   let chosenOverride = ''
-  if (modelOv) {
+  let method: string = capMeta.method
+  if (asyncSubmitUrl) {
+    sourceLabel = '异步 Submit 端点'
+    sourceCls = 'og-badge-info'
+    chosenOverride = asyncSubmitUrl
+    method = (modelForm.value.execution_config.submit_method || 'POST').toUpperCase()
+  } else if (modelOv) {
     sourceLabel = '模型覆盖'
     sourceCls = 'og-badge-accent'
     chosenOverride = modelOv
@@ -5500,9 +5877,10 @@ const modelEndpointPreview = computed(() => {
   }
 
   const url = resolveEndpointPreviewJs(baseUrl, chosenOverride, cap, upstreamModel, defaultUrl)
+  const checkTarget = asyncSubmitUrl || modelOv
   let crossOriginWarning = ''
-  if (modelOv && /^(https?|wss?):\/\//i.test(modelOv) && prov) {
-    const modelOrigin = canonicalOriginJs(modelOv.replace(/\{model\}/g, 'model'))
+  if (checkTarget && /^(https?|wss?):\/\//i.test(checkTarget) && prov) {
+    const modelOrigin = canonicalOriginJs(checkTarget.replace(/\{model\}/g, 'model'))
     const allowedOrigins = new Set<string>()
     const baseOrig = canonicalOriginJs(prov.base_url)
     if (baseOrig) allowedOrigins.add(baseOrig)
@@ -5518,7 +5896,7 @@ const modelEndpointPreview = computed(() => {
 
   return {
     cap,
-    method: capMeta.method,
+    method,
     gatewayPath: capMeta.gatewayPath,
     url,
     sourceLabel,
@@ -5607,6 +5985,17 @@ async function saveProvider() {
   } catch {
     showToast('自定义请求头必须是合法 JSON', 'error')
     return
+  }
+
+  if (editingProviderId.value !== null && providerCrossOriginWipeOrigins.value.length > 0) {
+    const ok = await askConfirm({
+      tone: 'danger',
+      title: '保存将清空当前供应商全部 API Key',
+      message: `检测到新增跨域名地址（${providerCrossOriginWipeOrigins.value.join('、')}），为防止凭证泄露，保存后系统将自动清空当前供应商下全部已存储的 API Key。`,
+      detail: '保存完成后需重新填写各 API Key；若需保留现有密钥，请取消并改用同域名相对路径（如 /v1/...）。',
+      confirmText: '确认清空并保存',
+    })
+    if (!ok) return
   }
 
   const timeoutSec = toSafeNumber(providerForm.value.timeout_sec, 30, { min: 1, max: 300, integer: true })
@@ -7118,6 +7507,12 @@ function resetSessionState() {
   showMobileMoreMenu.value = false
   showBatchSkuModal.value = false
   logsSubTab.value = 'requests'
+  focusedAsyncTaskId.value = ''
+  asyncTasksModelFilter.value = ''
+  sdkInitialModel.value = ''
+  sdkInitialTab.value = ''
+  modelExecModeFilter.value = 'all'
+  logTaskPhaseFilter.value = 'all'
   asyncProtocolPresets.value = []
   skuFamilyTemplates.value = []
   billingRulePresets.value = []
@@ -7940,13 +8335,16 @@ onUnmounted(() => {
                     <span v-if="selectedProvider.region_tag" class="og-badge-accent px-2 py-0.5 rounded-full font-mono">
                       区域: {{ selectedProvider.region_tag }}
                     </span>
-                    <span
+                    <button
                       v-if="providerOverrideCount(selectedProvider) > 0"
-                      class="og-badge-success px-2 py-0.5 rounded-full font-mono"
+                      type="button"
+                      @click="showProviderDetailOverrides = !showProviderDetailOverrides"
+                      class="og-badge-success px-2 py-0.5 rounded-full font-mono cursor-pointer hover:opacity-85 inline-flex items-center gap-1"
                       :title="providerOverrideSummary(selectedProvider)"
                     >
-                      独立接口覆盖 ×{{ providerOverrideCount(selectedProvider) }}
-                    </span>
+                      <span>独立接口覆盖 ×{{ providerOverrideCount(selectedProvider) }}</span>
+                      <span aria-hidden="true">{{ showProviderDetailOverrides ? '▴' : '▾' }}</span>
+                    </button>
                   </div>
                   <div class="og-code mt-2 px-2.5 py-1.5 rounded-lg border font-mono flex items-center justify-between gap-2">
                     <span class="break-all">{{ selectedProvider.base_url }}</span>
@@ -7957,6 +8355,44 @@ onUnmounted(() => {
                     >
                       {{ copiedInlineId === 'prov-url-' + selectedProvider.id ? '✓ 已复制' : '复制' }}
                     </button>
+                  </div>
+                  <div
+                    v-if="showProviderDetailOverrides && providerOverrideEntries(selectedProvider).length"
+                    class="mt-2 og-surface border rounded-lg p-2.5 space-y-1.5"
+                  >
+                    <div class="flex items-center justify-between gap-2 text-[11px] og-muted">
+                      <span class="font-medium">已配置的多模态独立接口覆盖</span>
+                      <button
+                        type="button"
+                        @click="showProviderDetailOverrides = false"
+                        class="hover:underline cursor-pointer"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    <div
+                      v-for="ov in providerOverrideEntries(selectedProvider)"
+                      :key="'pdet-ov-' + ov.key"
+                      class="og-code border rounded-md px-2 py-1 font-mono text-[11px] flex items-center justify-between gap-2"
+                    >
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span
+                          :class="ov.method === 'WSS' ? 'og-badge-accent' : 'og-badge-info'"
+                          class="px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0"
+                        >
+                          {{ ov.method }}
+                        </span>
+                        <span class="og-muted shrink-0">{{ ov.label }}</span>
+                        <span class="truncate" :title="ov.value">{{ ov.value }}</span>
+                      </div>
+                      <button
+                        type="button"
+                        @click="copyInlineWithToast(`prov-ov-${selectedProvider.id}-${ov.key}`, ov.value, `${ov.label} 覆盖路径`)"
+                        class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] shrink-0 cursor-pointer"
+                      >
+                        {{ copiedInlineId === `prov-ov-${selectedProvider.id}-${ov.key}` ? '✓ 已复制' : '复制' }}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -8247,7 +8683,7 @@ onUnmounted(() => {
             <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input
               v-model="modelSearchQuery"
-              placeholder="搜索模型名 / 供应商..."
+              placeholder="搜索模型名 / 供应商 / 预设 / 路径..."
               class="og-input border rounded-lg py-1.5 w-full"
             />
             <button v-if="modelSearchQuery" type="button" aria-label="清空搜索" @click="modelSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
@@ -8257,6 +8693,11 @@ onUnmounted(() => {
             <option v-for="p in providers" :key="p.id" :value="p.id">
               {{ p.name }} ({{ p.model_count }})
             </option>
+          </select>
+          <select v-model="modelExecModeFilter" aria-label="按执行模式筛选" class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer" title="按执行模式筛选模型">
+            <option value="all">全部执行模式</option>
+            <option value="sync">同步调用</option>
+            <option value="async">异步任务</option>
           </select>
           <select v-model="modelBillingFilter" aria-label="按计费类型筛选" class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer" title="按计费类型筛选模型">
             <option value="all">全部计费类型</option>
@@ -8273,9 +8714,9 @@ onUnmounted(() => {
             <option value="priority_asc">路由优先级优先</option>
           </select>
           <button
-            v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all' || modelBillingFilter !== 'all' || modelSortBy !== 'newest'"
+            v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all' || modelBillingFilter !== 'all' || modelExecModeFilter !== 'all' || modelSortBy !== 'newest'"
             type="button"
-            @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'; modelBillingFilter = 'all'; modelSortBy = 'newest'"
+            @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'; modelBillingFilter = 'all'; modelExecModeFilter = 'all'; modelSortBy = 'newest'"
             class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
           >
             重置
@@ -8295,9 +8736,9 @@ onUnmounted(() => {
           </div>
           <div class="flex flex-wrap items-center justify-center gap-2">
             <button
-              v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all' || modelBillingFilter !== 'all'"
+              v-if="modelSearchQuery || modelFilterProviderId !== 'all' || modelStatusFilter !== 'all' || modelBillingFilter !== 'all' || modelExecModeFilter !== 'all'"
               type="button"
-              @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'; modelBillingFilter = 'all'"
+              @click="modelSearchQuery = ''; modelFilterProviderId = 'all'; modelStatusFilter = 'all'; modelBillingFilter = 'all'; modelExecModeFilter = 'all'"
               class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer"
             >
               重置筛选
@@ -8364,12 +8805,17 @@ onUnmounted(() => {
                       <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted" title="路由优先级（越小越优先）">P{{ m.priority }}</span>
                       <span v-if="m.traffic_weight && m.traffic_weight > 0" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]">W{{ m.traffic_weight }}</span>
                       <span v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" title="流式首字超时快速故障切换">TTFT≤{{ m.ttft_timeout_sec }}s</span>
-                      <span v-if="m.execution_config?.execution_mode === 'async'" class="og-badge-accent px-1.5 py-0.5 rounded font-medium text-[10px]" :title="asyncModeBadgeTitle(m)">异步</span>
-                      <span v-if="m.upstream_endpoint_override" class="og-badge-accent px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`自定义上游接口：${m.upstream_endpoint_override}`">自定义接口</span>
                       <span v-if="m.sunset_at" class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px]" :title="`计划下线时间：${formatLogTime(m.sunset_at)}`">⏳ {{ formatSunsetCountdown(m.sunset_at) }}</span>
                     </div>
-                    <div v-if="m.upstream_model !== m.model_name" class="font-mono text-[11px] og-muted truncate max-w-xs" :title="m.upstream_model">
-                      → {{ m.upstream_model }}
+                    <div
+                      v-if="m.upstream_model !== m.model_name || m.execution_config?.execution_mode === 'async' || m.upstream_endpoint_override"
+                      class="flex flex-wrap items-center gap-1.5 mt-0.5"
+                    >
+                      <span v-if="m.upstream_model !== m.model_name" class="font-mono text-[11px] og-muted truncate max-w-xs" :title="m.upstream_model">
+                        → {{ m.upstream_model }}
+                      </span>
+                      <span v-if="m.execution_config?.execution_mode === 'async'" class="og-badge-info px-1.5 py-0 rounded-md font-medium text-[10px]" :title="asyncModeBadgeTitle(m)">异步</span>
+                      <span v-if="m.upstream_endpoint_override" class="og-badge-info px-1.5 py-0 rounded-md font-mono text-[10px]" :title="`自定义上游接口：${m.upstream_endpoint_override}`">自定义接口</span>
                     </div>
                   </td>
                   <td class="px-4 py-2.5 whitespace-nowrap">
@@ -8398,7 +8844,26 @@ onUnmounted(() => {
                   </td>
                   <td class="px-4 py-2.5 whitespace-nowrap text-right">
                     <div class="inline-flex items-center justify-end gap-1">
-                      <button v-if="can('tester:use')" type="button" @click="jumpToTestModel(m.model_name)" class="og-action-link" style="color: var(--og-accent-text)">测试</button>
+                      <button
+                        v-if="can('tester:use') || isNonChatModel(m)"
+                        type="button"
+                        @click="openModelTestOrSdk(m)"
+                        class="og-action-link"
+                        style="color: var(--og-accent-text)"
+                        :title="isNonChatModel(m) ? '打开该多模态/异步模型的 SDK 快速接入示例' : '前往在线调试台测试该模型'"
+                      >
+                        {{ isNonChatModel(m) ? '接入' : '测试' }}
+                      </button>
+                      <button
+                        v-if="m.execution_config?.execution_mode === 'async' && can('logs:read')"
+                        type="button"
+                        @click="jumpToAsyncTask('', m.model_name)"
+                        class="og-action-link"
+                        style="color: var(--og-info-text)"
+                        title="查看该异步模型的任务监控列表"
+                      >
+                        任务
+                      </button>
                       <button v-if="can('models:write')" type="button" @click="openEditModel(m)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
                       <button v-if="can('models:write')" type="button" @click="toggleModelEnabled(m)" class="og-action-link og-muted hover:text-[var(--og-text)]">{{ m.enabled ? '停用' : '启用' }}</button>
                       <button v-if="can('models:write')" type="button" @click="removeManagedModel(m)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
@@ -8452,14 +8917,14 @@ onUnmounted(() => {
                 </span>
                 <span
                   v-if="m.execution_config?.execution_mode === 'async'"
-                  class="og-badge-accent px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
+                  class="og-badge-info px-2 py-0.5 rounded-md font-medium whitespace-nowrap"
                   :title="asyncModeBadgeTitle(m)"
                 >
                   异步
                 </span>
                 <span
                   v-if="m.upstream_endpoint_override"
-                  class="og-badge-accent px-2 py-0.5 rounded-md font-mono whitespace-nowrap"
+                  class="og-badge-info px-2 py-0.5 rounded-md font-mono whitespace-nowrap"
                   :title="`自定义上游接口：${m.upstream_endpoint_override}`"
                 >
                   自定义接口
@@ -8479,26 +8944,6 @@ onUnmounted(() => {
                   <span class="w-1.5 h-1.5 rounded-full" :class="m.routable ? 'bg-emerald-500' : 'bg-amber-500'" />
                   {{ m.run_status }}
                 </span>
-                <span
-                  class="og-surface border px-2 py-0.5 rounded-full font-mono og-muted whitespace-nowrap"
-                  title="同名逻辑模型多上游路由优先级（数字越小越优先）"
-                >
-                  P{{ m.priority }}
-                </span>
-                <span
-                  v-if="m.traffic_weight && m.traffic_weight > 0"
-                  class="og-badge-accent px-2 py-0.5 rounded-full font-mono whitespace-nowrap"
-                  title="参与同名逻辑模型灰度加权分流"
-                >
-                  灰度权重 {{ m.traffic_weight }}
-                </span>
-                <span
-                  v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0"
-                  class="og-badge-warn px-2 py-0.5 rounded-full font-mono whitespace-nowrap"
-                  title="流式首字超时快速故障切换"
-                >
-                  TTFT≤{{ m.ttft_timeout_sec }}s
-                </span>
                 <button
                   type="button"
                   :disabled="!can('providers:read')"
@@ -8513,8 +8958,23 @@ onUnmounted(() => {
               </div>
 
               <div class="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                <button v-if="can('tester:use')" type="button" @click="jumpToTestModel(m.model_name)" class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer">
-                  测试
+                <button
+                  v-if="can('tester:use') || isNonChatModel(m)"
+                  type="button"
+                  @click="openModelTestOrSdk(m)"
+                  class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer"
+                  :title="isNonChatModel(m) ? '打开该多模态/异步模型的 SDK 快速接入示例' : '前往在线调试台测试该模型'"
+                >
+                  {{ isNonChatModel(m) ? '接入' : '测试' }}
+                </button>
+                <button
+                  v-if="m.execution_config?.execution_mode === 'async' && can('logs:read')"
+                  type="button"
+                  @click="jumpToAsyncTask('', m.model_name)"
+                  class="og-badge-info px-2.5 py-1.5 rounded-lg font-medium cursor-pointer"
+                  title="跳转到异步任务监控并筛选此模型"
+                >
+                  任务
                 </button>
                 <button v-if="can('models:write')" type="button" @click="openEditModel(m)" class="og-btn-ghost px-3 py-1.5 rounded-lg border font-medium cursor-pointer">
                   编辑
@@ -8530,7 +8990,7 @@ onUnmounted(() => {
 
             <!-- Body Grid: 3 Balanced Sections -->
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-3.5 items-start">
-              <!-- Section 1: Key Binding & Failover -->
+              <!-- Section 1: Key Binding, Override Path & Routing Spec Strip -->
               <div class="lg:col-span-4 space-y-2">
                 <div class="og-muted font-medium">绑定 API Key</div>
                 <div class="flex flex-wrap items-center gap-2">
@@ -8566,6 +9026,46 @@ onUnmounted(() => {
                   >
                     {{ m.fallback_to_backup_keys ? `备 Key 兜底 (${m.backup_key_count})` : '不兜底' }}
                   </button>
+                </div>
+                <div
+                  v-if="m.upstream_endpoint_override"
+                  class="og-code px-2.5 py-1.5 rounded-lg border font-mono text-[11px] flex items-center justify-between gap-2"
+                  :title="`自定义上游接口：${m.upstream_endpoint_override}`"
+                >
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="og-badge-info px-1.5 py-0 rounded text-[10px] font-sans shrink-0">覆盖路径</span>
+                    <span class="truncate">{{ m.upstream_endpoint_override }}</span>
+                  </div>
+                  <button
+                    type="button"
+                    @click="copyInlineWithToast('mov-' + m.id, m.upstream_endpoint_override, '自定义上游接口路径')"
+                    class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] shrink-0 cursor-pointer"
+                  >
+                    {{ copiedInlineId === 'mov-' + m.id ? '✓ 已复制' : '复制' }}
+                  </button>
+                </div>
+                <!-- Compact Routing Specification Strip -->
+                <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] font-mono">
+                  <span
+                    class="og-surface border px-2 py-0.5 rounded-md og-muted whitespace-nowrap"
+                    title="同名逻辑模型多上游路由优先级（数字越小越优先）"
+                  >
+                    P{{ m.priority }}
+                  </span>
+                  <span
+                    v-if="m.traffic_weight && m.traffic_weight > 0"
+                    class="og-badge-accent px-2 py-0.5 rounded-md whitespace-nowrap"
+                    title="参与同名逻辑模型灰度加权分流"
+                  >
+                    W{{ m.traffic_weight }}
+                  </span>
+                  <span
+                    v-if="m.ttft_timeout_sec && m.ttft_timeout_sec > 0"
+                    class="og-badge-warn px-2 py-0.5 rounded-md whitespace-nowrap"
+                    title="流式首字超时快速故障切换"
+                  >
+                    TTFT≤{{ m.ttft_timeout_sec }}s
+                  </span>
                 </div>
               </div>
 
@@ -8914,6 +9414,46 @@ onUnmounted(() => {
 
           <!-- Optional Model-level Upstream Endpoint Override + Live Preview -->
           <div class="pt-3 border-t og-border space-y-2.5">
+            <div
+              v-if="modelForm.execution_config.execution_mode === 'async'"
+              class="og-badge-info rounded-lg px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 leading-relaxed"
+            >
+              <span>当前模型已启用异步模式，实际提交请求将优先使用「执行模式 → Submit 提交」端点配置。</span>
+              <button
+                type="button"
+                @click="scrollToEditorSection('model-sec-async')"
+                class="font-semibold underline cursor-pointer shrink-0"
+              >
+                定位到 Submit 配置 →
+              </button>
+            </div>
+            <div
+              v-if="asyncOverrideConflict"
+              class="og-badge-warn rounded-lg px-3 py-2 text-[11px] space-y-1.5 leading-relaxed"
+            >
+              <div class="flex items-start gap-2">
+                <svg class="w-3.5 h-3.5 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <span>
+                  检测到同步接口覆盖（<code class="font-mono">{{ modelForm.upstream_endpoint_override }}</code>）与异步 Submit 端点（<code class="font-mono">{{ modelForm.execution_config.submit_url }}</code>）不一致，容易造成配置歧义：
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 pl-5">
+                <button
+                  type="button"
+                  @click="syncOverrideToSubmit"
+                  class="og-badge-accent px-2.5 py-1 rounded-md font-medium cursor-pointer"
+                >
+                  一键同步至 Submit
+                </button>
+                <button
+                  type="button"
+                  @click="clearSyncOverride"
+                  class="og-btn-ghost px-2.5 py-1 rounded-md border cursor-pointer"
+                >
+                  清空同步覆盖
+                </button>
+              </div>
+            </div>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <label class="og-muted font-medium">
                 自定义上游接口 URL / 路径覆盖
@@ -8936,24 +9476,27 @@ onUnmounted(() => {
             />
             <div
               v-if="modelEndpointPreview.crossOriginWarning"
-              class="og-badge-warn px-3 py-2 rounded-lg text-[11px] leading-relaxed"
+              class="og-badge-warn px-3 py-2 rounded-lg text-[11px] leading-relaxed flex items-start gap-2"
             >
-              ⚠️ {{ modelEndpointPreview.crossOriginWarning }}
+              <svg class="w-3.5 h-3.5 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <span>{{ modelEndpointPreview.crossOriginWarning }}</span>
             </div>
             <div class="og-surface border rounded-lg p-3 space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-1.5">
+                <div class="flex flex-wrap items-center gap-2">
                   <span class="text-[11px] og-muted font-medium">最终上游地址预览：</span>
-                  <button
-                    v-for="field in ENDPOINT_CAPABILITY_FIELDS"
-                    :key="'prev-' + field.key"
-                    type="button"
-                    @click="selectModelPreviewCap(field.key)"
-                    :class="activeModelPreviewCap === field.key ? 'og-seg-active' : 'og-btn-ghost'"
-                    class="px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer"
-                  >
-                    {{ field.shortLabel }}
-                  </button>
+                  <div class="inline-flex flex-wrap p-0.5 rounded-lg og-card border gap-0.5" role="group" aria-label="预览能力端点">
+                    <button
+                      v-for="field in ENDPOINT_CAPABILITY_FIELDS"
+                      :key="'prev-' + field.key"
+                      type="button"
+                      @click="selectModelPreviewCap(field.key)"
+                      :class="activeModelPreviewCap === field.key ? 'og-seg-active' : 'og-muted hover:text-[var(--og-text)]'"
+                      class="px-2 py-0.5 rounded-md text-[10px] font-mono cursor-pointer transition"
+                    >
+                      {{ field.shortLabel }}
+                    </button>
+                  </div>
                 </div>
                 <span :class="modelEndpointPreview.sourceCls" class="px-2 py-0.5 rounded-full text-[10px] font-medium">
                   {{ modelEndpointPreview.sourceLabel }}
@@ -9055,55 +9598,67 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="grid grid-cols-2 md:grid-cols-5 gap-3 items-end">
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <label class="block og-muted mb-1">同步等待上限 (秒)</label>
-                <input
-                  v-model.number="modelForm.execution_config.sync_wait_timeout_sec"
-                  type="number"
-                  min="1"
-                  max="60"
-                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
-                />
-              </div>
-              <div>
-                <label class="block og-muted mb-1">轮询间隔 (秒)</label>
-                <input
-                  v-model.number="modelForm.execution_config.poll_interval_sec"
-                  type="number"
-                  min="1"
-                  max="30"
-                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
-                />
+                <label class="block og-muted mb-1">同步等待上限</label>
+                <div class="relative flex items-center">
+                  <input
+                    v-model.number="modelForm.execution_config.sync_wait_timeout_sec"
+                    type="number"
+                    min="1"
+                    max="60"
+                    class="og-input w-full border rounded-lg pl-2.5 pr-7 py-1.5 font-mono"
+                  />
+                  <span class="absolute right-2.5 og-muted font-mono text-[11px] pointer-events-none">s</span>
+                </div>
               </div>
               <div>
-                <label class="block og-muted mb-1">保底预冻结 (¥)</label>
-                <input
-                  v-model.number="modelForm.execution_config.min_async_reserve_cny"
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="10000"
-                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
-                />
+                <label class="block og-muted mb-1">轮询间隔</label>
+                <div class="relative flex items-center">
+                  <input
+                    v-model.number="modelForm.execution_config.poll_interval_sec"
+                    type="number"
+                    min="1"
+                    max="30"
+                    class="og-input w-full border rounded-lg pl-2.5 pr-7 py-1.5 font-mono"
+                  />
+                  <span class="absolute right-2.5 og-muted font-mono text-[11px] pointer-events-none">s</span>
+                </div>
               </div>
               <div>
-                <label class="block og-muted mb-1">任务 TTL (秒)</label>
-                <input
-                  v-model.number="modelForm.execution_config.task_ttl_sec"
-                  type="number"
-                  min="60"
-                  max="604800"
-                  step="60"
-                  class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
-                />
+                <label class="block og-muted mb-1">保底预冻结</label>
+                <div class="relative flex items-center">
+                  <span class="absolute left-2.5 og-muted font-mono text-[11px] pointer-events-none">¥</span>
+                  <input
+                    v-model.number="modelForm.execution_config.min_async_reserve_cny"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="10000"
+                    class="og-input w-full border rounded-lg pl-6 pr-2.5 py-1.5 font-mono"
+                  />
+                </div>
               </div>
-              <div class="pb-1.5">
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input v-model="modelForm.execution_config.omit_model_field" type="checkbox" />
-                  <span>上游请求移除 model 字段</span>
-                </label>
+              <div>
+                <label class="block og-muted mb-1">任务 TTL</label>
+                <div class="relative flex items-center">
+                  <input
+                    v-model.number="modelForm.execution_config.task_ttl_sec"
+                    type="number"
+                    min="60"
+                    max="604800"
+                    step="60"
+                    class="og-input w-full border rounded-lg pl-2.5 pr-7 py-1.5 font-mono"
+                  />
+                  <span class="absolute right-2.5 og-muted font-mono text-[11px] pointer-events-none">s</span>
+                </div>
               </div>
+            </div>
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="modelForm.execution_config.omit_model_field" type="checkbox" />
+                <span>上游请求体移除 <code class="font-mono">model</code> 字段（适用于通过 URL 路径区分能力或模型的上游）</span>
+              </label>
             </div>
 
             <!-- 4 Flat Lifecycle Endpoint Rows -->
@@ -9114,47 +9669,59 @@ onUnmounted(() => {
               </div>
               <div class="grid grid-cols-1 gap-2">
                 <div class="grid grid-cols-12 gap-2 items-center">
-                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Submit 提交</span>
+                  <div class="col-span-12 sm:col-span-3 flex items-center gap-1.5">
+                    <span class="og-badge-success px-2 py-0.5 rounded-md font-mono font-semibold text-[11px]">Submit <span class="og-required">*</span></span>
+                    <span class="og-muted text-[11px]">提交</span>
+                  </div>
                   <select v-model="modelForm.execution_config.submit_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
                     <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'sub-' + hm" :value="hm">{{ hm }}</option>
                   </select>
                   <input
                     v-model="modelForm.execution_config.submit_url"
                     placeholder="/v1/vidu/img2video 或 /v1/videos/generations"
-                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                    class="col-span-9 sm:col-span-7 og-input border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
                 <div class="grid grid-cols-12 gap-2 items-center">
-                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Poll 轮询</span>
+                  <div class="col-span-12 sm:col-span-3 flex items-center gap-1.5">
+                    <span class="og-badge-info px-2 py-0.5 rounded-md font-mono font-semibold text-[11px]">Poll <span class="og-required">*</span></span>
+                    <span class="og-muted text-[11px]">轮询</span>
+                  </div>
                   <select v-model="modelForm.execution_config.poll_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
                     <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'poll-' + hm" :value="hm">{{ hm }}</option>
                   </select>
                   <input
                     v-model="modelForm.execution_config.poll_url"
                     placeholder="/v1/videos/tasks/{task_id}"
-                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                    class="col-span-9 sm:col-span-7 og-input border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
                 <div class="grid grid-cols-12 gap-2 items-center">
-                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Cancel 取消</span>
+                  <div class="col-span-12 sm:col-span-3 flex items-center gap-1.5">
+                    <span class="og-surface og-muted border border-dashed px-2 py-0.5 rounded-md font-mono text-[11px]">Cancel</span>
+                    <span class="og-muted text-[10px]">可选</span>
+                  </div>
                   <select v-model="modelForm.execution_config.cancel_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
                     <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'can-' + hm" :value="hm">{{ hm }}</option>
                   </select>
                   <input
                     v-model="modelForm.execution_config.cancel_url"
                     placeholder="/v1/videos/tasks/{task_id}/cancel（可选）"
-                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                    class="col-span-9 sm:col-span-7 og-input border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
                 <div class="grid grid-cols-12 gap-2 items-center">
-                  <span class="col-span-12 sm:col-span-2 font-mono font-medium og-muted">Content 产物</span>
+                  <div class="col-span-12 sm:col-span-3 flex items-center gap-1.5">
+                    <span class="og-surface og-muted border border-dashed px-2 py-0.5 rounded-md font-mono text-[11px]">Content</span>
+                    <span class="og-muted text-[10px]">可选</span>
+                  </div>
                   <select v-model="modelForm.execution_config.content_method" class="col-span-3 sm:col-span-2 og-input border rounded-lg px-2 py-1.5 font-mono cursor-pointer">
                     <option v-for="hm in HTTP_METHOD_OPTIONS" :key="'cnt-' + hm" :value="hm">{{ hm }}</option>
                   </select>
                   <input
                     v-model="modelForm.execution_config.content_url"
                     placeholder="/v1/files/retrieve?file_id={file_id}（可选）"
-                    class="col-span-9 sm:col-span-8 og-input border rounded-lg px-2.5 py-1.5 font-mono"
+                    class="col-span-9 sm:col-span-7 og-input border rounded-lg px-2.5 py-1.5 font-mono"
                   />
                 </div>
               </div>
@@ -9168,46 +9735,120 @@ onUnmounted(() => {
                 class="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer og-row-hover"
               >
                 <span class="font-semibold">高级协议配置 &amp; Dry-Run 模拟提取</span>
-                <span class="og-muted text-[11px]">{{ showAsyncAdvanced ? '收起 ▴' : '展开配置 Headers / Extractors / 模拟验证 ▾' }}</span>
+                <span class="og-muted text-[11px]">{{ showAsyncAdvanced ? '收起 ▴' : '展开配置 Headers / Body / Extractors / 模拟验证 ▾' }}</span>
               </button>
 
               <div v-if="showAsyncAdvanced" class="p-4 border-t og-border space-y-4">
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label class="block og-muted mb-1 font-mono">submit.headers (JSON 对象)</label>
+                  <!-- submit.headers -->
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="og-muted font-mono">submit.headers (JSON 对象)</label>
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="asyncJsonValidation.submit_headers_json.state === 'ok'" class="og-badge-success px-1.5 py-0 rounded text-[10px]">✓ 有效</span>
+                        <span v-else-if="asyncJsonValidation.submit_headers_json.state === 'error'" class="og-badge-danger px-1.5 py-0 rounded text-[10px]" :title="asyncJsonValidation.submit_headers_json.error">✕ 语法错</span>
+                        <button type="button" @click="formatAsyncJsonField('submit_headers_json')" class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer">格式化 JSON</button>
+                      </div>
+                    </div>
                     <textarea
                       v-model="modelForm.execution_config.submit_headers_json"
                       rows="3"
+                      spellcheck="false"
                       placeholder='{"X-DashScope-Async": "enable"}'
+                      :class="asyncJsonValidation.submit_headers_json.state === 'error' ? 'og-input-error' : ''"
                       class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                     />
+                    <div v-if="asyncJsonValidation.submit_headers_json.state === 'error'" class="text-[10px]" style="color: var(--og-danger-text)">
+                      {{ asyncJsonValidation.submit_headers_json.error }}
+                    </div>
                   </div>
-                  <div>
-                    <label class="block og-muted mb-1 font-mono">poll.body_template (POST 轮询 JSON 模板，可选)</label>
+                  <!-- poll.body_template -->
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="og-muted font-mono">poll.body_template (POST 轮询模板，可选)</label>
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="asyncJsonValidation.poll_body_json.state === 'ok'" class="og-badge-success px-1.5 py-0 rounded text-[10px]">✓ 有效</span>
+                        <span v-else-if="asyncJsonValidation.poll_body_json.state === 'error'" class="og-badge-danger px-1.5 py-0 rounded text-[10px]" :title="asyncJsonValidation.poll_body_json.error">✕ 语法错</span>
+                        <button type="button" @click="formatAsyncJsonField('poll_body_json')" class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer">格式化 JSON</button>
+                      </div>
+                    </div>
                     <textarea
                       v-model="modelForm.execution_config.poll_body_json"
                       rows="3"
+                      spellcheck="false"
                       placeholder='{"task_id": "{task_id}"}'
+                      :class="asyncJsonValidation.poll_body_json.state === 'error' ? 'og-input-error' : ''"
                       class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                     />
+                    <div v-if="asyncJsonValidation.poll_body_json.state === 'error'" class="text-[10px]" style="color: var(--og-danger-text)">
+                      {{ asyncJsonValidation.poll_body_json.error }}
+                    </div>
                   </div>
-                  <div>
-                    <label class="block og-muted mb-1 font-mono">extractors (自定义字段提取路径 JSON)</label>
+                  <!-- cancel.body_template -->
+                  <div class="space-y-1 md:col-span-2">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="og-muted font-mono">cancel.body_template (Cancel 请求体模板，可选)</label>
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="asyncJsonValidation.cancel_body_json.state === 'ok'" class="og-badge-success px-1.5 py-0 rounded text-[10px]">✓ 有效</span>
+                        <span v-else-if="asyncJsonValidation.cancel_body_json.state === 'error'" class="og-badge-danger px-1.5 py-0 rounded text-[10px]" :title="asyncJsonValidation.cancel_body_json.error">✕ 语法错</span>
+                        <button type="button" @click="formatAsyncJsonField('cancel_body_json')" class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer">格式化 JSON</button>
+                      </div>
+                    </div>
+                    <textarea
+                      v-model="modelForm.execution_config.cancel_body_json"
+                      rows="2"
+                      spellcheck="false"
+                      placeholder='{"task_id": "{task_id}"}（留空则不发送取消请求体）'
+                      :class="asyncJsonValidation.cancel_body_json.state === 'error' ? 'og-input-error' : ''"
+                      class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                    <div v-if="asyncJsonValidation.cancel_body_json.state === 'error'" class="text-[10px]" style="color: var(--og-danger-text)">
+                      {{ asyncJsonValidation.cancel_body_json.error }}
+                    </div>
+                  </div>
+                  <!-- extractors -->
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="og-muted font-mono">extractors (自定义字段提取路径 JSON)</label>
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="asyncJsonValidation.extractors_json.state === 'ok'" class="og-badge-success px-1.5 py-0 rounded text-[10px]">✓ 有效</span>
+                        <span v-else-if="asyncJsonValidation.extractors_json.state === 'error'" class="og-badge-danger px-1.5 py-0 rounded text-[10px]" :title="asyncJsonValidation.extractors_json.error">✕ 语法错</span>
+                        <button type="button" @click="formatAsyncJsonField('extractors_json')" class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer">格式化 JSON</button>
+                      </div>
+                    </div>
                     <textarea
                       v-model="modelForm.execution_config.extractors_json"
                       rows="4"
+                      spellcheck="false"
                       placeholder='{"task_id": ["response.task_id"], "video_url": ["response.creations.0.url"]}'
+                      :class="asyncJsonValidation.extractors_json.state === 'error' ? 'og-input-error' : ''"
                       class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                     />
+                    <div v-if="asyncJsonValidation.extractors_json.state === 'error'" class="text-[10px]" style="color: var(--og-danger-text)">
+                      {{ asyncJsonValidation.extractors_json.error }}
+                    </div>
                   </div>
-                  <div>
-                    <label class="block og-muted mb-1 font-mono">status_map (上游状态 → 标准状态映射 JSON)</label>
+                  <!-- status_map -->
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="og-muted font-mono">status_map (上游状态 → 标准状态映射 JSON)</label>
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="asyncJsonValidation.status_map_json.state === 'ok'" class="og-badge-success px-1.5 py-0 rounded text-[10px]">✓ 有效</span>
+                        <span v-else-if="asyncJsonValidation.status_map_json.state === 'error'" class="og-badge-danger px-1.5 py-0 rounded text-[10px]" :title="asyncJsonValidation.status_map_json.error">✕ 语法错</span>
+                        <button type="button" @click="formatAsyncJsonField('status_map_json')" class="og-btn-ghost px-1.5 py-0.5 rounded border text-[10px] cursor-pointer">格式化 JSON</button>
+                      </div>
+                    </div>
                     <textarea
                       v-model="modelForm.execution_config.status_map_json"
                       rows="4"
+                      spellcheck="false"
                       placeholder='{"processing": "running", "success": "succeeded"}'
+                      :class="asyncJsonValidation.status_map_json.state === 'error' ? 'og-input-error' : ''"
                       class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                     />
+                    <div v-if="asyncJsonValidation.status_map_json.state === 'error'" class="text-[10px]" style="color: var(--og-danger-text)">
+                      {{ asyncJsonValidation.status_map_json.error }}
+                    </div>
                   </div>
                 </div>
 
@@ -9218,14 +9859,23 @@ onUnmounted(() => {
                       <div class="font-semibold">Dry-Run 零上游请求模拟提取</div>
                       <div class="og-muted text-[11px]">粘贴上游提交/轮询回包样例，立即验证 URL 解析、字段提取与 Passthrough task_id 重写。</div>
                     </div>
-                    <button
-                      type="button"
-                      :disabled="asyncSimRunning"
-                      @click="runAsyncProtocolSimulate"
-                      class="og-btn-primary px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-45"
-                    >
-                      {{ asyncSimRunning ? '模拟计算中...' : '运行模拟提取' }}
-                    </button>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        @click="loadPresetDryRunSamples(selectedAsyncProtocolPreset, true)"
+                        class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer"
+                      >
+                        恢复当前预设样例
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="asyncSimRunning"
+                        @click="runAsyncProtocolSimulate"
+                        class="og-btn-primary px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-45"
+                      >
+                        {{ asyncSimRunning ? '模拟计算中...' : '运行模拟提取' }}
+                      </button>
+                    </div>
                   </div>
 
                   <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -9234,6 +9884,7 @@ onUnmounted(() => {
                       <textarea
                         v-model="asyncSimSampleSubmit"
                         rows="4"
+                        spellcheck="false"
                         class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                       />
                     </div>
@@ -9242,6 +9893,7 @@ onUnmounted(() => {
                       <textarea
                         v-model="asyncSimSamplePoll"
                         rows="4"
+                        spellcheck="false"
                         class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                       />
                     </div>
@@ -9251,28 +9903,144 @@ onUnmounted(() => {
                     {{ asyncSimError }}
                   </div>
 
-                  <div v-if="asyncSimResult" class="og-surface border rounded-xl p-3 space-y-2.5 text-[11px]">
-                    <div class="flex items-center gap-2">
-                      <span class="og-badge-success px-2 py-0.5 rounded-full font-medium">✓ 配置校验通过</span>
+                  <div v-if="asyncSimResult" class="og-surface border rounded-xl p-3 space-y-3 text-[11px]">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span :class="asyncSimHasUrlError ? 'og-badge-warn' : 'og-badge-success'" class="px-2 py-0.5 rounded-full font-medium">
+                        {{ asyncSimHasUrlError ? '! 部分端点解析报错' : '✓ 配置校验通过' }}
+                      </span>
                       <span class="og-muted">以下为网关实时解析与提取预览：</span>
                     </div>
-                    <div v-if="Object.keys(asyncSimResult.resolved_urls || {}).length" class="space-y-1">
-                      <div class="og-muted font-medium">解析后的上游地址 (resolved_urls)</div>
-                      <div class="og-code border rounded-lg p-2 font-mono space-y-1">
+
+                    <div v-if="Object.keys(asyncSimResult.resolved_urls || {}).length" class="og-code-frame">
+                      <div class="og-code-frame-bar">
+                        <span class="font-medium og-muted">解析后的上游地址 (resolved_urls)</span>
+                        <button
+                          type="button"
+                          @click="copyInlineWithToast('sim-urls', JSON.stringify(asyncSimResult.resolved_urls, null, 2), 'resolved_urls')"
+                          class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                        >
+                          {{ copiedInlineId === 'sim-urls' ? '✓ 已复制' : '复制' }}
+                        </button>
+                      </div>
+                      <div class="og-code p-2.5 font-mono space-y-1.5">
                         <div v-for="(u, stg) in asyncSimResult.resolved_urls" :key="stg" class="flex items-start gap-2">
                           <span class="og-muted uppercase w-16 shrink-0">{{ stg }}</span>
-                          <span class="break-all">{{ u || '(未配置)' }}</span>
+                          <span
+                            v-if="String(u || '').startsWith('ERROR:')"
+                            class="og-badge-danger px-1.5 py-0.5 rounded break-all"
+                          >
+                            {{ u }}
+                          </span>
+                          <span v-else class="break-all">{{ u || '(未配置)' }}</span>
                         </div>
                       </div>
                     </div>
+
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                      <div class="space-y-1">
-                        <div class="og-muted font-medium">Submit 提取结果 (task_id / status)</div>
-                        <pre class="og-code border rounded-lg p-2 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.submit_extracted, null, 2) }}</pre>
+                      <div class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium og-muted">Submit 提取结果 (task_id / status)</span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-sub', JSON.stringify(asyncSimResult.submit_extracted, null, 2), 'Submit 提取结果')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-sub' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.submit_extracted, null, 2) }}</pre>
                       </div>
-                      <div class="space-y-1">
-                        <div class="og-muted font-medium">Poll 提取结果 (status / video_url / 计费字段)</div>
-                        <pre class="og-code border rounded-lg p-2 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.poll_extracted, null, 2) }}</pre>
+                      <div class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium og-muted">Poll 提取结果 (status / video_url / 计费)</span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-poll', JSON.stringify(asyncSimResult.poll_extracted, null, 2), 'Poll 提取结果')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-poll' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.poll_extracted, null, 2) }}</pre>
+                      </div>
+                    </div>
+
+                    <!-- Passthrough Previews -->
+                    <div
+                      v-if="
+                        modelForm.execution_config.response_mode === 'passthrough' ||
+                        Object.keys(asyncSimResult.passthrough_submit_preview || {}).length ||
+                        Object.keys(asyncSimResult.passthrough_poll_preview || {}).length
+                      "
+                      class="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+                    >
+                      <div v-if="Object.keys(asyncSimResult.passthrough_submit_preview || {}).length" class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium flex items-center gap-1.5">
+                            <span>Passthrough Submit 透传预览</span>
+                            <span v-if="modelForm.execution_config.response_mode === 'passthrough'" class="og-badge-accent px-1.5 py-0 rounded text-[9px]">生效中</span>
+                          </span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-pt-sub', JSON.stringify(asyncSimResult.passthrough_submit_preview, null, 2), 'Passthrough Submit 预览')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-pt-sub' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.passthrough_submit_preview, null, 2) }}</pre>
+                      </div>
+                      <div v-if="Object.keys(asyncSimResult.passthrough_poll_preview || {}).length" class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium flex items-center gap-1.5">
+                            <span>Passthrough Poll 透传预览</span>
+                            <span v-if="modelForm.execution_config.response_mode === 'passthrough'" class="og-badge-accent px-1.5 py-0 rounded text-[9px]">生效中</span>
+                          </span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-pt-poll', JSON.stringify(asyncSimResult.passthrough_poll_preview, null, 2), 'Passthrough Poll 预览')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-pt-poll' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-40 overflow-auto">{{ JSON.stringify(asyncSimResult.passthrough_poll_preview, null, 2) }}</pre>
+                      </div>
+                    </div>
+
+                    <!-- Poll / Cancel Rendered Request Body Previews -->
+                    <div
+                      v-if="
+                        (asyncSimResult.poll_body_preview !== null && asyncSimResult.poll_body_preview !== undefined) ||
+                        (asyncSimResult.cancel_body_preview !== null && asyncSimResult.cancel_body_preview !== undefined)
+                      "
+                      class="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+                    >
+                      <div v-if="asyncSimResult.poll_body_preview !== null && asyncSimResult.poll_body_preview !== undefined" class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium og-muted">Poll 请求体渲染预览 (poll_body_preview)</span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-pbody', JSON.stringify(asyncSimResult.poll_body_preview, null, 2), 'poll_body_preview')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-pbody' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-36 overflow-auto">{{ JSON.stringify(asyncSimResult.poll_body_preview, null, 2) }}</pre>
+                      </div>
+                      <div v-if="asyncSimResult.cancel_body_preview !== null && asyncSimResult.cancel_body_preview !== undefined" class="og-code-frame">
+                        <div class="og-code-frame-bar">
+                          <span class="font-medium og-muted">Cancel 请求体渲染预览 (cancel_body_preview)</span>
+                          <button
+                            type="button"
+                            @click="copyInlineWithToast('sim-cbody', JSON.stringify(asyncSimResult.cancel_body_preview, null, 2), 'cancel_body_preview')"
+                            class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer"
+                          >
+                            {{ copiedInlineId === 'sim-cbody' ? '✓ 已复制' : '复制' }}
+                          </button>
+                        </div>
+                        <pre class="og-code p-2.5 font-mono max-h-36 overflow-auto">{{ JSON.stringify(asyncSimResult.cancel_body_preview, null, 2) }}</pre>
                       </div>
                     </div>
                   </div>
@@ -9869,66 +10637,79 @@ onUnmounted(() => {
               查看内核不变量与协议注册表 →
             </button>
           </div>
-          <div class="flex flex-wrap items-stretch gap-2">
-            <div
-              v-for="st in PIPELINE_STAGE_META.slice(0, 4)"
-              :key="'flow-' + st.id"
-              class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5 min-w-[145px] flex-1"
-            >
-              <div class="flex items-center justify-between gap-1.5 text-[10px]">
-                <span class="font-semibold">🔒 S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
-                <span class="font-mono og-muted">{{ st.range }}</span>
-              </div>
-              <div class="flex flex-wrap gap-1">
-                <button
-                  v-for="p in preActivePlugins.filter((x) => (x.stage || '') === st.id)"
-                  :key="p.name"
-                  type="button"
-                  @click="openPluginDrawer(p)"
-                  class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
-                >
-                  <span class="w-1.5 h-1.5 rounded-full" :class="p.fail_mode === 'closed' ? 'bg-rose-500' : 'bg-emerald-500'" />
-                  <span class="font-mono og-muted">P{{ p.priority }}</span>
-                  <span class="font-medium">{{ pluginShortName(p) }}</span>
-                </button>
-                <span
-                  v-if="!preActivePlugins.some((x) => (x.stage || '') === st.id)"
-                  class="og-muted text-[10px] italic"
-                >
-                  本阶段无启用插件
-                </span>
+          <div class="grid grid-cols-1 xl:grid-cols-[4fr_auto_2fr] gap-2.5 items-stretch">
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+              <div
+                v-for="st in PIPELINE_STAGE_META.slice(0, 4)"
+                :key="'flow-' + st.id"
+                class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5"
+              >
+                <div class="flex items-center justify-between gap-1.5 text-[10px]">
+                  <span class="font-semibold inline-flex items-center gap-1 min-w-0">
+                    <svg class="w-3 h-3 shrink-0 og-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <span class="truncate">S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
+                  </span>
+                  <span class="font-mono og-muted shrink-0">{{ st.range }}</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <button
+                    v-for="p in preActivePlugins.filter((x) => (x.stage || '') === st.id)"
+                    :key="p.name"
+                    type="button"
+                    @click="openPluginDrawer(p)"
+                    class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full" :class="p.fail_mode === 'closed' ? 'bg-rose-500' : 'bg-emerald-500'" />
+                    <span class="font-mono og-muted">P{{ p.priority }}</span>
+                    <span class="font-medium">{{ pluginShortName(p) }}</span>
+                  </button>
+                  <span
+                    v-if="!preActivePlugins.some((x) => (x.stage || '') === st.id)"
+                    class="og-muted text-[10px] italic"
+                  >
+                    本阶段无启用插件
+                  </span>
+                </div>
               </div>
             </div>
-            <div class="flex items-center justify-center px-2.5 py-2 rounded-xl bg-indigo-600 text-white font-semibold shrink-0">
+            <div
+              class="flex items-center justify-center px-3 py-2 rounded-xl text-white font-semibold shrink-0 shadow-xs"
+              style="background: linear-gradient(135deg, var(--og-accent), var(--og-accent-hover))"
+            >
               上游模型 ⇄
             </div>
-            <div
-              v-for="st in PIPELINE_STAGE_META.slice(4)"
-              :key="'flow-' + st.id"
-              class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5 min-w-[145px] flex-1"
-            >
-              <div class="flex items-center justify-between gap-1.5 text-[10px]">
-                <span class="font-semibold">🔒 S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
-                <span class="font-mono og-muted">{{ st.range }}</span>
-              </div>
-              <div class="flex flex-wrap gap-1">
-                <button
-                  v-for="p in postActivePlugins.filter((x) => (x.stage || '') === st.id)"
-                  :key="p.name"
-                  type="button"
-                  @click="openPluginDrawer(p)"
-                  class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
-                >
-                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  <span class="font-mono og-muted">P{{ p.priority }}</span>
-                  <span class="font-medium">{{ pluginShortName(p) }}</span>
-                </button>
-                <span
-                  v-if="!postActivePlugins.some((x) => (x.stage || '') === st.id)"
-                  class="og-muted text-[10px] italic"
-                >
-                  本阶段无启用插件
-                </span>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div
+                v-for="st in PIPELINE_STAGE_META.slice(4)"
+                :key="'flow-' + st.id"
+                class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5"
+              >
+                <div class="flex items-center justify-between gap-1.5 text-[10px]">
+                  <span class="font-semibold inline-flex items-center gap-1 min-w-0">
+                    <svg class="w-3 h-3 shrink-0 og-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <span class="truncate">S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
+                  </span>
+                  <span class="font-mono og-muted shrink-0">{{ st.range }}</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <button
+                    v-for="p in postActivePlugins.filter((x) => (x.stage || '') === st.id)"
+                    :key="p.name"
+                    type="button"
+                    @click="openPluginDrawer(p)"
+                    class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    <span class="font-mono og-muted">P{{ p.priority }}</span>
+                    <span class="font-medium">{{ pluginShortName(p) }}</span>
+                  </button>
+                  <span
+                    v-if="!postActivePlugins.some((x) => (x.stage || '') === st.id)"
+                    class="og-muted text-[10px] italic"
+                  >
+                    本阶段无启用插件
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -9949,6 +10730,12 @@ onUnmounted(() => {
         <div v-for="grp in groupedPlugins" :key="grp.id" class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 flex-wrap">
+              <span
+                :class="grp.order <= 4 ? 'og-badge-accent' : 'og-badge-info'"
+                class="px-2 py-0.5 rounded-md font-mono font-semibold text-[11px]"
+              >
+                S{{ grp.order }}
+              </span>
               <h2 class="text-sm font-semibold">{{ grp.title }}</h2>
               <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">{{ grp.range }}</span>
               <span class="og-muted text-xs font-mono">{{ grp.items.length }}</span>
@@ -9988,10 +10775,11 @@ onUnmounted(() => {
                         </span>
                         <span
                           v-if="p.kernel_invariant"
-                          class="og-badge-accent px-1.5 py-0.5 rounded"
+                          class="og-badge-accent px-1.5 py-0.5 rounded inline-flex items-center gap-1"
                           title="微内核刚性保障核心组件，受内核并发/预算不变量保护"
                         >
-                          🔒 内核刚性
+                          <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                          <span>内核刚性</span>
                         </span>
                         <span v-if="p.is_external" class="og-badge-accent px-1.5 py-0.5 rounded">外部扩展</span>
                         <span v-if="p.overridden" class="og-badge-warn px-1.5 py-0.5 rounded">应用覆盖</span>
@@ -12786,7 +13574,9 @@ onUnmounted(() => {
         <!-- Row 1: Title + Sub-Tab Switch + Primary Actions -->
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2.5">
-            <h1 class="text-lg font-semibold tracking-tight">全量代理审计日志</h1>
+            <h1 class="text-lg font-semibold tracking-tight">
+              {{ logsSubTab === 'requests' ? '全量代理审计日志' : '异步多模态任务监控' }}
+            </h1>
             <div class="flex p-0.5 rounded-lg og-surface border text-xs" role="tablist" aria-label="日志与异步任务视图切换">
               <button
                 type="button"
@@ -12802,7 +13592,7 @@ onUnmounted(() => {
                 type="button"
                 role="tab"
                 :aria-selected="logsSubTab === 'async_tasks'"
-                @click="logsSubTab = 'async_tasks'"
+                @click="focusedAsyncTaskId = ''; asyncTasksModelFilter = ''; logsSubTab = 'async_tasks'"
                 :class="logsSubTab === 'async_tasks' ? 'og-seg-active' : 'og-muted'"
                 class="px-3 py-1 rounded-md cursor-pointer font-medium transition"
               >
@@ -12836,6 +13626,10 @@ onUnmounted(() => {
         <AsyncTasksPanel
           v-if="logsSubTab === 'async_tasks'"
           :can-write="can('models:write')"
+          :focus-task-id="focusedAsyncTaskId"
+          :initial-model-filter="asyncTasksModelFilter"
+          :models="allLogicalModelNames"
+          @open-audit-log="jumpToLogsByQuery"
           @toast="showToast"
           @copy="copyTextWithToast"
         />
@@ -12880,6 +13674,16 @@ onUnmounted(() => {
                 {{ sf.label }}
               </button>
             </div>
+            <select
+              v-model="logTaskPhaseFilter"
+              @change="fetchPaginatedLogs(true)"
+              aria-label="按同步或异步任务筛选"
+              class="og-input border rounded-lg px-2.5 py-1.5 cursor-pointer"
+            >
+              <option value="all">全部调用类型</option>
+              <option value="async">仅异步任务</option>
+              <option value="sync">仅同步请求</option>
+            </select>
             <select
               v-model="logModelFilter"
               @change="fetchPaginatedLogs(true)"
@@ -12944,7 +13748,7 @@ onUnmounted(() => {
             >
               {{ showMoreLogTags ? '收起标签 ▴' : '更多标签 ▾' }}
             </button>
-            <template v-if="showMoreLogTags || ['canary', 'output_guard', 'trimmed', 'images', 'audio_speech', 'audio_transcription'].includes(logFilter)">
+            <template v-if="showMoreLogTags || ['canary', 'output_guard', 'trimmed', 'images', 'audio_speech', 'audio_transcription', 'videos', 'embeddings', 'responses'].includes(logFilter)">
               <button
                 v-for="f in [
                   { id: 'canary', label: '灰度分流' },
@@ -12953,6 +13757,9 @@ onUnmounted(() => {
                   { id: 'images', label: '图像生成' },
                   { id: 'audio_speech', label: '语音合成' },
                   { id: 'audio_transcription', label: '语音转写' },
+                  { id: 'videos', label: '视频生成' },
+                  { id: 'embeddings', label: '向量化' },
+                  { id: 'responses', label: 'Responses API' },
                 ]"
                 :key="f.id"
                 type="button"
@@ -12977,6 +13784,9 @@ onUnmounted(() => {
             </span>
             <span v-if="logStatusFilter !== 'all'" class="og-badge-accent px-2 py-0.5 rounded-full">
               状态: {{ logStatusFilter === 'ok' ? '仅成功' : '仅异常' }}
+            </span>
+            <span v-if="logTaskPhaseFilter !== 'all'" class="og-badge-info px-2 py-0.5 rounded-full">
+              类型: {{ logTaskPhaseFilter === 'async' ? '仅异步任务' : '仅同步请求' }}
             </span>
             <span v-if="logModelFilter" class="og-badge-info px-2 py-0.5 rounded-full font-mono">
               模型: {{ logModelFilter }}
@@ -13029,7 +13839,8 @@ onUnmounted(() => {
                   <td colspan="7" class="px-4 py-10 text-center space-y-2">
                     <div class="og-muted">暂无匹配的审计日志</div>
                     <button
-                      v-if="logSearchQuery || logFilter !== 'all' || logStatusFilter !== 'all'"
+                      v-if="hasActiveLogFilters"
+                      type="button"
                       @click="resetLogFilters"
                       class="og-btn-ghost px-3 py-1 rounded-lg border text-xs cursor-pointer"
                     >
@@ -13083,15 +13894,25 @@ onUnmounted(() => {
                       <span :class="row.status_code >= 200 && row.status_code < 300 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded">
                         {{ row.status_code }}
                       </span>
-                      <span
-                        v-if="auditAsyncPhaseBadge(row)"
+                      <button
+                        v-if="auditAsyncPhaseBadge(row) && row.async_task_id"
+                        type="button"
+                        @click.stop="jumpToAsyncTask(row.async_task_id)"
                         :class="auditAsyncPhaseBadge(row)!.cls"
-                        :title="`异步任务 ID：${row.async_task_id}`"
-                        class="px-1.5 py-0.5 rounded font-sans text-[10px] font-medium"
+                        :title="`点击定位异步任务：${row.async_task_id}`"
+                        class="px-1.5 py-0.5 rounded font-sans text-[10px] font-medium cursor-pointer hover:opacity-85 inline-flex items-center gap-0.5"
                       >
-                        {{ auditAsyncPhaseBadge(row)!.label }}
+                        <span>{{ auditAsyncPhaseBadge(row)!.label }}</span>
+                        <span aria-hidden="true">↗</span>
+                      </button>
+                      <span v-for="t in row.tags.slice(0, 2)" :key="t" :class="auditLogTagClass(t)" class="px-1.5 py-0.5 rounded">{{ t }}</span>
+                      <span
+                        v-if="row.tags.length > 2"
+                        class="og-surface border og-muted px-1.5 py-0.5 rounded text-[10px]"
+                        :title="row.tags.join(' / ')"
+                      >
+                        +{{ row.tags.length - 2 }}
                       </span>
-                      <span v-for="t in row.tags" :key="t" :class="auditLogTagClass(t)" class="px-1.5 py-0.5 rounded">{{ t }}</span>
                     </div>
                   </td>
                   <td class="px-4 py-2.5 font-mono whitespace-nowrap og-tabular">{{ row.ttft_ms }}ms / {{ row.total_ms }}ms</td>
@@ -13180,6 +14001,7 @@ onUnmounted(() => {
           @prev="openAdjacentAuditLog(-1)"
           @next="openAdjacentAuditLog(1)"
           @filter="handleAuditDrawerFilter"
+          @open-async-task="jumpToAsyncTask"
         />
       </Transition>
 
@@ -14516,7 +15338,11 @@ onUnmounted(() => {
     <!-- ==================== MODAL: PROVIDER ==================== -->
     <Transition name="og-modal">
     <div v-if="showProviderModal" @click.self="!crudSaving && (showProviderModal = false)" role="dialog" aria-modal="true" aria-label="供应商配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="saveProvider" class="og-card og-modal-panel border rounded-xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl">
+      <form
+        @submit.prevent="saveProvider"
+        :class="showEndpointOverrides ? 'max-w-2xl' : 'max-w-xl'"
+        class="og-card og-modal-panel border rounded-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl transition-[max-width] duration-150"
+      >
         <div class="px-5 py-4 border-b og-border flex items-center justify-between shrink-0">
           <h3 class="font-semibold text-sm">{{ editingProviderId ? '编辑供应商' : '新增供应商' }}</h3>
           <button type="button" aria-label="关闭" @click="showProviderModal = false" class="og-icon-btn">✕</button>
@@ -14591,9 +15417,17 @@ onUnmounted(() => {
           </div>
 
           <div>
-            <button type="button" @click="showAdvancedProvider = !showAdvancedProvider" class="text-xs font-medium hover:underline cursor-pointer" style="color: var(--og-accent-text)">
-              {{ showAdvancedProvider ? '▾ 收起高级选项' : '▸ 高级选项' }}
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" @click="showAdvancedProvider = !showAdvancedProvider" class="text-xs font-medium hover:underline cursor-pointer" style="color: var(--og-accent-text)">
+                {{ showAdvancedProvider ? '▾ 收起高级选项' : '▸ 高级选项' }}
+              </button>
+              <span
+                v-if="!editingProviderId && selectedProviderModalPreset?.endpoint_hints && Object.keys(selectedProviderModalPreset.endpoint_hints).length"
+                class="og-badge-info px-1.5 py-0.5 rounded text-[10px]"
+              >
+                含推荐多模态覆盖
+              </span>
+            </div>
             <div v-if="showAdvancedProvider" class="mt-2 space-y-2 p-3 rounded-lg og-surface border">
               <div>
                 <label class="block og-muted mb-1">自定义请求头 JSON</label>
@@ -14655,23 +15489,37 @@ onUnmounted(() => {
                     <div
                       v-for="field in ENDPOINT_CAPABILITY_FIELDS"
                       :key="'prov-ov-' + field.key"
-                      class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center"
+                      :style="providerForm.endpoint_overrides[field.key]?.trim() ? 'border-left: 2px solid var(--og-accent); padding-left: 0.5rem;' : ''"
+                      class="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center transition-all"
                     >
-                      <label class="sm:col-span-4 text-[11px] og-muted flex items-center gap-1">
+                      <label class="sm:col-span-5 text-[11px] og-muted flex items-center gap-1.5 min-w-0">
                         <span
                           :class="field.method === 'WSS' ? 'og-badge-accent' : 'og-surface border'"
-                          class="px-1 py-0.2 rounded font-mono text-[9px]"
+                          class="px-1.5 py-0.5 rounded font-mono text-[9px] shrink-0"
                         >
                           {{ field.method }}
                         </span>
                         <span class="truncate" :title="field.gatewayPath">{{ field.label }}</span>
                       </label>
-                      <input
-                        v-model="providerForm.endpoint_overrides[field.key]"
-                        maxlength="500"
-                        :placeholder="editingProviderRef?.default_endpoints?.[field.key] || '留空自动推导（支持 /路径 或完整 URL）'"
-                        class="sm:col-span-8 og-input w-full border rounded px-2.5 py-1 font-mono text-[11px]"
-                      />
+                      <div class="sm:col-span-7 relative flex items-center">
+                        <input
+                          v-model="providerForm.endpoint_overrides[field.key]"
+                          maxlength="500"
+                          :placeholder="editingProviderRef?.default_endpoints?.[field.key] || '留空自动推导（支持 /路径 或完整 URL）'"
+                          :class="providerForm.endpoint_overrides[field.key]?.trim() ? 'pr-7' : ''"
+                          class="og-input w-full border rounded px-2.5 py-1 font-mono text-[11px]"
+                        />
+                        <button
+                          v-if="providerForm.endpoint_overrides[field.key]?.trim()"
+                          type="button"
+                          aria-label="清空该接口覆盖"
+                          title="清空覆盖恢复默认"
+                          @click="providerForm.endpoint_overrides[field.key] = ''"
+                          class="absolute right-1.5 w-4 h-4 rounded flex items-center justify-center og-muted hover:text-[var(--og-text)] cursor-pointer text-[10px]"
+                        >
+                          ✕
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -14682,6 +15530,19 @@ onUnmounted(() => {
                     安全提示：填写同域名路径（如 <span class="font-mono">/api-ws/v1/realtime</span>）或同域名 <span class="font-mono">wss://</span> 覆盖会保留现有 API Key；若新增外部不同域名，保存后出于凭证保护将清空已存 Key 需重新填写。
                   </div>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="providerCrossOriginWipeOrigins.length"
+            class="og-badge-danger rounded-xl px-3.5 py-2.5 text-[11px] leading-relaxed flex items-start gap-2"
+          >
+            <svg class="w-4 h-4 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <div>
+              <div class="font-semibold">高危提示：保存将自动清空当前供应商的全部 API Key</div>
+              <div class="mt-0.5">
+                检测到新增跨域名地址：<code class="font-mono">{{ providerCrossOriginWipeOrigins.join('、') }}</code>。出于凭证安全防护，保存后会清空所有已存 Key 需重新填写；若需保留 Key，请改用同域名相对路径。
               </div>
             </div>
           </div>
@@ -15343,6 +16204,9 @@ onUnmounted(() => {
         :access-mode="sdkGuideApp.accessMode"
         :allowed-models="sdkGuideApp.allowedModels"
         :billing-mode-map="modelBillingModeMap"
+        :model-meta-map="modelMetaMap"
+        :initial-model="sdkInitialModel"
+        :initial-tab="sdkInitialTab"
         @close="sdkGuideApp = null"
         @copy="copyTextWithToast"
       />
@@ -15377,6 +16241,7 @@ onUnmounted(() => {
         :providers="providers"
         :sku-families="skuFamilyTemplates"
         :billing-presets="billingRulePresets"
+        :existing-models-by-provider="existingModelsByProvider"
         @close="showBatchSkuModal = false"
         @created="onBatchSkuCreated"
         @toast="onBatchSkuToast"
@@ -15406,9 +16271,12 @@ onUnmounted(() => {
     <Transition name="og-modal">
       <MicrokernelInspectorModal
         v-if="showMicrokernelModal"
+        :visible="showMicrokernelModal"
         :is-super-admin="adminIsSuper"
         :gateway-origin="gatewayOrigin"
+        :plugins="plugins"
         @close="showMicrokernelModal = false"
+        @open-plugin="onOpenPluginFromMicrokernel"
         @copy="copyTextWithToast"
       />
     </Transition>

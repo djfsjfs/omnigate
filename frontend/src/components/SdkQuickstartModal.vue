@@ -2,7 +2,14 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { ModelSummaryItem } from '../api/client'
 
+export interface SdkModelMeta {
+  billingMode?: string
+  executionMode?: string
+  outputModalities?: string[]
+}
+
 const props = defineProps<{
+  visible?: boolean
   appName: string
   keyHint: string
   gatewayOrigin: string
@@ -10,6 +17,9 @@ const props = defineProps<{
   accessMode?: 'all' | 'restricted'
   allowedModels?: string[]
   billingModeMap?: Record<string, string>
+  modelMetaMap?: Record<string, SdkModelMeta>
+  initialModel?: string
+  initialTab?: string
 }>()
 
 const emit = defineEmits<{
@@ -18,6 +28,7 @@ const emit = defineEmits<{
 }>()
 
 type SdkTab = 'python' | 'node' | 'responses' | 'anthropic' | 'realtime' | 'multimodal' | 'curl'
+type MultimodalSubTab = 'video' | 'image' | 'tts' | 'stt' | 'embeddings'
 
 const SDK_TABS: { id: SdkTab; label: string; lang: string }[] = [
   { id: 'python', label: 'Python SDK', lang: 'Python' },
@@ -29,8 +40,19 @@ const SDK_TABS: { id: SdkTab; label: string; lang: string }[] = [
   { id: 'curl', label: 'cURL', lang: 'Shell' },
 ]
 
+const VALID_SDK_TABS = new Set<string>(SDK_TABS.map((t) => t.id))
+
+const MULTIMODAL_SUBTABS: { id: MultimodalSubTab; label: string }[] = [
+  { id: 'video', label: '视频生成 / 异步' },
+  { id: 'image', label: '文生图' },
+  { id: 'tts', label: 'TTS 语音合成' },
+  { id: 'stt', label: 'STT 语音转写' },
+  { id: 'embeddings', label: 'Embeddings' },
+]
+
 const tab = ref<SdkTab>('python')
-const selectedModel = ref(props.models[0]?.model || 'chat-fast')
+const multimodalSubTab = ref<MultimodalSubTab>('video')
+const selectedModel = ref(props.initialModel || props.models[0]?.model || 'chat-fast')
 const includeGovernanceHeaders = ref(false)
 const tempPlainKey = ref('')
 
@@ -52,11 +74,52 @@ const orderedModels = computed(() => {
   return [...permitted, ...restricted]
 })
 
+function inferMultimodalSubTab(modelName: string): MultimodalSubTab {
+  const meta = props.modelMetaMap?.[modelName]
+  const bm = meta?.billingMode || props.billingModeMap?.[modelName] || 'token'
+  const outMods = meta?.outputModalities || []
+  const lower = modelName.toLowerCase()
+  if (meta?.executionMode === 'async' || outMods.includes('video') || lower.includes('video') || lower.includes('vidu') || lower.includes('sora')) {
+    return 'video'
+  }
+  if (bm === 'per_image' || outMods.includes('image') || lower.includes('dall') || lower.includes('flux') || lower.includes('image')) {
+    return 'image'
+  }
+  if (bm === 'per_10k_chars' || outMods.includes('audio') || lower.includes('tts')) {
+    return 'tts'
+  }
+  if (bm === 'per_minute' || lower.includes('whisper') || lower.includes('asr') || lower.includes('stt')) {
+    return 'stt'
+  }
+  if (lower.includes('embed') || lower.includes('bge') || lower.includes('rerank')) {
+    return 'embeddings'
+  }
+  return 'video'
+}
+
+watch(
+  () => [props.visible, props.initialModel, props.initialTab] as const,
+  ([vis, initModel, initTab]) => {
+    if (vis === false) return
+    if (initModel && initModel.trim()) {
+      selectedModel.value = initModel.trim()
+      multimodalSubTab.value = inferMultimodalSubTab(initModel.trim())
+    }
+    if (initTab && VALID_SDK_TABS.has(initTab)) {
+      tab.value = initTab as SdkTab
+    }
+  },
+  { immediate: true }
+)
+
 watch(
   () => [props.models, props.accessMode, props.allowedModels] as const,
   () => {
     const list = orderedModels.value
     if (!list.length) return
+    if (props.initialModel && selectedModel.value === props.initialModel.trim()) {
+      return
+    }
     const firstAllowed = list.find((m) => isModelAllowed(m.model)) || list[0]
     if (!list.some((m) => m.model === selectedModel.value) || !isModelAllowed(selectedModel.value)) {
       selectedModel.value = firstAllowed.model
@@ -65,12 +128,31 @@ watch(
   { immediate: true }
 )
 
-const selectedModelBillingMode = computed(() => props.billingModeMap?.[selectedModel.value] || 'token')
+watch(
+  () => [selectedModel.value, props.modelMetaMap, props.billingModeMap] as const,
+  ([modelName]) => {
+    if (modelName) {
+      multimodalSubTab.value = inferMultimodalSubTab(modelName)
+    }
+  },
+  { immediate: true }
+)
+
+const selectedModelMeta = computed<SdkModelMeta>(() => props.modelMetaMap?.[selectedModel.value] || {})
+const selectedModelBillingMode = computed(
+  () => selectedModelMeta.value.billingMode || props.billingModeMap?.[selectedModel.value] || 'token'
+)
 
 const recommendedTabHint = computed<{ target: SdkTab; label: string } | null>(() => {
   const bm = selectedModelBillingMode.value
+  const execMode = selectedModelMeta.value.executionMode
+  const outMods = selectedModelMeta.value.outputModalities || []
+
   if (bm === 'realtime_ws' && tab.value !== 'realtime') {
     return { target: 'realtime', label: '该模型为 Realtime WebSocket 实时语音模型，点此切换到 Realtime WS 示例 →' }
+  }
+  if ((execMode === 'async' || outMods.includes('video')) && tab.value !== 'multimodal') {
+    return { target: 'multimodal', label: '该模型为异步 / 视频生成模型，点此切换到多模态异步调用示例 →' }
   }
   if (['per_image', 'per_10k_chars', 'per_minute'].includes(bm) && tab.value !== 'multimodal') {
     return { target: 'multimodal', label: '该模型为多模态媒体计费模型，点此切换到多模态接口示例 →' }
@@ -209,44 +291,56 @@ asyncio.run(main())`
     const curlGov = gov
       ? ` \\\n  -H "X-OmniGate-User: emp_10086" \\\n  -H "X-OmniGate-Tags: project:media"`
       : ''
-    return `# 1. 文生图 (/v1/images/generations)
-curl -X POST "${origin}/v1/images/generations" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}"${curlGov} \\
-  -d '{"model":"${model}","prompt":"赛博朋克未来城市","n":1,"size":"1024x1024","quality":"hd"}'
+    const maskWarn = effectiveKeyStillMasked.value
+      ? '# 注意：请将下方 Authorization 中的脱敏 Key 替换为真实明文 App Key\n'
+      : ''
 
-# 2. 语音合成 TTS (/v1/audio/speech)
-curl -X POST "${origin}/v1/audio/speech" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}"${curlGov} \\
-  -d '{"model":"${model}","input":"欢迎使用 OmniGate 多模态网关","voice":"alloy","response_format":"wav"}' \\
-  --output speech.wav
-
-# 3. 语音转写 STT (/v1/audio/transcriptions)
-curl -X POST "${origin}/v1/audio/transcriptions" \\
-  -H "Authorization: Bearer ${key}"${curlGov} \\
-  -F "model=${model}" -F "file=@speech.wav"
-
-# 4. 文本向量化 Embeddings (/v1/embeddings)
-curl -X POST "${origin}/v1/embeddings" \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer ${key}"${curlGov} \\
-  -d '{"model":"${model}","input":"OmniGate AI 模型网关"}'
-
-# 5. 视频生成 Videos (/v1/videos/generations)
+    if (multimodalSubTab.value === 'video') {
+      return `${maskWarn}# 1. 提交异步视频生成任务 (/v1/videos/generations)
 curl -X POST "${origin}/v1/videos/generations" \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${key}"${curlGov} \\
   -d '{"model":"${model}","prompt":"航拍雪山日出延时摄影","resolution":"1080p","duration":5}'
 
-# 6. 异步视频任务轮询与取消 (GET/DELETE /v1/videos/generations/{task_id})
-# 查询异步任务状态与产物（将 og_task_xxx 替换为提交返回的 task_id）
+# 2. 轮询任务状态与产物（将 og_task_xxx 替换为提交返回的 task_id）
 curl -X GET "${origin}/v1/videos/generations/og_task_xxx" \\
   -H "Authorization: Bearer ${key}"${curlGov}
 
-# 取消异步任务并释放预冻结预算
+# 3. 取消任务并释放预冻结预算
 curl -X DELETE "${origin}/v1/videos/generations/og_task_xxx" \\
   -H "Authorization: Bearer ${key}"${curlGov}`
+    }
+
+    if (multimodalSubTab.value === 'image') {
+      return `${maskWarn}# 文生图 (/v1/images/generations)
+curl -X POST "${origin}/v1/images/generations" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -d '{"model":"${model}","prompt":"赛博朋克未来城市","n":1,"size":"1024x1024","quality":"hd"}'`
+    }
+
+    if (multimodalSubTab.value === 'tts') {
+      return `${maskWarn}# 语音合成 TTS (/v1/audio/speech)
+curl -X POST "${origin}/v1/audio/speech" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -d '{"model":"${model}","input":"欢迎使用 OmniGate 多模态网关","voice":"alloy","response_format":"wav"}' \\
+  --output speech.wav`
+    }
+
+    if (multimodalSubTab.value === 'stt') {
+      return `${maskWarn}# 语音转写 STT (/v1/audio/transcriptions)
+curl -X POST "${origin}/v1/audio/transcriptions" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -F "model=${model}" \\
+  -F "file=@speech.wav"`
+    }
+
+    return `${maskWarn}# 文本向量化 Embeddings (/v1/embeddings)
+curl -X POST "${origin}/v1/embeddings" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -d '{"model":"${model}","input":"OmniGate AI 模型网关"}'`
   }
 
   const curlGov = gov
@@ -288,6 +382,7 @@ onUnmounted(() => {
 
 <template>
   <div
+    v-if="visible !== false"
     @click.self="$emit('close')"
     role="dialog"
     aria-modal="true"
@@ -323,6 +418,12 @@ onUnmounted(() => {
               <option v-if="!orderedModels.length" value="chat-fast">chat-fast (默认)</option>
               <option v-for="m in orderedModels" :key="m.model" :value="m.model">
                 {{ m.model }}{{ isModelAllowed(m.model) ? '' : ' (未授权 · 403)' }}
+              </option>
+              <option
+                v-if="selectedModel && !orderedModels.some((m) => m.model === selectedModel)"
+                :value="selectedModel"
+              >
+                {{ selectedModel }}
               </option>
             </select>
           </div>
@@ -376,6 +477,21 @@ onUnmounted(() => {
             <input v-model="includeGovernanceHeaders" type="checkbox" />
             <span>附带企业治理请求头（<code class="font-mono">X-OmniGate-User</code> / <code class="font-mono">X-OmniGate-Tags</code>，用于单员工配额与成本分摊）</span>
           </label>
+        </div>
+
+        <!-- Multimodal Capability Sub-Tab Pills (UE-05) -->
+        <div v-if="tab === 'multimodal'" class="flex flex-wrap items-center gap-1.5">
+          <span class="og-muted text-[11px] mr-0.5">能力接口：</span>
+          <button
+            v-for="sub in MULTIMODAL_SUBTABS"
+            :key="sub.id"
+            type="button"
+            @click="multimodalSubTab = sub.id"
+            :class="multimodalSubTab === sub.id ? 'og-badge-accent font-semibold' : 'og-surface border og-muted og-row-hover'"
+            class="px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition"
+          >
+            {{ sub.label }}
+          </button>
         </div>
 
         <!-- Structured .og-code-frame chrome (UI-10) -->

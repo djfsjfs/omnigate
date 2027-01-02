@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   api,
   type BillingRulePluginItem,
@@ -1235,7 +1235,15 @@ const simMetricEntries = computed(() => {
   })
 })
 
+function handlePresetKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && showPresetMenu.value) {
+    showPresetMenu.value = false
+    e.stopPropagation()
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', handlePresetKeydown, true)
   try {
     const res = await api.getBillingRulePlugins()
     plugins.value = res.plugins || []
@@ -1243,6 +1251,10 @@ onMounted(async () => {
   } catch {
     // Non-blocking fallback
   }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handlePresetKeydown, true)
 })
 </script>
 
@@ -1268,7 +1280,13 @@ onMounted(async () => {
             </button>
             <div
               v-if="showPresetMenu"
-              class="og-card og-modal-panel border rounded-xl p-2 w-80 max-h-80 overflow-y-auto absolute right-0 top-full mt-1.5 z-30 space-y-2"
+              @click="showPresetMenu = false"
+              class="fixed inset-0 z-20"
+              aria-hidden="true"
+            />
+            <div
+              v-if="showPresetMenu"
+              class="og-card og-modal-panel border rounded-xl p-2 left-0 sm:left-auto sm:right-0 w-[min(20rem,calc(100vw-3rem))] max-h-80 overflow-y-auto absolute top-full mt-1.5 z-30 space-y-2"
             >
               <div class="flex items-center justify-between px-2 pt-1">
                 <span class="font-semibold text-[11px]">选择厂商 / 模态开箱模板</span>
