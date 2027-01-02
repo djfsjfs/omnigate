@@ -24,10 +24,13 @@ export interface PluginItem {
   kernel_invariant?: boolean
   hooks: string[]
   priority: number
+  default_priority?: number
   fail_mode: 'closed' | 'open'
+  default_fail_mode?: 'closed' | 'open'
   enabled: boolean
   overridden: boolean
   config: Record<string, unknown>
+  default_config?: Record<string, unknown>
   config_schema: PluginConfigField[]
   default_error_code: string
   default_error_message: string
@@ -1212,20 +1215,28 @@ export const api = {
       `/api/providers/${id}/test${keyId ? `?key_id=${keyId}` : ''}`,
       { method: 'POST' }
     ),
-  healthCheckProviders: (providerId?: number) =>
-    req<{
+  healthCheckProviders: (providerId?: number, allKeys?: boolean) => {
+    const qs = new URLSearchParams()
+    if (providerId !== undefined && providerId !== null) qs.set('provider_id', String(providerId))
+    if (allKeys) qs.set('all_keys', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<{
       checked_count: number
       healthy_count: number
       checked_at: string
       results: {
         provider_id: number
         provider_name: string
+        key_id?: number
         key_label: string
         ok: boolean
         latency_ms: number
         detail: string
       }[]
-    }>(`/api/providers/health-check${providerId ? `?provider_id=${providerId}` : ''}`, { method: 'POST' }),
+    }>(`/api/providers/health-check${suffix}`, { method: 'POST' })
+  },
+  probeProvidersHealth: (providerId?: number, allKeys?: boolean) =>
+    api.healthCheckProviders(providerId, allKeys),
 
   addProviderKey: (providerId: number, body: Record<string, unknown>) =>
     req<ProviderItem>(`/api/providers/${providerId}/keys`, { method: 'POST', body: JSON.stringify(body) }),
@@ -1723,6 +1734,10 @@ export const api = {
     }>(`/api/logs/${logId}/replay-payload`),
 
   getBatchJobs: () => req<{ items: BatchJobItem[] }>('/api/batches'),
+  getBatchJob: (batchId: string) =>
+    req<{ item: BatchJobItem & { results?: BatchJobResultItem[] } }>(
+      `/api/batches/${encodeURIComponent(batchId)}`
+    ),
   createBatchJob: (body: {
     name?: string
     app_id: number
@@ -2014,6 +2029,17 @@ export interface ReplayCaptureConfig {
   mask_pii: boolean
 }
 
+export interface BatchJobResultItem {
+  custom_id: string
+  status: 'ok' | 'error' | 'cancelled' | string
+  status_code?: number
+  content?: string
+  error?: string
+  prompt_tokens?: number
+  completion_tokens?: number
+  cost_cny?: number
+}
+
 export interface BatchJobItem {
   id: number
   batch_id: string
@@ -2033,6 +2059,7 @@ export interface BatchJobItem {
   created_by: string
   created_at: string | null
   finished_at: string | null
+  results?: BatchJobResultItem[]
 }
 
 export interface ConfigSnapshotItem {

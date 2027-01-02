@@ -152,8 +152,61 @@ const tierColumns = ref<string[]>(['price_per_sec', 'price_per_1m_tokens', 'base
 const tierRows = ref<TierRow[]>([])
 const newTierColName = ref('')
 const pluginParamRows = ref<PluginParamRow[]>([])
-const formulaInputRef = ref<HTMLInputElement | null>(null)
+const formulaInputRef = ref<HTMLTextAreaElement | null>(null)
 const quickAddFieldKind = ref('')
+
+const FORMULA_OPERATORS = [
+  { label: '+', snippet: ' + ', title: '加法' },
+  { label: '-', snippet: ' - ', title: '减法' },
+  { label: '*', snippet: ' * ', title: '乘法' },
+  { label: '( )', snippet: '()', title: '括号分组' },
+  { label: '/ 1M', snippet: ' / 1000000', title: '按百万单位换算' },
+  { label: 'max()', snippet: 'max(, )', title: '取最大值' },
+]
+
+const FORMULA_FUNC_CHIPS = [
+  { label: 'ceil(x)', snippet: 'ceil(x)', title: '向上取整' },
+  { label: 'floor(x)', snippet: 'floor(x)', title: '向下取整' },
+  { label: 'max(a, b)', snippet: 'max(a, b)', title: '取较大值' },
+  { label: 'round(x, 4)', snippet: 'round(x, 4)', title: '保留 4 位小数' },
+  { label: 'a if cond else b', snippet: 'a if cond else b', title: '条件表达式' },
+]
+
+interface TierCompareRow {
+  tierName: string
+  matchedTier: string
+  costCny: number
+  baseCostCny: number
+  discount: number
+  inOffPeak: boolean
+  summary: string
+  isDefault: boolean
+  error?: string
+  raw?: BillingSimulateResult
+}
+
+const tierCompareLoading = ref(false)
+const tierCompareError = ref('')
+const tierCompareRows = ref<TierCompareRow[]>([])
+const activeCompareTier = ref('')
+
+function isDefaultTierRow(tr: TierRow): boolean {
+  const def = (defaultTierName.value || '').trim().toLowerCase()
+  return Boolean(def) && tr.name.trim().toLowerCase() === def
+}
+
+function extractorSourceBadgeClass(source: string): string {
+  if (source === 'response') return 'og-badge-info'
+  if (source === 'request') return 'og-badge-accent'
+  if (source === 'ws') return 'og-badge-violet'
+  if (source === 'ctx') return 'og-badge-success'
+  return 'og-surface border og-muted'
+}
+
+function splitCostSixDecimals(cost: number): { main: string; tail: string } {
+  const s = (Number(cost) || 0).toFixed(6)
+  return { main: s.slice(0, -2), tail: s.slice(-2) }
+}
 
 // Progressive Disclosure Toggles (keeps screen calm & breathable!)
 const showExtractorsPanel = ref(false)
@@ -697,6 +750,32 @@ function removeTierRow(idx: number) {
   syncFormToConfig()
 }
 
+function duplicateTierRow(idx: number) {
+  const src = tierRows.value[idx]
+  if (!src) return
+  const existing = new Set(tierRows.value.map((r) => r.name.trim().toLowerCase()))
+  const base = (src.name || 'tier').trim()
+  let candidate = `${base}_copy`
+  let n = 2
+  while (existing.has(candidate.toLowerCase())) {
+    candidate = `${base}_copy${n}`
+    n++
+  }
+  const clonedRates: Record<string, number> = {}
+  for (const col of tierColumns.value) {
+    clonedRates[col] = Number(src.rates[col] ?? 0) || 0
+  }
+  tierRows.value.splice(idx + 1, 0, { name: candidate, rates: clonedRates })
+  syncFormToConfig()
+}
+
+function setDefaultTierRow(name: string) {
+  const clean = name.trim()
+  if (!clean) return
+  defaultTierName.value = clean
+  syncFormToConfig()
+}
+
 function addTierColumn() {
   const col = newTierColName.value.trim().replace(/[^A-Za-z0-9_]/g, '_')
   if (!col || tierColumns.value.includes(col)) return
@@ -748,6 +827,9 @@ function insertFormulaToken(token: string) {
 function onModeChange(nextMode: string) {
   simResult.value = null
   simError.value = ''
+  tierCompareRows.value = []
+  tierCompareError.value = ''
+  activeCompareTier.value = ''
   emit('update:billingMode', nextMode)
   const cur = props.billingConfig || {}
   if (['per_image', 'per_10k_chars', 'per_minute', 'per_request'].includes(nextMode)) {
@@ -792,6 +874,9 @@ function applyStandardExample(targetMode?: string) {
   showMatrixMetaPanel.value = false
   simResult.value = null
   simError.value = ''
+  tierCompareRows.value = []
+  tierCompareError.value = ''
+  activeCompareTier.value = ''
 
   if (mode === 'tiered_matrix') {
     const ex = {
@@ -1048,6 +1133,151 @@ async function runSimulation() {
   }
 }
 
+function buildTierSamplePayload(
+  base: {
+    request: Record<string, unknown>
+    response: Record<string, unknown>
+    ws: Record<string, unknown>
+    ctx: Record<string, unknown>
+  },
+  tierName: string
+) {
+  const cloned = JSON.parse(JSON.stringify(base)) as {
+    request: Record<string, unknown>
+    response: Record<string, unknown>
+    ws: Record<string, unknown>
+    ctx: Record<string, unknown>
+  }
+  const fields = tierFieldList.value.length ? tierFieldList.value : ['resolution']
+  const sep = tierSeparator.value || ':'
+  const parts = fields.length > 1 ? tierName.split(sep).map((s) => s.trim()) : [tierName.trim()]
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i]
+    const rawVal = parts[i] ?? parts[parts.length - 1] ?? tierName.trim()
+    const parsedVal = parseSmartValue(rawVal)
+    cloned.ctx[field] = parsedVal
+    cloned.request[field] = parsedVal
+    cloned.response[field] = parsedVal
+    const ext = extractorRows.value.find((r) => r.varName.trim() === field)
+    if (ext && ext.path.trim()) {
+      const targetBucket =
+        ext.source === 'request'
+          ? cloned.request
+          : ext.source === 'ws'
+            ? cloned.ws
+            : ext.source === 'ctx'
+              ? cloned.ctx
+              : cloned.response
+      setNested(targetBucket, ext.path.trim(), parsedVal)
+    }
+  }
+  return cloned
+}
+
+async function runAllTiersComparison() {
+  if (tierCompareLoading.value || props.billingMode !== 'tiered_matrix' || tierRows.value.length < 2) return
+  tierCompareError.value = ''
+  tierCompareRows.value = []
+  activeCompareTier.value = ''
+  if (jsonError.value) {
+    tierCompareError.value = jsonError.value
+    return
+  }
+  let baseSample: {
+    request: Record<string, unknown>
+    response: Record<string, unknown>
+    ws: Record<string, unknown>
+    ctx: Record<string, unknown>
+  }
+  if (simInputMode.value === 'form') {
+    baseSample = buildSimPayloadFromForm()
+  } else {
+    try {
+      const parsed = JSON.parse(simSampleText.value || '{}')
+      baseSample = {
+        request: (parsed.request as Record<string, unknown>) || {},
+        response: (parsed.response as Record<string, unknown>) || {},
+        ws: (parsed.ws as Record<string, unknown>) || {},
+        ctx: (parsed.ctx as Record<string, unknown>) || {},
+      }
+    } catch (e: unknown) {
+      tierCompareError.value = `模拟样本 JSON 格式错误：${e instanceof Error ? e.message : String(e)}`
+      return
+    }
+  }
+
+  tierCompareLoading.value = true
+  try {
+    const validRows = tierRows.value.filter((tr) => tr.name.trim())
+    const results = await Promise.all(
+      validRows.map(async (tr): Promise<TierCompareRow> => {
+        const tierName = tr.name.trim()
+        const payload = buildTierSamplePayload(baseSample, tierName)
+        try {
+          const res = await api.simulateBillingRule({
+            billing_mode: props.billingMode || 'tiered_matrix',
+            billing_config: props.billingConfig || {},
+            price_in_per_1m: props.priceIn,
+            price_out_per_1m: props.priceOut,
+            price_cache_hit_per_1m: props.priceCacheHit,
+            discount_rate: props.discountRate,
+            off_peak_enabled: props.offPeakEnabled,
+            off_peak_discount: props.offPeakDiscount,
+            simulate_off_peak: simOffPeak.value,
+            is_always_free: props.isAlwaysFree,
+            prompt_tokens: Number(payload.ctx?.prompt_tokens ?? 1000) || 0,
+            completion_tokens: Number(payload.ctx?.completion_tokens ?? 200) || 0,
+            request: payload.request,
+            response: payload.response,
+            ws: payload.ws,
+            ctx: payload.ctx,
+          })
+          return {
+            tierName,
+            matchedTier: res.matched_tier || tierName,
+            costCny: res.cost_cny,
+            baseCostCny: res.base_cost_cny,
+            discount: res.applied_discount,
+            inOffPeak: res.in_off_peak,
+            summary: res.summary,
+            isDefault: isDefaultTierRow(tr),
+            raw: res,
+          }
+        } catch (e: unknown) {
+          return {
+            tierName,
+            matchedTier: '',
+            costCny: 0,
+            baseCostCny: 0,
+            discount: 1,
+            inOffPeak: false,
+            summary: '',
+            isDefault: isDefaultTierRow(tr),
+            error: e instanceof Error ? e.message : String(e),
+          }
+        }
+      })
+    )
+    tierCompareRows.value = results
+  } finally {
+    tierCompareLoading.value = false
+  }
+}
+
+function selectComparedTier(row: TierCompareRow) {
+  if (!row.raw) return
+  activeCompareTier.value = row.tierName
+  simResult.value = row.raw
+  simError.value = ''
+  const fields = tierFieldList.value.length ? tierFieldList.value : ['resolution']
+  const sep = tierSeparator.value || ':'
+  const parts = fields.length > 1 ? row.tierName.split(sep).map((s) => s.trim()) : [row.tierName.trim()]
+  for (let i = 0; i < fields.length; i++) {
+    const val = parts[i] ?? parts[parts.length - 1]
+    if (val !== undefined) simFormValues.value[fields[i]] = val
+  }
+}
+
 const tierFieldList = computed(() =>
   tierFieldsText.value
     .split(',')
@@ -1094,6 +1324,9 @@ function applyPresetTemplate(preset: BillingRulePresetItem) {
   showPresetMenu.value = false
   simResult.value = null
   simError.value = ''
+  tierCompareRows.value = []
+  tierCompareError.value = ''
+  activeCompareTier.value = ''
   const clonedCfg = JSON.parse(JSON.stringify(preset.billing_config || {})) as Record<string, unknown>
   emit('update:billingMode', preset.billing_mode)
   hydrateFormFromConfig(clonedCfg)
@@ -1610,12 +1843,12 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Clean Hairline Table with currency prefix & default tier highlight (UI-02) -->
+        <!-- Clean Hairline Table with sticky left column, default tier highlight & row actions (R3-UI-05 + R3-UE-06) -->
         <div class="overflow-x-auto border og-border rounded-xl">
           <table class="w-full text-left">
             <thead class="og-surface og-muted border-b og-border">
               <tr>
-                <th class="px-3.5 py-2.5 font-medium">档位名称</th>
+                <th class="px-3.5 py-2.5 font-medium sticky left-0 z-[3] og-surface border-r og-border">档位名称</th>
                 <th v-for="col in tierColumns" :key="col" class="px-3.5 py-2.5 font-medium text-right">
                   <div class="inline-flex items-center justify-end gap-1">
                     <span>{{ RATE_LABEL_MAP[col] || col }}</span>
@@ -1630,7 +1863,7 @@ onUnmounted(() => {
                     </button>
                   </div>
                 </th>
-                <th class="px-3 py-2.5 w-10" />
+                <th class="px-3 py-2.5 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y og-border">
@@ -1642,14 +1875,12 @@ onUnmounted(() => {
               <tr
                 v-for="(tr, rIdx) in tierRows"
                 :key="'tr-' + rIdx"
-                class="og-row-hover"
-                :style="
-                  tr.name.trim().toLowerCase() === (defaultTierName || '').trim().toLowerCase()
-                    ? 'background-color: var(--og-accent-soft)'
-                    : ''
-                "
+                :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'og-row-hover'"
               >
-                <td class="px-3 py-2.5">
+                <td
+                  class="px-3 py-2.5 sticky left-0 z-[2] border-r og-border"
+                  :class="isDefaultTierRow(tr) ? 'og-tier-default-row' : 'bg-[var(--og-card)]'"
+                >
                   <div class="flex items-center gap-1.5">
                     <input
                       v-model="tr.name"
@@ -1658,8 +1889,8 @@ onUnmounted(() => {
                       class="og-input w-36 border rounded-lg px-2.5 py-1.5 font-mono font-medium"
                     />
                     <span
-                      v-if="tr.name.trim().toLowerCase() === (defaultTierName || '').trim().toLowerCase()"
-                      class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                      v-if="isDefaultTierRow(tr)"
+                      class="og-seg-active px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
                     >
                       兜底
                     </span>
@@ -1678,16 +1909,36 @@ onUnmounted(() => {
                     />
                   </div>
                 </td>
-                <td class="px-2.5 py-2.5 text-right">
-                  <button
-                    type="button"
-                    aria-label="删除此档位"
-                    title="删除此档位"
-                    @click="removeTierRow(rIdx)"
-                    class="og-icon-btn hover:!text-[var(--og-danger-text)]"
-                  >
-                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
-                  </button>
+                <td class="px-2.5 py-2.5 text-right whitespace-nowrap">
+                  <div class="inline-flex items-center justify-end gap-1">
+                    <button
+                      v-if="!isDefaultTierRow(tr) && tr.name.trim()"
+                      type="button"
+                      @click="setDefaultTierRow(tr.name)"
+                      class="og-action-link text-[11px]"
+                      style="color: var(--og-accent-text)"
+                      title="将该档位设为默认兜底档位"
+                    >
+                      设为兜底
+                    </button>
+                    <button
+                      type="button"
+                      @click="duplicateTierRow(rIdx)"
+                      class="og-action-link text-[11px] og-muted"
+                      title="复制当前档位及其单价"
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="删除此档位"
+                      title="删除此档位"
+                      @click="removeTierRow(rIdx)"
+                      class="og-icon-btn hover:!text-[var(--og-danger-text)]"
+                    >
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -1788,10 +2039,13 @@ onUnmounted(() => {
             :key="'sum-' + idx"
             type="button"
             @click="showExtractorsPanel = true"
-            class="og-surface hover:opacity-85 border rounded-lg px-2.5 py-1.5 font-mono text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition"
+            class="og-surface hover:opacity-90 border rounded-lg px-2.5 py-1.5 font-mono text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition"
           >
             <span class="font-medium">{{ row.varName }}</span>
-            <span class="og-muted">← {{ row.source }}.{{ row.path }}</span>
+            <span :class="extractorSourceBadgeClass(row.source)" class="px-1.5 py-0 rounded text-[10px]">
+              {{ row.source }}
+            </span>
+            <span class="og-muted">.{{ row.path }}<template v-if="row.pipe">|{{ row.pipe }}</template></span>
             <span v-if="row.fallbacks.length" class="og-badge-info px-1 py-0 rounded text-[10px]">+{{ row.fallbacks.length }} 回退</span>
           </button>
           <span v-if="!extractorRows.length" class="og-muted text-[11px]">
@@ -1956,21 +2210,45 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
-        <div class="og-input border rounded-xl flex items-center overflow-hidden focus-within:border-[var(--og-accent)] transition">
-          <span class="px-3 py-2.5 og-surface border-r og-border font-mono font-semibold text-[11px] og-muted shrink-0">CNY =</span>
-          <input
-            ref="formulaInputRef"
-            type="text"
-            :value="String(cfg.formula ?? '')"
-            @input="patchConfig({ formula: ($event.target as HTMLInputElement).value })"
-            placeholder="例如：base_fee + duration_sec * price_per_sec + (total_tokens / 1000000) * price_per_1m_tokens"
-            class="flex-1 min-w-0 bg-transparent px-3 py-2.5 font-mono focus:outline-none"
-          />
-          <div class="hidden sm:flex items-center gap-1 px-2 border-l og-border og-surface self-stretch">
-            <button type="button" @click="insertFormulaToken('+')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[11px] cursor-pointer">+</button>
-            <button type="button" @click="insertFormulaToken('*')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[11px] cursor-pointer">*</button>
-            <button type="button" @click="insertFormulaToken('/ 1000000')" class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer">/ 1M</button>
+        <div class="og-code-frame focus-within:border-[var(--og-accent)] transition">
+          <div class="og-code-frame-bar flex-wrap">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-mono font-semibold text-[11px]" style="color: var(--og-accent-text)">CNY =</span>
+              <span class="og-muted text-[10px] ml-1">运算符：</span>
+              <button
+                v-for="op in FORMULA_OPERATORS"
+                :key="op.label"
+                type="button"
+                @click="insertFormulaToken(op.snippet)"
+                :title="op.title"
+                class="og-btn-ghost border px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer"
+              >
+                {{ op.label }}
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-1">
+              <span class="og-muted text-[10px]">安全函数：</span>
+              <button
+                v-for="fn in FORMULA_FUNC_CHIPS"
+                :key="fn.label"
+                type="button"
+                @click="insertFormulaToken(fn.snippet)"
+                :title="fn.title"
+                class="og-card border hover:border-[var(--og-accent-border)] px-1.5 py-0.5 rounded font-mono text-[10px] og-muted hover:text-[var(--og-text)] cursor-pointer transition"
+              >
+                {{ fn.label }}
+              </button>
+            </div>
           </div>
+          <textarea
+            ref="formulaInputRef"
+            rows="2"
+            spellcheck="false"
+            :value="String(cfg.formula ?? '')"
+            @input="patchConfig({ formula: ($event.target as HTMLTextAreaElement).value })"
+            placeholder="例如：base_fee + duration_sec * price_per_sec + (total_tokens / 1000000) * price_per_1m_tokens"
+            class="w-full bg-transparent px-3 py-2.5 font-mono text-xs leading-relaxed focus:outline-none resize-y"
+          />
         </div>
 
         <!-- Real-time Static Rule Self-Check Strip (UE-02) -->
@@ -2027,128 +2305,194 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Calm Footer Area: Compact Simulator + Collapsible JSON Preview -->
+    <!-- Calm Footer Area: Step 4 Online Simulation Sandbox + Collapsible JSON Preview (R3-UI-06 + R3-UE-06) -->
     <div class="pt-4 border-t og-border space-y-4">
-      <!-- Simulator -->
-      <div class="space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2.5">
-            <span v-if="isFormulaOrMatrixMode" class="og-badge-accent w-5 h-5 rounded-full inline-flex items-center justify-center font-mono text-[11px] font-semibold shrink-0">4</span>
-            <span class="font-semibold text-sm">在线试算验证</span>
-            <div class="flex p-0.5 rounded-lg og-surface border text-[11px]">
+      <!-- Simulator Sandbox -->
+      <div :class="isFormulaOrMatrixMode ? 'og-step-item' : ''" class="space-y-3">
+        <span v-if="isFormulaOrMatrixMode" class="og-step-dot font-mono">4</span>
+        <div class="og-surface/60 border og-border rounded-xl p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="font-semibold text-sm">在线试算沙盒</span>
+              <div class="flex p-0.5 rounded-lg og-card border text-[11px]">
+                <button
+                  type="button"
+                  @click="switchSimInputMode('form')"
+                  :class="simInputMode === 'form' ? 'og-seg-active' : 'og-muted'"
+                  class="px-2 py-0.5 rounded cursor-pointer transition"
+                >
+                  表单填值
+                </button>
+                <button
+                  type="button"
+                  @click="switchSimInputMode('json')"
+                  :class="simInputMode === 'json' ? 'og-seg-active' : 'og-muted'"
+                  class="px-2 py-0.5 rounded cursor-pointer transition"
+                >
+                  原始 JSON
+                </button>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <label v-if="offPeakEnabled" class="inline-flex items-center gap-1.5 og-muted cursor-pointer mr-1">
+                <input v-model="simOffPeak" type="checkbox" />
+                <span>模拟低谷</span>
+              </label>
               <button
+                v-if="billingMode === 'tiered_matrix' && tierRows.length >= 2"
                 type="button"
-                @click="switchSimInputMode('form')"
-                :class="simInputMode === 'form' ? 'og-seg-active' : 'og-muted'"
-                class="px-2 py-0.5 rounded cursor-pointer transition"
+                :disabled="tierCompareLoading || simLoading"
+                @click="runAllTiersComparison"
+                class="og-badge-accent px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
               >
-                表单填值
+                {{ tierCompareLoading ? '全档位试算中...' : '全档位对比' }}
               </button>
               <button
                 type="button"
-                @click="switchSimInputMode('json')"
-                :class="simInputMode === 'json' ? 'og-seg-active' : 'og-muted'"
-                class="px-2 py-0.5 rounded cursor-pointer transition"
+                :disabled="simLoading"
+                @click="runSimulation"
+                class="og-btn-primary px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
               >
-                原始 JSON
+                {{ simLoading ? '试算中...' : '▶ 试算费用' }}
               </button>
             </div>
           </div>
-          <div class="flex items-center gap-3">
-            <label v-if="offPeakEnabled" class="inline-flex items-center gap-1.5 og-muted cursor-pointer">
-              <input v-model="simOffPeak" type="checkbox" />
-              <span>模拟低谷</span>
-            </label>
-            <button
-              type="button"
-              :disabled="simLoading"
-              @click="runSimulation"
-              class="og-btn-primary px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-            >
-              {{ simLoading ? '试算中...' : '▶ 试算费用' }}
-            </button>
+
+          <div v-if="simInputMode === 'form'" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div v-for="f in simFormFields" :key="f.key">
+              <label class="block og-muted mb-1 text-[11px]">{{ f.label }}</label>
+              <input
+                v-if="f.type === 'number'"
+                v-model.number="simFormValues[f.key]"
+                type="number"
+                step="any"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular"
+              />
+              <input
+                v-else
+                v-model="simFormValues[f.key]"
+                type="text"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+              />
+            </div>
           </div>
-        </div>
+          <textarea
+            v-else
+            v-model="simSampleText"
+            rows="4"
+            spellcheck="false"
+            class="og-input w-full border rounded-xl p-3 font-mono text-[11px]"
+          />
 
-        <div v-if="simInputMode === 'form'" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div v-for="f in simFormFields" :key="f.key">
-            <label class="block og-muted mb-1 text-[11px]">{{ f.label }}</label>
-            <input
-              v-if="f.type === 'number'"
-              v-model.number="simFormValues[f.key]"
-              type="number"
-              step="any"
-              class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular"
-            />
-            <input
-              v-else
-              v-model="simFormValues[f.key]"
-              type="text"
-              class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
-            />
+          <div v-if="simError" class="og-badge-danger px-3 py-2 rounded-lg">{{ simError }}</div>
+          <div v-if="tierCompareError" class="og-badge-danger px-3 py-2 rounded-lg">{{ tierCompareError }}</div>
+
+          <!-- All-Tiers Comparison Table (R3-UE-06) -->
+          <div v-if="tierCompareRows.length" class="og-card border rounded-xl overflow-hidden">
+            <div class="px-3.5 py-2 og-surface border-b og-border flex items-center justify-between gap-2 text-[11px]">
+              <span class="font-semibold">全档位费用对比（点击任意行查看该档位试算明细）</span>
+              <button type="button" @click="tierCompareRows = []" class="og-muted hover:text-[var(--og-text)] cursor-pointer">收起</button>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left og-tabular text-[11px]">
+                <thead class="og-surface/60 og-muted border-b og-border">
+                  <tr>
+                    <th class="px-3 py-2 font-medium">档位</th>
+                    <th class="px-3 py-2 font-medium">命中档位</th>
+                    <th class="px-3 py-2 font-medium text-right">原价 (CNY)</th>
+                    <th class="px-3 py-2 font-medium text-right">折后实付 (CNY)</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y og-border">
+                  <tr
+                    v-for="row in tierCompareRows"
+                    :key="row.tierName"
+                    @click="selectComparedTier(row)"
+                    :class="
+                      activeCompareTier === row.tierName
+                        ? 'og-tier-default-row cursor-pointer'
+                        : row.raw
+                          ? 'og-row-hover cursor-pointer'
+                          : ''
+                    "
+                  >
+                    <td class="px-3 py-2 font-mono font-medium">
+                      <div class="inline-flex items-center gap-1.5">
+                        <span>{{ row.tierName }}</span>
+                        <span v-if="row.isDefault" class="og-seg-active px-1 py-0 rounded text-[9px]">兜底</span>
+                      </div>
+                    </td>
+                    <td class="px-3 py-2 font-mono">
+                      <span v-if="row.error" style="color: var(--og-danger-text)">{{ row.error }}</span>
+                      <span v-else class="og-badge-accent px-1.5 py-0 rounded text-[10px]">{{ row.matchedTier }}</span>
+                    </td>
+                    <td class="px-3 py-2 text-right font-mono og-muted">
+                      {{ row.error ? '—' : `¥${row.baseCostCny.toFixed(6)}` }}
+                    </td>
+                    <td class="px-3 py-2 text-right font-mono">
+                      <template v-if="row.error">—</template>
+                      <template v-else>
+                        <span class="font-bold" style="color: var(--og-accent-text)">¥{{ splitCostSixDecimals(row.costCny).main }}</span><span class="text-[10px] og-muted opacity-75">{{ splitCostSixDecimals(row.costCny).tail }}</span>
+                      </template>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
-        </div>
-        <textarea
-          v-else
-          v-model="simSampleText"
-          rows="4"
-          spellcheck="false"
-          class="og-input w-full border rounded-xl p-3 font-mono text-[11px]"
-        />
 
-        <div v-if="simError" class="og-badge-danger px-3 py-2 rounded-lg">{{ simError }}</div>
-
-        <!-- 2-Zone Receipt Card + Diagnostic Breakdown (UI-01 + UE-01) -->
-        <div
-          v-if="simResult"
-          class="og-card border rounded-xl overflow-hidden"
-          style="border-left: 3px solid var(--og-accent)"
-        >
-          <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-baseline gap-3 flex-wrap">
-              <div>
-                <div class="og-muted text-[10px]">试算实付金额</div>
-                <div class="text-lg font-bold font-mono og-tabular" style="color: var(--og-accent-text)">
-                  ¥{{ simResult.cost_cny.toFixed(6) }}
+          <!-- 2-Zone Receipt Card + Diagnostic Breakdown (R3-UI-06) -->
+          <div
+            v-if="simResult"
+            class="og-card border rounded-xl overflow-hidden"
+            style="border-left: 3px solid var(--og-accent)"
+          >
+            <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-baseline gap-3 flex-wrap">
+                <div>
+                  <div class="og-muted text-[10px]">试算实付金额</div>
+                  <div class="text-lg font-mono og-tabular" style="color: var(--og-accent-text)">
+                    <span class="font-bold">¥{{ splitCostSixDecimals(simResult.cost_cny).main }}</span><span class="text-xs font-normal og-muted opacity-75">{{ splitCostSixDecimals(simResult.cost_cny).tail }}</span>
+                  </div>
+                </div>
+                <div class="og-muted font-mono text-[11px] og-tabular flex items-center gap-1.5 flex-wrap">
+                  <span>原价 ¥{{ simResult.base_cost_cny.toFixed(6) }}</span>
+                  <span>×</span>
+                  <span>折率 {{ simResult.applied_discount }}</span>
+                  <span v-if="simResult.in_off_peak" class="og-badge-success px-1.5 py-0 rounded text-[10px]">低谷</span>
                 </div>
               </div>
-              <div class="og-muted font-mono text-[11px] og-tabular flex items-center gap-1.5 flex-wrap">
-                <span>原价 ¥{{ simResult.base_cost_cny.toFixed(6) }}</span>
-                <span>×</span>
-                <span>折率 {{ simResult.applied_discount }}</span>
-                <span v-if="simResult.in_off_peak" class="og-badge-success px-1.5 py-0 rounded text-[10px]">低谷</span>
+              <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                <span v-if="simResult.matched_tier" class="og-badge-accent px-2 py-0.5 rounded-md font-semibold">
+                  命中档位：{{ simResult.matched_tier }}
+                </span>
+                <span v-if="simResult.plugin_name" class="og-surface border px-2 py-0.5 rounded-md og-muted">
+                  插件：{{ simResult.plugin_name }}
+                </span>
               </div>
             </div>
-            <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-              <span v-if="simResult.matched_tier" class="og-badge-accent px-2 py-0.5 rounded-md font-semibold">
-                命中档位：{{ simResult.matched_tier }}
-              </span>
-              <span v-if="simResult.plugin_name" class="og-surface border px-2 py-0.5 rounded-md og-muted">
-                插件：{{ simResult.plugin_name }}
-              </span>
-            </div>
-          </div>
-          <!-- Diagnostic Breakdown: Extracted Metrics + Source Trace + Formula Used (UE-01) -->
-          <div class="px-4 py-2.5 border-t og-border og-surface space-y-2 text-[11px]">
-            <div class="og-muted">{{ simResult.summary }}</div>
-            <div v-if="simMetricEntries.length" class="flex flex-wrap items-center gap-1.5">
-              <span class="og-muted text-[10px] mr-0.5">提取变量：</span>
-              <span
-                v-for="m in simMetricEntries"
-                :key="m.key"
-                :class="m.isDefault || m.isZeroOrEmpty ? 'og-badge-warn' : 'og-card border'"
-                class="px-2 py-0.5 rounded-md font-mono text-[10px] og-tabular inline-flex items-center gap-1"
-                :title="m.source ? `来源：${m.source}` : ''"
-              >
-                <span class="opacity-75">{{ m.key }}=</span>
-                <strong>{{ m.value }}</strong>
-                <span v-if="m.source" class="opacity-70 text-[9px]">
-                  ({{ m.source === 'default' ? '默认值' : m.source }})
+            <!-- Diagnostic Breakdown: Extracted Metrics + Source Trace + Formula Used -->
+            <div class="px-4 py-2.5 border-t og-border og-surface space-y-2 text-[11px]">
+              <div class="og-muted">{{ simResult.summary }}</div>
+              <div v-if="simMetricEntries.length" class="flex flex-wrap items-center gap-1.5">
+                <span class="og-muted text-[10px] mr-0.5">提取变量：</span>
+                <span
+                  v-for="m in simMetricEntries"
+                  :key="m.key"
+                  :class="m.isDefault ? 'og-badge-warn' : 'og-card border'"
+                  class="px-2 py-0.5 rounded-md font-mono text-[10px] og-tabular inline-flex items-center gap-1"
+                  :title="m.source ? `来源：${m.source}` : ''"
+                >
+                  <span class="opacity-75">{{ m.key }}=</span>
+                  <strong>{{ m.value }}</strong>
+                  <span v-if="m.source" class="opacity-70 text-[9px]">
+                    ({{ m.source === 'default' ? '默认值' : m.source }})
+                  </span>
                 </span>
-              </span>
-            </div>
-            <div v-if="simResult.formula_used" class="font-mono text-[10px] og-muted break-all">
-              执行公式：<span class="og-code border px-1.5 py-0.5 rounded">{{ simResult.formula_used }}</span>
+              </div>
+              <div v-if="simResult.formula_used" class="font-mono text-[10px] og-muted break-all">
+                执行公式：<span class="og-code border px-1.5 py-0.5 rounded">{{ simResult.formula_used }}</span>
+              </div>
             </div>
           </div>
         </div>

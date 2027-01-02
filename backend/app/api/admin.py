@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import copy
 import csv
 from datetime import datetime, timedelta, timezone
 import io
@@ -568,6 +570,9 @@ async def list_plugins(
                 "enabled": item.enabled,
                 "overridden": item.overridden,
                 "config": item.config,
+                "default_priority": int(getattr(item.plugin, "default_priority", 50)),
+                "default_fail_mode": str(getattr(item.plugin, "default_fail_mode", "open")),
+                "default_config": copy.deepcopy(getattr(item.plugin, "default_config", None) or {}),
                 "config_schema": item.plugin.config_schema,
                 "default_error_code": item.plugin.default_error_code,
                 "default_error_message": item.plugin.default_error_message,
@@ -1342,6 +1347,7 @@ async def delete_provider(
 @router.post("/providers/health-check", dependencies=[Depends(require_perm("providers:write"))])
 async def probe_all_providers_health(
     provider_id: int | None = Query(default=None),
+    all_keys: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """一键主动巡检上游供应商连通性与延迟，并持久化每个 Key 的最近探测状态。"""
@@ -1358,7 +1364,109 @@ async def probe_all_providers_health(
     results: list[dict[str, Any]] = []
     healthy_count = 0
 
-    import asyncio
+    if provider_id is not None and all_keys:
+        async def _probe_key(
+            p: Provider,
+            adapter: Any,
+            target_key: ProviderApiKey | None,
+        ) -> tuple[bool, int, str, int]:
+            t0 = time.monotonic()
+            ok, detail, models = await adapter.probe_and_fetch_models(p, target_key)
+            latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+            return ok, latency_ms, detail, len(models)
+
+        for p in providers:
+            adapter = provider_registry.get(p.adapter_type)
+            ready_keys = [
+                k
+                for k in sorted(p.api_keys or [], key=lambda x: (x.priority, x.id))
+                if k.enabled and adapter.is_key_ready(p, k)
+            ]
+            if not ready_keys:
+                if adapter.preset.requires_api_key:
+                    msg = "未配置有效 API Key，跳过探测"
+                    results.append(
+                        {
+                            "provider_id": p.id,
+                            "provider_name": p.name,
+                            "key_id": None,
+                            "key_label": "-",
+                            "ok": False,
+                            "latency_ms": 0,
+                            "detail": msg,
+                            "message": msg,
+                            "checked_at": now.isoformat(),
+                        }
+                    )
+                    continue
+                target_keys: list[ProviderApiKey | None] = [None]
+            else:
+                target_keys = list(ready_keys)
+
+            probed_keys = await asyncio.gather(
+                *(_probe_key(p, adapter, tk) for tk in target_keys),
+                return_exceptions=True,
+            )
+            ok_latencies: list[int] = []
+            for tk, res in zip(target_keys, probed_keys):
+                if isinstance(res, Exception):
+                    err_msg = f"探测异常: {res}"
+                    if tk is not None:
+                        tk.last_health_status = "error"
+                        tk.last_health_latency_ms = 0
+                        tk.last_checked_at = now
+                    results.append(
+                        {
+                            "provider_id": p.id,
+                            "provider_name": p.name,
+                            "key_id": tk.id if tk is not None else None,
+                            "key_label": tk.label if tk is not None else "-",
+                            "ok": False,
+                            "latency_ms": 0,
+                            "detail": err_msg,
+                            "message": err_msg,
+                            "checked_at": now.isoformat(),
+                        }
+                    )
+                    continue
+                ok, latency_ms, detail, model_count = res
+                if tk is not None:
+                    tk.last_health_status = "ok" if ok else "error"
+                    tk.last_health_latency_ms = latency_ms
+                    tk.last_checked_at = now
+                if ok:
+                    healthy_count += 1
+                    if latency_ms > 0:
+                        ok_latencies.append(latency_ms)
+                results.append(
+                    {
+                        "provider_id": p.id,
+                        "provider_name": p.name,
+                        "key_id": tk.id if tk is not None else None,
+                        "key_label": tk.label if tk is not None else "免Key",
+                        "ok": ok,
+                        "latency_ms": latency_ms,
+                        "model_count": model_count,
+                        "detail": detail,
+                        "message": detail,
+                        "checked_at": now.isoformat(),
+                    }
+                )
+            if ok_latencies:
+                p.avg_ttft_ms = int(round(sum(ok_latencies) / len(ok_latencies)))
+
+        await db.commit()
+        checked = len(results)
+        unhealthy = checked - healthy_count
+        return {
+            "checked": checked,
+            "healthy": healthy_count,
+            "unhealthy": unhealthy,
+            "checked_count": checked,
+            "healthy_count": healthy_count,
+            "checked_at": now.isoformat(),
+            "results": results,
+        }
 
     async def _probe_one(p: Provider) -> tuple[Provider, ProviderApiKey | None, bool, int, dict[str, Any]]:
         adapter = provider_registry.get(p.adapter_type)

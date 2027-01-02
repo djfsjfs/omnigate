@@ -13,7 +13,7 @@
   --og-border-strong: #cbd5e1;
   --og-text: #0f172a;
   --og-muted: #475569;
-  --og-code-bg: #f8fafc;
+  --og-code-bg: #f1f5f9;
   --og-code-text: #3730a3;
   --og-accent: #4f46e5;
   --og-accent-hover: #4338ca;
@@ -172,7 +172,7 @@ input[type="number"] {
 }
 .og-input::placeholder {
   color: var(--og-muted);
-  opacity: 0.72;
+  opacity: 0.86;
 }
 .og-input:disabled {
   opacity: 0.55;
@@ -586,6 +586,15 @@ button.og-badge-danger:active:not(:disabled) {
   background-color: var(--og-surface);
 }
 
+/* Tiered billing default fallback row highlight */
+.og-tier-default-row {
+  background-color: color-mix(in srgb, var(--og-accent-soft) 55%, var(--og-card));
+  box-shadow: inset 3px 0 0 var(--og-accent);
+}
+.og-tier-default-row:hover {
+  background-color: var(--og-accent-soft);
+}
+
 /* Lightweight table text action link (replaces noisy boxed buttons) */
 .og-action-link {
   display: inline-flex;
@@ -607,7 +616,6 @@ button.og-badge-danger:active:not(:disabled) {
   border: 1px solid var(--og-border);
   color: var(--og-text);
   box-shadow: var(--og-shadow-elevated);
-  animation: ogToastIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* Search input wrapper with leading icon & clear button */
@@ -650,9 +658,18 @@ button.og-badge-danger:active:not(:disabled) {
 .og-login-bg {
   background-color: var(--og-bg);
   background-image:
-    radial-gradient(circle at 20% 18%, var(--og-accent-soft) 0%, transparent 46%),
-    radial-gradient(circle at 82% 82%, var(--og-success-soft) 0%, transparent 42%),
-    radial-gradient(var(--og-border) 1px, transparent 1px);
+    radial-gradient(circle at 18% 16%, rgba(79, 70, 229, 0.13) 0%, transparent 48%),
+    radial-gradient(circle at 84% 84%, rgba(16, 185, 129, 0.11) 0%, transparent 44%),
+    radial-gradient(circle at 76% 18%, rgba(6, 182, 212, 0.08) 0%, transparent 36%),
+    radial-gradient(rgba(100, 116, 139, 0.22) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+}
+[data-theme="dark"] .og-login-bg {
+  background-color: var(--og-bg);
+  background-image:
+    radial-gradient(circle at 18% 16%, rgba(99, 102, 241, 0.13) 0%, transparent 46%),
+    radial-gradient(circle at 84% 84%, rgba(16, 185, 129, 0.07) 0%, transparent 42%),
+    radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
   background-size: 100% 100%, 100% 100%, 24px 24px;
 }
 } /* end @layer components */

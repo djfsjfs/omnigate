@@ -54,8 +54,18 @@ function handleDialogKeydown(e: KeyboardEvent) {
     aria-describedby="og-confirm-desc"
     class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 backdrop-blur-[3px] p-4 text-xs"
   >
-    <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-5 space-y-4">
-      <div class="flex items-start gap-3">
+    <div class="og-card og-modal-panel border rounded-2xl max-w-md w-full p-0 overflow-hidden">
+      <div
+        class="h-1 w-full"
+        :class="
+          tone === 'danger'
+            ? 'bg-rose-500'
+            : tone === 'warn'
+              ? 'bg-amber-500'
+              : 'bg-indigo-500'
+        "
+      />
+      <div class="p-5 flex items-start gap-3">
         <div
           :class="
             tone === 'danger'
@@ -85,25 +95,31 @@ function handleDialogKeydown(e: KeyboardEvent) {
           </p>
         </div>
       </div>
-      <div class="flex items-center justify-end gap-2 pt-1">
-        <button ref="cancelBtnRef" type="button" @click="$emit('cancel')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">
-          {{ cancelText || '取消 (Esc)' }}
-        </button>
-        <button
-          ref="confirmBtnRef"
-          type="button"
-          @click="$emit('confirm')"
-          :class="
-            tone === 'danger'
-              ? 'og-btn-danger'
-              : tone === 'warn'
-                ? 'og-btn-warn'
-                : 'og-btn-primary'
-          "
-          class="px-4 py-1.5 rounded-lg font-medium cursor-pointer transition"
-        >
-          {{ confirmText }}
-        </button>
+      <div class="px-5 py-3.5 border-t og-border og-surface/60 flex items-center justify-between gap-2">
+        <span class="og-muted text-[11px] inline-flex items-center gap-1 select-none">
+          <kbd class="og-kbd">Esc</kbd>
+          <span>取消</span>
+        </span>
+        <div class="flex items-center gap-2">
+          <button ref="cancelBtnRef" type="button" @click="$emit('cancel')" class="og-btn-ghost px-3.5 py-1.5 rounded-lg border cursor-pointer">
+            {{ cancelText || '取消' }}
+          </button>
+          <button
+            ref="confirmBtnRef"
+            type="button"
+            @click="$emit('confirm')"
+            :class="
+              tone === 'danger'
+                ? 'og-btn-danger'
+                : tone === 'warn'
+                  ? 'og-btn-warn'
+                  : 'og-btn-primary'
+            "
+            class="px-4 py-1.5 rounded-lg font-medium cursor-pointer transition"
+          >
+            {{ confirmText }}
+          </button>
+        </div>
       </div>
     </div>
   </div>
