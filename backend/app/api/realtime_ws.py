@@ -625,12 +625,22 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
             provider_name = provider_obj.name
             adapter = provider_registry.get(provider_obj.adapter_type)
             is_mock = adapter.is_mock_mode(provider_obj)
-            upstream_ws_url = "" if is_mock else adapter.realtime_ws_endpoint(provider_obj, pm_snapshot.upstream_model)
+            upstream_ws_url = (
+                ""
+                if is_mock
+                else adapter.resolve_endpoint(
+                    provider_obj,
+                    "realtime_ws",
+                    pm_snapshot.upstream_model,
+                    model_override=getattr(pm_snapshot, "upstream_endpoint_override", "") or "",
+                )
+            )
             upstream_headers = {} if is_mock else adapter.build_headers(provider_obj, api_key_secret)
             if not is_mock:
                 await validate_upstream_base_url_async(
-                    upstream_ws_url.replace("wss://", "https://", 1).replace("ws://", "http://", 1),
+                    upstream_ws_url,
                     provider_obj.adapter_type,
+                    allow_ws=True,
                 )
     except PluginBlockError as exc:
         ctx.status_code = exc.status_code

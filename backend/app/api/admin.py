@@ -30,7 +30,13 @@ from app.core.log_storage import log_storage
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
-from app.core.providers import breaker_key_for_api_key, provider_registry
+from app.core.providers import (
+    breaker_key_for_api_key,
+    parse_endpoint_overrides,
+    provider_registry,
+    validate_endpoint_override,
+    validate_endpoint_overrides_map,
+)
 from app.core.rbac import (
     ALL_PERMISSION_CODES,
     PERMISSION_GROUPS,
@@ -44,6 +50,7 @@ from app.core.billing_rules import parse_billing_config, validate_billing_config
 from app.core.security import (
     AuthPrincipal,
     build_totp_uri,
+    canonical_http_origin,
     clear_totp_replay_for_user,
     create_admin_token,
     decrypt_secret,
@@ -924,6 +931,7 @@ def _provider_to_dict(p: Provider) -> dict[str, Any]:
         )
 
     provider_ready = (not adapter.preset.requires_api_key) or (ready_key_count > 0)
+    endpoint_overrides = parse_endpoint_overrides(getattr(p, "endpoint_overrides_json", None))
     return {
         "id": p.id,
         "name": p.name,
@@ -932,6 +940,8 @@ def _provider_to_dict(p: Provider) -> dict[str, Any]:
         "base_url": p.base_url,
         "requires_api_key": adapter.preset.requires_api_key,
         "extra_headers": extra_headers,
+        "endpoint_overrides": endpoint_overrides,
+        "default_endpoints": adapter.default_endpoints_map(p, "{model}"),
         "timeout_sec": p.timeout_sec,
         "region_tag": (getattr(p, "region_tag", "") or "").strip(),
         "description": p.description,
@@ -984,6 +994,70 @@ def _validate_extra_headers(hdrs: dict[str, str] | None) -> dict[str, str]:
     return clean
 
 
+async def _validate_provider_endpoint_overrides(
+    raw_overrides: dict[str, str] | None,
+    *,
+    base_url: str,
+    adapter_type: str,
+) -> dict[str, str]:
+    try:
+        cleaned = validate_endpoint_overrides_map(raw_overrides)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"多模态端点覆盖校验失败：{exc}") from exc
+    if not cleaned:
+        return {}
+    adapter = provider_registry.get(adapter_type)
+    probe_prov = Provider(
+        name="_probe",
+        adapter_type=adapter_type,
+        base_url=base_url,
+        endpoint_overrides_json=json.dumps(cleaned, ensure_ascii=False),
+    )
+    for cap in cleaned:
+        resolved = adapter.resolve_endpoint(probe_prov, cap, "model-check")
+        await validate_upstream_base_url_async(resolved, adapter_type, allow_ws=(cap == "realtime_ws"))
+    return cleaned
+
+
+async def _validate_model_endpoint_override(
+    raw_override: str | None,
+    *,
+    provider: Provider,
+    upstream_model: str,
+) -> str:
+    try:
+        cleaned = validate_endpoint_override(raw_override, capability="")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"模型上游接口覆盖校验失败：{exc}") from exc
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    is_abs = lower.startswith(("http://", "https://", "ws://", "wss://"))
+    if is_abs and provider.adapter_type != "mock":
+        trusted_origins: set[tuple[str, str, int]] = set()
+        if (provider.base_url or "").strip():
+            trusted_origins.add(canonical_http_origin(provider.base_url))
+        for ov in parse_endpoint_overrides(getattr(provider, "endpoint_overrides_json", None)).values():
+            if ov.lower().startswith(("http://", "https://", "ws://", "wss://")):
+                trusted_origins.add(canonical_http_origin(ov))
+        target_origin = canonical_http_origin(cleaned)
+        if trusted_origins and target_origin not in trusted_origins:
+            raise HTTPException(
+                status_code=400,
+                detail="安全策略拦截：模型级绝对 URL 覆盖必须与归属供应商的 Base URL 或接口覆盖同源；如需跨域名请先在供应商配置中声明",
+            )
+    adapter = provider_registry.get(provider.adapter_type)
+    cap_for_probe = "realtime_ws" if lower.startswith(("ws://", "wss://")) else "chat"
+    resolved = adapter.resolve_endpoint(
+        provider,
+        cap_for_probe,
+        upstream_model or "model-check",
+        model_override=cleaned,
+    )
+    await validate_upstream_base_url_async(resolved, provider.adapter_type, allow_ws=True)
+    return cleaned
+
+
 @router.post("/providers", dependencies=[Depends(require_perm("providers:write"))])
 async def create_provider(
     body: ProviderCreateRequest,
@@ -999,12 +1073,16 @@ async def create_provider(
         body.base_url.strip() or adapter.preset.default_base_url, body.adapter_type
     )
     clean_hdrs = _validate_extra_headers(body.extra_headers)
+    clean_overrides = await _validate_provider_endpoint_overrides(
+        body.endpoint_overrides, base_url=base_url, adapter_type=body.adapter_type
+    )
 
     p = Provider(
         name=pname,
         adapter_type=body.adapter_type,
         base_url=base_url,
         extra_headers_json=json.dumps(clean_hdrs, ensure_ascii=False),
+        endpoint_overrides_json=json.dumps(clean_overrides, ensure_ascii=False),
         timeout_sec=body.timeout_sec,
         region_tag=(body.region_tag or "").strip()[:32],
         description=body.description.strip() or adapter.preset.description,
@@ -1057,18 +1135,48 @@ async def update_provider(
     if "name" in data and not str(data["name"]).strip():
         raise HTTPException(status_code=400, detail="供应商名称不能为空")
     origin_changed = False
+    target_adapter = str(data.get("adapter_type") or p.adapter_type)
+    existing_overrides = parse_endpoint_overrides(getattr(p, "endpoint_overrides_json", None))
+    trusted_existing_origins: set[tuple[str, str, int]] = set()
+    if (p.base_url or "").strip():
+        trusted_existing_origins.add(canonical_http_origin(p.base_url))
+    for ov in existing_overrides.values():
+        if ov.lower().startswith(("http://", "https://", "ws://", "wss://")):
+            trusted_existing_origins.add(canonical_http_origin(ov))
+
+    target_base_url = (p.base_url or "").strip()
     if "base_url" in data or "adapter_type" in data:
         from urllib.parse import urlsplit
 
-        target_adapter = str(data.get("adapter_type") or p.adapter_type)
         target_url = str(data["base_url"]) if "base_url" in data else (p.base_url or "")
         validated_url = await validate_upstream_base_url_async(target_url, target_adapter)
+        target_base_url = validated_url
         if "base_url" in data:
             old_p = urlsplit((p.base_url or "").strip())
             new_p = urlsplit(validated_url)
             if old_p.netloc and (old_p.scheme.lower(), old_p.netloc.lower()) != (new_p.scheme.lower(), new_p.netloc.lower()):
                 origin_changed = True
             data["base_url"] = validated_url
+
+    if "endpoint_overrides" in data:
+        raw_ov = data.pop("endpoint_overrides")
+        clean_overrides = await _validate_provider_endpoint_overrides(
+            raw_ov, base_url=target_base_url, adapter_type=target_adapter
+        )
+        if target_adapter != "mock" and trusted_existing_origins:
+            for ov_val in clean_overrides.values():
+                if ov_val.lower().startswith(("http://", "https://", "ws://", "wss://")):
+                    if canonical_http_origin(ov_val) not in trusted_existing_origins:
+                        origin_changed = True
+                        break
+        p.endpoint_overrides_json = json.dumps(clean_overrides, ensure_ascii=False)
+    elif "base_url" in data or "adapter_type" in data:
+        # Re-validate existing overrides against updated base_url / adapter_type
+        if existing_overrides:
+            await _validate_provider_endpoint_overrides(
+                existing_overrides, base_url=target_base_url, adapter_type=target_adapter
+            )
+
     if "extra_headers" in data:
         p.extra_headers_json = json.dumps(_validate_extra_headers(data.pop("extra_headers")), ensure_ascii=False)
     for field, val in data.items():
@@ -1456,6 +1564,7 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         # Legacy off_peak_start/off_peak_end always describes an off-peak window directly (pricing.py:113)
         effective_off_peak_mode = "off_peak"
 
+    model_ep_override = (getattr(m, "upstream_endpoint_override", None) or "").strip()
     return {
         "id": m.id,
         "provider_id": m.provider_id,
@@ -1464,6 +1573,8 @@ def _model_to_dict(m: ProviderModel) -> dict[str, Any]:
         "adapter_type": p.adapter_type,
         "model_name": m.model_name,
         "upstream_model": m.upstream_model,
+        "upstream_endpoint_override": model_ep_override,
+        "effective_endpoints": adapter.effective_endpoints_map(p, m.upstream_model, model_ep_override),
         "bound_key_id": m.bound_key_id,
         "bound_key_label": bound_k.label if bound_k else None,
         "bound_key_ready": bound_ready,
@@ -1545,11 +1656,16 @@ async def create_managed_model(
         b_mode, b_cfg = validate_billing_config(body.billing_mode, body.billing_config)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"计费规则配置校验失败：{exc}") from exc
+    resolved_upstream_model = (body.upstream_model or "").strip() or mname
+    clean_ep_override = await _validate_model_endpoint_override(
+        body.upstream_endpoint_override, provider=p, upstream_model=resolved_upstream_model
+    )
 
     m = ProviderModel(
         provider_id=body.provider_id,
         model_name=mname,
-        upstream_model=(body.upstream_model or "").strip() or mname,
+        upstream_model=resolved_upstream_model,
+        upstream_endpoint_override=clean_ep_override,
         bound_key_id=body.bound_key_id,
         fallback_to_backup_keys=body.fallback_to_backup_keys,
         priority=body.priority,
@@ -1633,6 +1749,17 @@ async def update_managed_model(
     elif body.provider_id is not None and body.provider_id != m.provider_id:
         # Provider changed without specifying new bound key -> reset bound key
         m.bound_key_id = None
+
+    if "upstream_endpoint_override" in data or (body.provider_id is not None and body.provider_id != m.provider_id):
+        raw_ep_ov = (
+            data.pop("upstream_endpoint_override")
+            if "upstream_endpoint_override" in data
+            else (getattr(m, "upstream_endpoint_override", None) or "")
+        )
+        next_upstream_model = str(data.get("upstream_model") or m.upstream_model or "").strip()
+        m.upstream_endpoint_override = await _validate_model_endpoint_override(
+            raw_ep_ov, provider=p, upstream_model=next_upstream_model
+        )
 
     if "off_peak_rules" in data:
         rules_list = data.pop("off_peak_rules")

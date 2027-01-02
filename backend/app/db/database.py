@@ -123,6 +123,10 @@ async def init_db() -> None:
                 await conn.execute(
                     text("ALTER TABLE providers ADD COLUMN region_tag VARCHAR(32) DEFAULT ''")
                 )
+            if prov_cols and "endpoint_overrides_json" not in prov_cols:
+                await conn.execute(
+                    text("ALTER TABLE providers ADD COLUMN endpoint_overrides_json TEXT DEFAULT '{}'")
+                )
 
             pm_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_models)"))).fetchall()}
             if pm_cols and "traffic_weight" not in pm_cols:
@@ -169,6 +173,10 @@ async def init_db() -> None:
                 if "billing_config_json" not in pm_cols:
                     await conn.execute(
                         text("ALTER TABLE provider_models ADD COLUMN billing_config_json TEXT DEFAULT '{}'")
+                    )
+                if "upstream_endpoint_override" not in pm_cols:
+                    await conn.execute(
+                        text("ALTER TABLE provider_models ADD COLUMN upstream_endpoint_override VARCHAR(500) DEFAULT ''")
                     )
 
             pk_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(provider_api_keys)"))).fetchall()}
@@ -326,9 +334,13 @@ async def init_db() -> None:
                 dialect = sync_conn.dialect.name.lower()
                 dt_type = "TIMESTAMP WITH TIME ZONE" if "postgres" in dialect else "DATETIME"
                 table_additions: dict[str, list[tuple[str, str]]] = {
+                    "providers": [
+                        ("endpoint_overrides_json", "TEXT DEFAULT '{}'"),
+                    ],
                     "provider_models": [
                         ("billing_mode", "VARCHAR(32) DEFAULT 'token'"),
                         ("billing_config_json", "TEXT DEFAULT '{}'"),
+                        ("upstream_endpoint_override", "VARCHAR(500) DEFAULT ''"),
                     ],
                     "audit_logs": [
                         ("payload_uri", "VARCHAR(512) DEFAULT ''"),

@@ -231,7 +231,13 @@ curl -X POST "${origin}/v1/audio/transcriptions" \\
 curl -X POST "${origin}/v1/embeddings" \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${key}"${curlGov} \\
-  -d '{"model":"${model}","input":"OmniGate AI 模型网关"}'`
+  -d '{"model":"${model}","input":"OmniGate AI 模型网关"}'
+
+# 5. 视频生成 Videos (/v1/videos/generations)
+curl -X POST "${origin}/v1/videos/generations" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${key}"${curlGov} \\
+  -d '{"model":"${model}","prompt":"航拍雪山日出延时摄影","resolution":"1080p","duration":5}'`
   }
 
   const curlGov = gov
