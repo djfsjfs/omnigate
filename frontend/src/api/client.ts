@@ -16,6 +16,12 @@ export interface PluginItem {
   file_path: string
   description: string
   phase: 'pre' | 'post'
+  stage?: string
+  stage_order?: number
+  stage_title?: string
+  stage_priority_min?: number
+  stage_priority_max?: number
+  kernel_invariant?: boolean
   hooks: string[]
   priority: number
   fail_mode: 'closed' | 'open'
@@ -449,10 +455,65 @@ export interface VirtualKeyItem {
   created_at: string | null
 }
 
+export interface PluginStageSpec {
+  id: string
+  order: number
+  phase: 'pre' | 'post'
+  title: string
+  short_title: string
+  description: string
+  priority_min: number
+  priority_max: number
+  color: string
+}
+
+export interface KernelStatusSnapshot {
+  pipeline_stages: number
+  stage_order: string[]
+  invariants: string[]
+  pending_finalize_tasks: number
+}
+
+export interface InboundProtocolItem {
+  name: string
+  title: string
+  protocol_family: string
+  endpoints: string[]
+  transport: 'http' | 'sse' | 'websocket' | string
+  streaming_supported: boolean
+  multimodal_supported: boolean
+  description: string
+  is_external: boolean
+  custom_dispatch: boolean
+}
+
+export interface DataPlaneContractSnapshot {
+  contract_version: string
+  revision: string
+  generated_at: string
+  runtime: {
+    json_engine: string
+    tokenizer_engine: string
+    kernel: KernelStatusSnapshot
+  }
+  pipeline_stages: PluginStageSpec[]
+  plugins: Array<Record<string, unknown>>
+  protocols: InboundProtocolItem[]
+  providers: Array<Record<string, unknown>>
+  models: Array<Record<string, unknown>>
+  routing_rules: Array<Record<string, unknown>>
+  apps: Array<Record<string, unknown>>
+  department_budgets: Array<Record<string, unknown>>
+  billing_modes: string[]
+  async_tasks_contract: Record<string, unknown>
+  redis_contract: Record<string, unknown>
+}
+
 export interface PluginTraceItem {
   plugin: string
   priority: number
   phase: string
+  stage?: string
   status: 'ok' | 'warn' | 'error' | 'skipped'
   detail: string
   duration_ms: number
@@ -1114,6 +1175,9 @@ export const api = {
     }),
   logout: () => req<{ ok: boolean; revoked: boolean }>('/api/auth/logout', { method: 'POST' }),
   getPlugins: (scope = 'global') => req<PluginItem[]>(`/api/plugins?scope=${encodeURIComponent(scope)}`),
+  getPluginStages: () => req<{ stages: PluginStageSpec[]; kernel: KernelStatusSnapshot }>('/api/plugins/stages'),
+  getInboundProtocols: () => req<{ protocols: InboundProtocolItem[] }>('/api/protocols'),
+  getDataplaneContract: () => req<DataPlaneContractSnapshot>('/api/dataplane/contract'),
   dryRunPlugins: (body: { model: string; app_id?: number | null; prompt: string }) =>
     req<DryRunResult>('/api/plugins/dry-run', { method: 'POST', body: JSON.stringify(body) }),
   updatePlugin: (

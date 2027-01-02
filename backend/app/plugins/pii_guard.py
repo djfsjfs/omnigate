@@ -15,6 +15,9 @@ SECRET_RE = re.compile(
 )
 
 
+_EXISTING_PH_RE = re.compile(r"\[(PHONE|EMAIL|ID_CARD|SECRET)_(\d+)\]")
+
+
 class PiiGuardPlugin(BasePlugin):
     name = "pii_guard"
     title = "隐私敏感信息脱敏与还原"
@@ -22,6 +25,7 @@ class PiiGuardPlugin(BasePlugin):
     description = "发往上游模型前自动识别手机号、邮箱、身份证、密钥并打码为 [PHONE_1] 等占位符，返回时可自动还原。"
     default_priority = 30
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request", "on_stream_chunk"]
@@ -71,10 +75,9 @@ class PiiGuardPlugin(BasePlugin):
         counters = {"PHONE": 0, "EMAIL": 0, "ID_CARD": 0, "SECRET": 0}
         reverse_lookup: dict[str, str] = {}
         existing_placeholders: set[str] = set()
-        _existing_ph_re = re.compile(r"\[(PHONE|EMAIL|ID_CARD|SECRET)_(\d+)\]")
 
         def _scan_existing_placeholders(text: str) -> None:
-            for m in _existing_ph_re.finditer(text):
+            for m in _EXISTING_PH_RE.finditer(text):
                 existing_placeholders.add(m.group(0))
 
         for msg in ctx.messages:

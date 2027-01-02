@@ -10,6 +10,7 @@ import ConfigTransferModal from './components/ConfigTransferModal.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import EnterpriseHubModal, { type HubTab } from './components/EnterpriseHubModal.vue'
 import ErrorCatalogModal from './components/ErrorCatalogModal.vue'
+import MicrokernelInspectorModal from './components/MicrokernelInspectorModal.vue'
 import LogMaintenanceModal from './components/LogMaintenanceModal.vue'
 import ModelPriceCalculator from './components/ModelPriceCalculator.vue'
 import MultimodalBillingConfig from './components/MultimodalBillingConfig.vue'
@@ -879,6 +880,7 @@ const showDryRunModal = ref(false)
 const batchImportProvider = ref<ProviderItem | null>(null)
 const showConfigTransferModal = ref(false)
 const showErrorCatalogModal = ref(false)
+const showMicrokernelModal = ref(false)
 const showLogMaintenanceModal = ref(false)
 const probingAllHealth = ref(false)
 
@@ -2399,6 +2401,76 @@ const extCodeDraft = ref('')
 const newExtFilename = ref('')
 const savingExtPlugin = ref(false)
 
+const newExtPluginKind = ref<'policy' | 'billing' | 'protocol'>('policy')
+
+const NEW_BILLING_PLUGIN_STARTER = (stem: string) => `from __future__ import annotations
+from typing import Any
+from app.core.billing_rules import BaseBillingRulePlugin, BillingRuleResult
+
+
+class Custom${stem.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase())}Billing(BaseBillingRulePlugin):
+    name = "${stem}"
+    title = "自定义多模态计费插件 (${stem})"
+    description = "在模型编辑器「引入计费插件 → 外部 Python 计费插件」中绑定使用。"
+    default_config = {"unit_price": 0.15, "base_fee": 0.0}
+
+    def calculate(
+        self,
+        *,
+        billing_mode: str,
+        config: dict[str, Any],
+        sources: dict[str, Any],
+        model_prices: dict[str, float],
+    ) -> BillingRuleResult:
+        req = sources.get("request") or {}
+        duration = float(req.get("duration") or 1.0)
+        unit = float(config.get("unit_price", 0.15))
+        base = float(config.get("base_fee", 0.0))
+        cost = max(0.0, base + duration * unit)
+        return BillingRuleResult(
+            base_cost_cny=round(cost, 6),
+            plugin_name=self.name,
+            billing_mode=billing_mode,
+            extracted_metrics={"duration": duration},
+            detail=f"${stem}: {duration} * {unit} + {base} = ¥{cost:.6f}",
+        )
+`
+
+const NEW_PROTOCOL_PLUGIN_STARTER = (stem: string) => `from __future__ import annotations
+from typing import Any
+from app.core.protocol_plugins import BaseInboundProtocolPlugin
+
+
+class Custom${stem.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase())}Protocol(BaseInboundProtocolPlugin):
+    name = "${stem}"
+    title = "自定义入站协议 (${stem})"
+    protocol_family = "custom"
+    streaming_supported = True
+    description = "热重载后自动挂载在 POST /v1/protocols/${stem}，完整经过 6 阶段微内核管线。"
+
+    def normalize_request(self, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        return {
+            "model": str(body.get("model") or "chat-fast"),
+            "messages": [{"role": "user", "content": str(body.get("query") or body.get("prompt") or "")}],
+            "stream": bool(body.get("stream", False)),
+        }
+
+    def format_response(self, **kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "request_id": kw["request_id"],
+            "model": kw["model"],
+            "answer": kw["content"],
+            "cost_cny": kw["cost_cny"],
+        }
+
+    def format_stream_chunk(self, **kw: Any) -> dict[str, Any]:
+        return {
+            "delta": kw["delta_content"],
+            "done": bool(kw.get("finish_reason")),
+        }
+`
+
 const NEW_PLUGIN_STARTER = (stem: string) => `from __future__ import annotations
 from typing import Any
 from app.core.plugin_engine import BasePlugin, PluginBlockError, PluginContext
@@ -2496,7 +2568,12 @@ async function createDraftExtPluginFile() {
     if (!ok) return
   }
   activeExtFilename.value = fname
-  extCodeDraft.value = NEW_PLUGIN_STARTER(clean)
+  extCodeDraft.value =
+    newExtPluginKind.value === 'billing'
+      ? NEW_BILLING_PLUGIN_STARTER(clean)
+      : newExtPluginKind.value === 'protocol'
+        ? NEW_PROTOCOL_PLUGIN_STARTER(clean)
+        : NEW_PLUGIN_STARTER(clean)
   extCodeSnapshot.value = ''
   newExtFilename.value = ''
 }
@@ -3535,22 +3612,45 @@ function pluginMeta(name: string) {
   return PLUGIN_CATEGORY_MAP[name] || { group: 'custom' as const, iconPaths: DEFAULT_PLUGIN_ICON_PATHS, tone: 'og-surface' }
 }
 
+const PIPELINE_STAGE_META: Array<{ id: string; order: number; title: string; range: string; desc: string }> = [
+  { id: 'auth_quota', order: 1, title: 'Stage 1 · 鉴权与零信任配额', range: 'P1~P14', desc: '身份验签、IP/模型授权、并发与周期预算' },
+  { id: 'rate_guard', order: 2, title: 'Stage 2 · 限流、安全护栏与脱敏', range: 'P15~P37', desc: '智能改模、RPM/TPM、注入拦截与 PII 脱敏' },
+  { id: 'cache', order: 3, title: 'Stage 3 · 精确与语义缓存', range: 'P38~P47', desc: '强制位于脱敏后，命中短路 ¥0' },
+  { id: 'route_upstream', order: 4, title: 'Stage 4 · 路由编排与容灾选路', range: 'P48~P79', desc: '条件规则、灰度加权、EWMA 与三态熔断' },
+  { id: 'stream_filter', order: 5, title: 'Stage 5 · 流式输出护栏与还原', range: 'P80~P88', desc: '跨分片敏感词/密钥实时打码与 PII 还原' },
+  { id: 'billing_telemetry', order: 6, title: 'Stage 6 · 精准计费、审计与观测', range: 'P89~P99', desc: '多模态精准计费、三层日志与异步质检' },
+]
+
 const groupedPlugins = computed(() => {
   const q = pluginSearchQuery.value.trim().toLowerCase()
-  return PLUGIN_GROUPS.map((g) => ({
-    ...g,
-    items: plugins.value.filter((p) => {
-      const grp = PLUGIN_CATEGORY_MAP[p.name]?.group || 'custom'
-      if (grp !== g.id) return false
-      if (pluginStatusFilter.value === 'enabled' && !p.enabled) return false
-      if (pluginStatusFilter.value === 'disabled' && p.enabled) return false
-      if (!q) return true
-      return (
-        p.title.toLowerCase().includes(q) ||
-        p.name.toLowerCase().includes(q) ||
-        p.description.toLowerCase().includes(q)
-      )
-    }),
+  return PIPELINE_STAGE_META.map((st) => ({
+    ...st,
+    items: plugins.value
+      .filter((p) => {
+        const pStage =
+          p.stage ||
+          (p.phase === 'post'
+            ? p.priority >= 89
+              ? 'billing_telemetry'
+              : 'stream_filter'
+            : p.priority <= 14
+              ? 'auth_quota'
+              : p.priority <= 37
+                ? 'rate_guard'
+                : p.priority <= 47
+                  ? 'cache'
+                  : 'route_upstream')
+        if (pStage !== st.id) return false
+        if (pluginStatusFilter.value === 'enabled' && !p.enabled) return false
+        if (pluginStatusFilter.value === 'disabled' && p.enabled) return false
+        if (!q) return true
+        return (
+          p.title.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q)
+        )
+      })
+      .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name)),
   })).filter((g) => g.items.length > 0)
 })
 
@@ -4661,6 +4761,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
       return
     }
     if (showErrorCatalogModal.value) { showErrorCatalogModal.value = false; return }
+    if (showMicrokernelModal.value) { showMicrokernelModal.value = false; return }
     if (showLogMaintenanceModal.value) {
       if (logMaintenanceModalRef.value) logMaintenanceModalRef.value.requestClose()
       else showLogMaintenanceModal.value = false
@@ -6082,7 +6183,14 @@ async function clearPluginOverride(p: PluginItem) {
 
 async function shiftPriority(p: PluginItem, delta: number) {
   if (pluginActionBusy.value || !canEditGlobalPlugins.value) return
-  const next = Math.max(5, Math.min(99, p.priority + delta))
+  const minP = p.stage_priority_min ?? 1
+  const maxP = p.stage_priority_max ?? 99
+  const step = delta < 0 ? -1 : 1
+  const next = Math.max(minP, Math.min(maxP, p.priority + step))
+  if (next === p.priority) {
+    showToast(`已到达当前锁定阶段边界 (P${minP}~P${maxP})，不可跨阶段排序`, 'info')
+    return
+  }
   pluginActionBusy.value = true
   try {
     await api.updatePlugin(p.name, { priority: next })
@@ -6139,7 +6247,18 @@ async function savePluginConfig() {
       config: parsed,
     }
     if (pluginScope.value === 'global') {
-      updateBody.priority = toSafeNumber(pluginPriorityDraft.value, selectedPlugin.value.priority, { min: 5, max: 99, integer: true })
+      const minP = selectedPlugin.value.stage_priority_min ?? 1
+      const maxP = selectedPlugin.value.stage_priority_max ?? 99
+      const rawP = Number(pluginPriorityDraft.value)
+      if (!Number.isInteger(rawP) || rawP < minP || rawP > maxP) {
+        showToast(
+          `安全契约校验：当前阶段允许的优先级范围为 P${minP}~P${maxP}，不可跨阶段越界排序`,
+          'warn'
+        )
+        crudSaving.value = false
+        return
+      }
+      updateBody.priority = rawP
       updateBody.fail_mode = pluginFailModeDraft.value
     }
     await api.updatePlugin(selectedPlugin.value.name, updateBody)
@@ -6952,6 +7071,7 @@ function resetSessionState() {
   batchImportProvider.value = null
   showConfigTransferModal.value = false
   showErrorCatalogModal.value = false
+  showMicrokernelModal.value = false
   showLogMaintenanceModal.value = false
   sdkGuideApp.value = null
   showPolicyToolsMenu.value = false
@@ -7047,6 +7167,7 @@ const hasOpenOverlay = computed(() =>
       batchImportProvider.value ||
       showConfigTransferModal.value ||
       showErrorCatalogModal.value ||
+    showMicrokernelModal.value ||
       showLogMaintenanceModal.value ||
       sdkGuideApp.value
   )
@@ -9624,6 +9745,14 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
+                  @click="showPolicyToolsMenu = false; showMicrokernelModal = true"
+                  class="og-row-hover w-full px-2.5 py-2 rounded-lg text-left cursor-pointer"
+                >
+                  微内核与协议注册表
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
                   @click="showPolicyToolsMenu = false; showErrorCatalogModal = true"
                   class="og-row-hover w-full px-2.5 py-2 rounded-lg text-left cursor-pointer"
                 >
@@ -9685,39 +9814,81 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Collapsible Wrap-Friendly Execution Order Preview (Zero Scrollbar!) -->
-        <div v-if="showPipelinePreview" class="og-card border rounded-xl p-4 space-y-2.5 text-xs">
-          <div class="flex items-center justify-between">
-            <span class="font-medium og-muted">当前生效执行顺序（按优先级 P 从小到大）</span>
+        <!-- Collapsible 6-Stage Locked Microkernel Flow Preview -->
+        <div v-if="showPipelinePreview" class="og-card border rounded-xl p-4 space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium og-muted">微内核 6 阶段锁定执行流（阶段顺序不可跨界，阶段内按 P 从小到大）</span>
+            <button
+              type="button"
+              @click="showMicrokernelModal = true"
+              class="og-action-link text-[11px]"
+              style="color: var(--og-accent-text)"
+            >
+              查看内核不变量与协议注册表 →
+            </button>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="og-surface border px-2.5 py-1 rounded-lg font-medium">请求入口</span>
-            <template v-for="p in preActivePlugins" :key="p.name">
-              <span class="og-muted">→</span>
-              <button
-                @click="openPluginDrawer(p)"
-                class="og-surface border px-2.5 py-1 rounded-lg flex items-center gap-1.5 hover:opacity-85 cursor-pointer"
-              >
-                <span class="w-1.5 h-1.5 rounded-full" :class="p.fail_mode === 'closed' ? 'bg-rose-500' : 'bg-emerald-500'" />
-                <span class="font-mono og-muted">P{{ p.priority }}</span>
-                <span class="font-medium">{{ pluginShortName(p) }}</span>
-              </button>
-            </template>
-            <span class="og-muted">→</span>
-            <span class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-medium">上游模型</span>
-            <template v-for="p in postActivePlugins" :key="p.name">
-              <span class="og-muted">→</span>
-              <button
-                @click="openPluginDrawer(p)"
-                class="og-surface border px-2.5 py-1 rounded-lg flex items-center gap-1.5 hover:opacity-85 cursor-pointer"
-              >
-                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                <span class="font-mono og-muted">P{{ p.priority }}</span>
-                <span class="font-medium">{{ pluginShortName(p) }}</span>
-              </button>
-            </template>
-            <span class="og-muted">→</span>
-            <span class="og-surface border px-2.5 py-1 rounded-lg font-medium">流式返回</span>
+          <div class="flex flex-wrap items-stretch gap-2">
+            <div
+              v-for="st in PIPELINE_STAGE_META.slice(0, 4)"
+              :key="'flow-' + st.id"
+              class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5 min-w-[145px] flex-1"
+            >
+              <div class="flex items-center justify-between gap-1.5 text-[10px]">
+                <span class="font-semibold">🔒 S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
+                <span class="font-mono og-muted">{{ st.range }}</span>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-for="p in preActivePlugins.filter((x) => (x.stage || '') === st.id)"
+                  :key="p.name"
+                  type="button"
+                  @click="openPluginDrawer(p)"
+                  class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full" :class="p.fail_mode === 'closed' ? 'bg-rose-500' : 'bg-emerald-500'" />
+                  <span class="font-mono og-muted">P{{ p.priority }}</span>
+                  <span class="font-medium">{{ pluginShortName(p) }}</span>
+                </button>
+                <span
+                  v-if="!preActivePlugins.some((x) => (x.stage || '') === st.id)"
+                  class="og-muted text-[10px] italic"
+                >
+                  本阶段无启用插件
+                </span>
+              </div>
+            </div>
+            <div class="flex items-center justify-center px-2.5 py-2 rounded-xl bg-indigo-600 text-white font-semibold shrink-0">
+              上游模型 ⇄
+            </div>
+            <div
+              v-for="st in PIPELINE_STAGE_META.slice(4)"
+              :key="'flow-' + st.id"
+              class="og-surface border rounded-xl px-2.5 py-2 space-y-1.5 min-w-[145px] flex-1"
+            >
+              <div class="flex items-center justify-between gap-1.5 text-[10px]">
+                <span class="font-semibold">🔒 S{{ st.order }} · {{ st.title.split('·')[1]?.trim() || st.title }}</span>
+                <span class="font-mono og-muted">{{ st.range }}</span>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-for="p in postActivePlugins.filter((x) => (x.stage || '') === st.id)"
+                  :key="p.name"
+                  type="button"
+                  @click="openPluginDrawer(p)"
+                  class="og-card border px-2 py-0.5 rounded-md flex items-center gap-1 hover:opacity-85 cursor-pointer text-[11px]"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  <span class="font-mono og-muted">P{{ p.priority }}</span>
+                  <span class="font-medium">{{ pluginShortName(p) }}</span>
+                </button>
+                <span
+                  v-if="!postActivePlugins.some((x) => (x.stage || '') === st.id)"
+                  class="og-muted text-[10px] italic"
+                >
+                  本阶段无启用插件
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -9734,9 +9905,13 @@ onUnmounted(() => {
         </div>
 
         <div v-for="grp in groupedPlugins" :key="grp.id" class="space-y-3">
-          <div class="flex items-center gap-2">
-            <h2 class="text-sm font-semibold">{{ grp.title }}</h2>
-            <span class="og-muted text-xs font-mono">{{ grp.items.length }}</span>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h2 class="text-sm font-semibold">{{ grp.title }}</h2>
+              <span class="og-surface border px-1.5 py-0.5 rounded font-mono text-[10px] og-muted">{{ grp.range }}</span>
+              <span class="og-muted text-xs font-mono">{{ grp.items.length }}</span>
+            </div>
+            <span class="og-muted text-[11px]">{{ grp.desc }}</span>
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 text-xs">
@@ -9764,10 +9939,17 @@ onUnmounted(() => {
                     </div>
                     <div class="min-w-0">
                       <div class="font-semibold text-sm truncate">{{ p.title }}</div>
-                      <div class="flex items-center gap-1.5 mt-0.5">
+                      <div class="flex items-center gap-1.5 mt-0.5 flex-wrap">
                         <span class="og-surface border px-1.5 py-0.5 rounded font-mono og-muted">P{{ p.priority }}</span>
                         <span :class="p.fail_mode === 'closed' ? 'og-badge-danger' : 'og-badge-success'" class="px-1.5 py-0.5 rounded">
                           {{ p.fail_mode === 'closed' ? '异常阻断' : '异常放行' }}
+                        </span>
+                        <span
+                          v-if="p.kernel_invariant"
+                          class="og-badge-accent px-1.5 py-0.5 rounded"
+                          title="微内核刚性保障核心组件，受内核并发/预算不变量保护"
+                        >
+                          🔒 内核刚性
                         </span>
                         <span v-if="p.is_external" class="og-badge-accent px-1.5 py-0.5 rounded">外部扩展</span>
                         <span v-if="p.overridden" class="og-badge-warn px-1.5 py-0.5 rounded">应用覆盖</span>
@@ -9891,15 +10073,20 @@ onUnmounted(() => {
             <!-- Editable Execution Priority & Fail Mode (Global Scope) -->
             <div class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label class="block font-medium mb-1">执行优先级 (5~99，越小越先执行)</label>
+                <label class="block font-medium mb-1">
+                  阶段内优先级 (P{{ selectedPlugin.stage_priority_min ?? 1 }}~P{{ selectedPlugin.stage_priority_max ?? 99 }}，越小越先)
+                </label>
                 <input
                   v-model.number="pluginPriorityDraft"
                   :disabled="!canEditGlobalPlugins || pluginScope !== 'global'"
                   type="number"
-                  min="5"
-                  max="99"
+                  :min="selectedPlugin.stage_priority_min ?? 1"
+                  :max="selectedPlugin.stage_priority_max ?? 99"
                   class="og-input w-full border rounded-lg px-3 py-1.5 font-mono disabled:opacity-60"
                 />
+                <div v-if="selectedPlugin.stage_title" class="og-muted text-[10px] mt-1">
+                  所属锁定阶段：{{ selectedPlugin.stage_title }}（禁止跨阶段越界）
+                </div>
               </div>
               <div>
                 <label class="block font-medium mb-1">异常容错策略 (Fail Mode)</label>
@@ -14762,9 +14949,41 @@ onUnmounted(() => {
         <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12">
           <!-- Left File Explorer -->
           <div class="md:col-span-4 border-b md:border-b-0 md:border-r og-border p-3 space-y-3 overflow-y-auto">
-            <div class="flex gap-1.5">
-              <input v-model="newExtFilename" @keydown.enter.prevent="createDraftExtPluginFile" placeholder="my_policy" class="og-input flex-1 border rounded-lg px-2.5 py-1.5 font-mono" />
-              <button type="button" @click="createDraftExtPluginFile" class="og-badge-accent px-2.5 py-1.5 rounded-lg font-medium shrink-0 cursor-pointer">+ 新建</button>
+            <div class="space-y-1.5">
+              <div class="flex p-0.5 rounded-lg og-surface border text-[11px]">
+                <button
+                  v-for="tk in [
+                    { id: 'policy' as const, label: '策略插件' },
+                    { id: 'billing' as const, label: '计费插件' },
+                    { id: 'protocol' as const, label: '入站协议' },
+                  ]"
+                  :key="tk.id"
+                  type="button"
+                  @click="newExtPluginKind = tk.id"
+                  :class="newExtPluginKind === tk.id ? 'og-seg-active' : 'og-muted'"
+                  class="flex-1 px-2 py-1 rounded-md cursor-pointer font-medium transition"
+                >
+                  {{ tk.label }}
+                </button>
+              </div>
+              <div class="flex gap-1.5">
+                <input
+                  v-model="newExtFilename"
+                  @keydown.enter.prevent="createDraftExtPluginFile"
+                  :placeholder="newExtPluginKind === 'billing' ? 'my_billing_rule' : newExtPluginKind === 'protocol' ? 'my_vendor_proto' : 'my_policy'"
+                  class="og-input flex-1 border rounded-lg px-2.5 py-1.5 font-mono"
+                />
+                <button type="button" @click="createDraftExtPluginFile" class="og-badge-accent px-2.5 py-1.5 rounded-lg font-medium shrink-0 cursor-pointer">+ 新建</button>
+              </div>
+              <div class="og-muted text-[10px] leading-snug">
+                {{
+                  newExtPluginKind === 'billing'
+                    ? '热重载后可在模型编辑器「计费插件」直接绑定。'
+                    : newExtPluginKind === 'protocol'
+                      ? '热重载后自动挂载于 POST /v1/protocols/<name> 并经过 6 阶段管线。'
+                      : '热重载后自动按阶段进入策略中心参与请求编排。'
+                }}
+              </div>
             </div>
             <div v-if="!extPluginFiles.length && !activeExtFilename" class="og-surface border rounded-lg p-3 text-center og-muted">
               暂无扩展插件文件，可在上方输入文件名后点击「+ 新建」。
@@ -15126,6 +15345,16 @@ onUnmounted(() => {
         v-if="showErrorCatalogModal"
         :gateway-origin="gatewayOrigin"
         @close="showErrorCatalogModal = false"
+        @copy="copyTextWithToast"
+      />
+    </Transition>
+
+    <Transition name="og-modal">
+      <MicrokernelInspectorModal
+        v-if="showMicrokernelModal"
+        :is-super-admin="adminIsSuper"
+        :gateway-origin="gatewayOrigin"
+        @close="showMicrokernelModal = false"
         @copy="copyTextWithToast"
       />
     </Transition>

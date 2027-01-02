@@ -48,6 +48,128 @@ class PluginBlockError(Exception):
         self.plugin_name = plugin_name
 
 
+@dataclass(frozen=True)
+class PipelineStageSpec:
+    """Immutable microkernel pipeline stage contract (order locked across stages)."""
+
+    id: str
+    order: int
+    phase: str  # pre | post
+    title: str
+    short_title: str
+    description: str
+    priority_min: int
+    priority_max: int
+    color: str = "indigo"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "order": self.order,
+            "phase": self.phase,
+            "title": self.title,
+            "short_title": self.short_title,
+            "description": self.description,
+            "priority_min": self.priority_min,
+            "priority_max": self.priority_max,
+            "color": self.color,
+        }
+
+
+PIPELINE_STAGES: tuple[PipelineStageSpec, ...] = (
+    PipelineStageSpec(
+        id="auth_quota",
+        order=1,
+        phase="pre",
+        title="1. 鉴权与零信任配额",
+        short_title="鉴权与配额",
+        description="App Key 验签、IP 白名单、模型授权、并发槽预占、周期/部门/终端用户预算与消费异常熔断。",
+        priority_min=1,
+        priority_max=14,
+        color="indigo",
+    ),
+    PipelineStageSpec(
+        id="rate_guard",
+        order=2,
+        phase="pre",
+        title="2. 限流、安全护栏与脱敏",
+        short_title="限流与脱敏",
+        description="智能意图改模、Agent 死循环保护、Prompt 模板注入、RPM/TPM 限流、上下文裁剪、注入拦截与 PII 脱敏。",
+        priority_min=15,
+        priority_max=37,
+        color="cyan",
+    ),
+    PipelineStageSpec(
+        id="cache",
+        order=3,
+        phase="pre",
+        title="3. 精确与语义缓存",
+        short_title="缓存短路",
+        description="强制位于 PII 脱敏之后执行，支持精确命中与 Embedding 语义缓存 ¥0 短路返回。",
+        priority_min=38,
+        priority_max=47,
+        color="amber",
+    ),
+    PipelineStageSpec(
+        id="route_upstream",
+        order=4,
+        phase="pre",
+        title="4. 路由编排与容灾选路",
+        short_title="路由与熔断",
+        description="条件路由规则、合规地域过滤、灰度加权分流（Canary）、EWMA 延迟选路与主备 Key 熔断队列。",
+        priority_min=48,
+        priority_max=79,
+        color="emerald",
+    ),
+    PipelineStageSpec(
+        id="stream_filter",
+        order=5,
+        phase="post",
+        title="5. 流式输出护栏与还原",
+        short_title="输出护栏",
+        description="对模型输出执行跨分片敏感词/密钥实时打码阻断，并在洋葱内层完成 PII 占位符还原。",
+        priority_min=80,
+        priority_max=88,
+        color="rose",
+    ),
+    PipelineStageSpec(
+        id="billing_telemetry",
+        order=6,
+        phase="post",
+        title="6. 精准计费、审计与观测",
+        short_title="计费与审计",
+        description="多维/多模态精准计费落账、三层日志存储、Prometheus/OTel 指标、告警与异步质量抽检。",
+        priority_min=89,
+        priority_max=99,
+        color="violet",
+    ),
+)
+
+PIPELINE_STAGE_MAP: dict[str, PipelineStageSpec] = {s.id: s for s in PIPELINE_STAGES}
+
+
+def infer_plugin_stage(plugin: BasePlugin) -> str:
+    """Resolve a plugin's canonical microkernel stage id (explicit declaration or priority fallback)."""
+    explicit = str(getattr(plugin, "stage", "") or "").strip()
+    if explicit in PIPELINE_STAGE_MAP:
+        return explicit
+    phase = str(getattr(plugin, "phase", "pre") or "pre").strip().lower()
+    prio = int(getattr(plugin, "default_priority", 50))
+    if phase == "post":
+        return "billing_telemetry" if prio >= 89 else "stream_filter"
+    if prio <= 14:
+        return "auth_quota"
+    if prio <= 37:
+        return "rate_guard"
+    if prio <= 47:
+        return "cache"
+    return "route_upstream"
+
+
+def get_stage_spec(stage_id: str) -> PipelineStageSpec:
+    return PIPELINE_STAGE_MAP.get(stage_id) or PIPELINE_STAGE_MAP["route_upstream"]
+
+
 @dataclass
 class PluginTraceItem:
     plugin: str
@@ -56,9 +178,10 @@ class PluginTraceItem:
     status: str  # ok | warn | error | skipped
     detail: str
     duration_ms: float
+    stage: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "plugin": self.plugin,
             "priority": self.priority,
             "phase": self.phase,
@@ -66,6 +189,9 @@ class PluginTraceItem:
             "detail": self.detail,
             "duration_ms": round(self.duration_ms, 2),
         }
+        if self.stage:
+            d["stage"] = self.stage
+        return d
 
 
 @dataclass
@@ -156,6 +282,7 @@ class PluginContext:
         status: str,
         detail: str,
         duration_ms: float,
+        stage: str = "",
     ) -> None:
         self.plugin_trace.append(
             PluginTraceItem(
@@ -165,6 +292,7 @@ class PluginContext:
                 status=status,
                 detail=detail,
                 duration_ms=duration_ms,
+                stage=stage,
             )
         )
 
@@ -176,6 +304,8 @@ class BasePlugin(ABC):
     description: str = ""
     default_priority: int = 50
     phase: str = "pre"
+    stage: str = ""  # Optional explicit stage id from PIPELINE_STAGES; inferred if empty
+    kernel_invariant: bool = False  # True for microkernel-protected core plugins
     default_fail_mode: str = "open"
     default_enabled: bool = True
     hooks: list[str] = []
@@ -208,6 +338,8 @@ class ResolvedPlugin:
     enabled: bool
     config: dict[str, Any]
     overridden: bool = False
+    stage: str = ""
+    stage_order: int = 4
 
 
 class PluginManager:
@@ -309,6 +441,8 @@ class PluginManager:
             if name in key_ov:
                 enabled = key_ov[name]
                 overridden = True
+            stage_id = infer_plugin_stage(plugin)
+            stage_spec = get_stage_spec(stage_id)
             resolved.append(
                 ResolvedPlugin(
                     plugin=plugin,
@@ -317,10 +451,16 @@ class PluginManager:
                     enabled=enabled,
                     config=copy.deepcopy(cfg.get("config", plugin.default_config)),
                     overridden=overridden,
+                    stage=stage_spec.id,
+                    stage_order=stage_spec.order,
                 )
             )
-        resolved.sort(key=lambda item: (item.priority, item.plugin.name))
+        # Microkernel invariant: stage order is strictly locked (1..6); priority only orders within a stage.
+        resolved.sort(key=lambda item: (item.stage_order, item.priority, item.plugin.name))
         return resolved
+
+    def list_stages(self) -> list[dict[str, Any]]:
+        return [s.to_dict() for s in PIPELINE_STAGES]
 
     def resolve_active(self, key_value: str | None, phase: str | None = None) -> list[ResolvedPlugin]:
         items = [r for r in self.resolve_all(key_value) if r.enabled]
@@ -347,7 +487,7 @@ class PluginManager:
                 elapsed = (time.monotonic() - t0) * 1000
                 status = "warn" if detail and ("脱敏" in detail or "降级" in detail or "熔断" in detail) else "ok"
                 if detail:
-                    ctx.add_trace(item.plugin.name, item.priority, "pre", status, detail, elapsed)
+                    ctx.add_trace(item.plugin.name, item.priority, "pre", status, detail, elapsed, stage=item.stage)
                 if ctx.short_circuit_text is not None:
                     break
                 if ctx.api_key != resolved_key:
@@ -364,7 +504,7 @@ class PluginManager:
                 ctx.blocked_code = final_code
                 ctx.blocked_message = final_msg
                 ctx.add_tag("blocked")
-                ctx.add_trace(item.plugin.name, item.priority, "pre", "error", final_msg, elapsed)
+                ctx.add_trace(item.plugin.name, item.priority, "pre", "error", final_msg, elapsed, stage=item.stage)
                 if custom_code or custom_msg:
                     raise PluginBlockError(exc.status_code, final_code, final_msg, exc.plugin_name) from exc
                 raise
@@ -378,7 +518,7 @@ class PluginManager:
                     ctx.status_code = 500
                     ctx.blocked_code = final_code
                     ctx.blocked_message = final_msg
-                    ctx.add_trace(item.plugin.name, item.priority, "pre", "error", final_msg, elapsed)
+                    ctx.add_trace(item.plugin.name, item.priority, "pre", "error", final_msg, elapsed, stage=item.stage)
                     raise PluginBlockError(500, final_code, final_msg, item.plugin.name) from exc
                 ctx.add_trace(
                     item.plugin.name,
@@ -387,6 +527,7 @@ class PluginManager:
                     "warn",
                     f"Fail-Open 自动跳过异常: {exc}",
                     elapsed,
+                    stage=item.stage,
                 )
 
     def _resolve_for_ctx(self, ctx: PluginContext) -> list[ResolvedPlugin]:
@@ -488,7 +629,7 @@ class PluginManager:
                 detail = await item.plugin.after_response(ctx, item.config)
                 elapsed = (time.monotonic() - t0) * 1000
                 if detail:
-                    ctx.add_trace(item.plugin.name, item.priority, "post", "ok", detail, elapsed)
+                    ctx.add_trace(item.plugin.name, item.priority, "post", "ok", detail, elapsed, stage=item.stage)
             except PluginBlockError as exc:
                 elapsed = (time.monotonic() - t0) * 1000
                 final_code, final_msg = self._resolve_custom_error(item, exc.error_code, exc.message)
@@ -496,7 +637,7 @@ class PluginManager:
                 ctx.blocked_code = final_code
                 ctx.blocked_message = final_msg
                 ctx.add_tag("blocked")
-                ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"{final_code}: {final_msg}", elapsed)
+                ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"{final_code}: {final_msg}", elapsed, stage=item.stage)
                 if deferred_block is None:
                     deferred_block = PluginBlockError(exc.status_code, final_code, final_msg, item.plugin.name)
             except Exception as exc:
@@ -514,7 +655,7 @@ class PluginManager:
                     ctx.blocked_code = final_code
                     ctx.blocked_message = final_msg
                     ctx.add_tag("blocked")
-                    ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"Fail-Closed 阻断: {exc}", elapsed)
+                    ctx.add_trace(item.plugin.name, item.priority, "post", "error", f"Fail-Closed 阻断: {exc}", elapsed, stage=item.stage)
                     if deferred_block is None:
                         deferred_block = PluginBlockError(500, final_code, final_msg, item.plugin.name)
                 else:
@@ -525,6 +666,7 @@ class PluginManager:
                         "warn",
                         f"后置插件 Fail-Open 跳过: {exc}",
                         elapsed,
+                        stage=item.stage,
                     )
         if deferred_block is not None and not ctx.stream:
             raise deferred_block

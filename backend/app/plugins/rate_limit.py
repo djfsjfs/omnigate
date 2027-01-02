@@ -39,6 +39,7 @@ class RateLimitPlugin(BasePlugin):
     description = "基于滑动窗口对每个应用同时支持 RPM（每分钟请求数）与 TPM（每分钟 Token 数）双维度限流，0 表示该维度不限。"
     default_priority = 20
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request", "after_response", "on_error"]

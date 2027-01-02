@@ -139,6 +139,7 @@ class EndUserQuotaPlugin(BasePlugin):
     description = "基于请求头 X-OmniGate-User 对单个内部员工或终端客户实施日/月预算硬上限与独立 RPM 限流，防止单用户刷爆共享应用 Key 配额。"
     default_priority = 11
     phase = "pre"
+    stage = "auth_quota"
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request"]

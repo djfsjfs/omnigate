@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -15,6 +16,16 @@ _SECRET_PATTERNS = [
     re.compile(r"(?<![A-Za-z0-9_\-])glpat-[A-Za-z0-9_\-]{18,}(?![A-Za-z0-9_\-])"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z ]+ )?PRIVATE KEY-----|$)"),
 ]
+_SECRET_QUICK_HINT_RE = re.compile(r"sk-|AKIA|LTAI|AKID|ghp_|glpat-|PRIVATE KEY")
+
+
+@lru_cache(maxsize=64)
+def _compile_forbidden_words_re(words_key: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not words_key:
+        return None
+    # Sort longest-first so longer sensitive phrases match before shorter substrings
+    escaped = [re.escape(w) for w in sorted(words_key, key=len, reverse=True)]
+    return re.compile("|".join(escaped))
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END (?:[A-Z ]+ )?PRIVATE KEY-----")
 _TRAILING_SECRET_PREFIX_RE = re.compile(
@@ -31,6 +42,7 @@ class OutputGuardPlugin(BasePlugin):
     description = "对大模型返回内容（含非流式与 SSE 流式跨分片）进行实时合规审查，自动拦截/打码意外泄露的云厂商 AKSK、私钥、API 密钥或自定义敏感词，形成输入+输出双向安全闭环。"
     default_priority = 85
     phase = "post"
+    stage = "stream_filter"
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["on_stream_chunk", "after_response"]
@@ -86,7 +98,7 @@ class OutputGuardPlugin(BasePlugin):
         out = text
         hit_secret = False
         hit_word = False
-        if config.get("redact_secrets", True):
+        if config.get("redact_secrets", True) and _SECRET_QUICK_HINT_RE.search(out):
             for pat in _SECRET_PATTERNS:
                 new_out = pat.sub("[REDACTED_SECRET]", out)
                 if new_out != out:
@@ -95,13 +107,13 @@ class OutputGuardPlugin(BasePlugin):
 
         raw_words = config.get("forbidden_words") or []
         replacement = str(config.get("replacement") or "[内容已合规过滤]")
-        if isinstance(raw_words, list):
-            for w in raw_words:
-                word = str(w or "").strip()
-                if not word:
-                    continue
-                if word in out:
-                    out = out.replace(word, replacement)
+        if isinstance(raw_words, list) and raw_words:
+            clean_words = tuple(str(w or "").strip() for w in raw_words if str(w or "").strip())
+            words_re = _compile_forbidden_words_re(clean_words)
+            if words_re is not None:
+                new_out, n_subs = words_re.subn(lambda _m: replacement, out)
+                if n_subs > 0:
+                    out = new_out
                     hit_word = True
 
         if hit_secret or hit_word:

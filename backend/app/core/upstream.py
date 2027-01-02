@@ -80,10 +80,12 @@ def _extract_text(content: Any) -> str:
 
 
 def estimate_tokens(text: Any) -> int:
+    from app.core.tokenizer import estimate_tokens as _fast_estimate_tokens
+
     s = _extract_text(text)
     if not s:
         return 0
-    return max(1, len(s) // 2)
+    return _fast_estimate_tokens(s)
 
 
 def _extract_reasoning(obj: dict[str, Any] | None) -> str:

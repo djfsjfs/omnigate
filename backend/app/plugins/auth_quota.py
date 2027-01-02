@@ -141,6 +141,8 @@ class AuthQuotaPlugin(BasePlugin):
     description = "校验应用 App Key 合法性、启用状态以及剩余人民币预算，不通过直接 401/402/403 拦截。"
     default_priority = 10
     phase = "pre"
+    stage = "auth_quota"
+    kernel_invariant = True
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request", "after_response", "on_error"]

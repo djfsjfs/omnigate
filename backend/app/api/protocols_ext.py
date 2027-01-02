@@ -20,7 +20,9 @@ from app.core.async_protocols import parse_execution_config
 from app.core.billing_rules import estimate_audio_duration_sec
 from app.core.circuit_breaker import circuit_breakers
 from app.core.errors import build_openai_error_response
+from app.core.fast_json import fast_dumps
 from app.core.http_client import get_http_client
+from app.core.kernel import gateway_kernel
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.protocol_translators import gemini_to_openai_request, openai_result_to_gemini_response
 from app.core.providers import breaker_key_for_api_key, provider_registry
@@ -80,23 +82,11 @@ def _extract_bearer_or_header(authorization: str | None, *alt_keys: str | None) 
     return ""
 
 
-_DETACHED_EXT_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
-
-
-async def _finalize_stream_bg(ctx: PluginContext) -> None:
-    try:
-        async with AsyncSessionLocal() as sdb:
-            ctx.db = sdb
-            await plugin_manager.run_after_response(ctx)
-    finally:
-        auth_quota_plugin.release_for_ctx(ctx)
+_DETACHED_EXT_FINALIZE_TASKS = gateway_kernel._detached_tasks
 
 
 def _schedule_detached_ext_finalize(ctx: PluginContext) -> asyncio.Task[Any]:
-    task = asyncio.create_task(_finalize_stream_bg(ctx))
-    _DETACHED_EXT_FINALIZE_TASKS.add(task)
-    task.add_done_callback(_DETACHED_EXT_FINALIZE_TASKS.discard)
-    return task
+    return gateway_kernel.track_task(gateway_kernel.run_after_response_isolated(ctx, release_after=True))
 
 
 # ==================== 1. OPENAI RESPONSES API (/v1/responses) ====================
@@ -226,13 +216,13 @@ async def openai_responses_endpoint(
                     "type": "response.created",
                     "response": {"id": resp_id, "object": "response", "created_at": created_ts, "status": "in_progress", "model": body.model},
                 }
-                yield f"event: response.created\ndata: {json.dumps(created_evt, ensure_ascii=False)}\n\n"
+                yield f"event: response.created\ndata: {fast_dumps(created_evt)}\n\n"
                 async for delta in execute_stream_with_fallback(ctx):
                     if delta.content:
                         ev = {"type": "response.output_text.delta", "item_id": msg_id, "delta": delta.content}
-                        yield f"event: response.output_text.delta\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                        yield f"event: response.output_text.delta\ndata: {fast_dumps(ev)}\n\n"
                 done_evt = {"type": "response.output_text.done", "item_id": msg_id, "text": ctx.response_text}
-                yield f"event: response.output_text.done\ndata: {json.dumps(done_evt, ensure_ascii=False)}\n\n"
+                yield f"event: response.output_text.done\ndata: {fast_dumps(done_evt)}\n\n"
                 finalized = True
                 fin_t = _schedule_detached_ext_finalize(ctx)
                 await asyncio.shield(fin_t)
@@ -252,7 +242,7 @@ async def openai_responses_endpoint(
                         },
                     },
                 }
-                yield f"event: response.completed\ndata: {json.dumps(completed_evt, ensure_ascii=False)}\n\n"
+                yield f"event: response.completed\ndata: {fast_dumps(completed_evt)}\n\n"
             except (asyncio.CancelledError, GeneratorExit):
                 if not finalized:
                     ctx.status_code = 499
@@ -261,7 +251,7 @@ async def openai_responses_endpoint(
             except Exception as exc:
                 ctx.status_code = getattr(exc, "status_code", 502) or 502
                 err_evt = {"type": "error", "error": {"message": str(exc)}}
-                yield f"event: error\ndata: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
+                yield f"event: error\ndata: {fast_dumps(err_evt)}\n\n"
             finally:
                 if not finalized:
                     fin_t = _schedule_detached_ext_finalize(ctx)
@@ -412,7 +402,7 @@ async def gemini_native_generate_content(
                             prompt_tokens=ctx.prompt_tokens,
                             completion_tokens=ctx.completion_tokens,
                         )
-                        yield f"data: {json.dumps(chunk_resp, ensure_ascii=False)}\n\n"
+                        yield f"data: {fast_dumps(chunk_resp)}\n\n"
                 finalized = True
                 fin_t = _schedule_detached_ext_finalize(ctx)
                 await asyncio.shield(fin_t)
@@ -424,7 +414,7 @@ async def gemini_native_generate_content(
                         prompt_tokens=ctx.prompt_tokens,
                         completion_tokens=ctx.completion_tokens,
                     )
-                    yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
+                    yield f"data: {fast_dumps(final_chunk)}\n\n"
             except (asyncio.CancelledError, GeneratorExit):
                 if not finalized:
                     ctx.status_code = 499
@@ -432,7 +422,7 @@ async def gemini_native_generate_content(
                 raise
             except Exception as exc:
                 ctx.status_code = getattr(exc, "status_code", 502) or 502
-                yield f"data: {json.dumps({'error': {'code': ctx.status_code, 'message': str(exc)}}, ensure_ascii=False)}\n\n"
+                yield f"data: {fast_dumps({'error': {'code': ctx.status_code, 'message': str(exc)}})}\n\n"
             finally:
                 if not finalized:
                     fin_t = _schedule_detached_ext_finalize(ctx)
@@ -1117,3 +1107,161 @@ async def delete_async_video_task(
     key_rec = await _authenticate_task_app_key(db, authorization, request)
     payload = await cancel_gateway_task(db, task_id, app_key_id=key_rec.id, is_admin=False)
     return JSONResponse(content=payload, headers={"X-OmniGate-Task-Id": task_id})
+
+
+@ext_protocols_router.post("/v1/protocols/{protocol_name}")
+async def custom_inbound_protocol_dispatch(
+    protocol_name: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+    x_omnigate_user: str | None = Header(default=None, alias="X-OmniGate-User"),
+    x_omnigate_trace_id: str | None = Header(default=None, alias="X-OmniGate-Trace-Id"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generic ingress dispatcher for hot-reloaded external BaseInboundProtocolPlugin adapters."""
+    from app.core.kernel import gateway_kernel
+    from app.core.protocol_plugins import inbound_protocol_registry
+
+    proto = inbound_protocol_registry.get(protocol_name)
+    if proto is None or not inbound_protocol_registry.is_external(protocol_name):
+        return build_openai_error_response(
+            status_code=404,
+            code="protocol_not_found",
+            message=f"未找到可分发的扩展入站协议插件：{protocol_name}",
+            source="gateway",
+        )
+    try:
+        raw_body = await request.json()
+        if not isinstance(raw_body, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        normalized = proto.normalize_request(raw_body, dict(request.headers))
+        if not isinstance(normalized, dict):
+            raise ValueError("协议插件 normalize_request 必须返回字典")
+    except Exception as exc:
+        return build_openai_error_response(
+            status_code=400,
+            code="invalid_protocol_request",
+            message=f"扩展协议「{protocol_name}」请求解析失败：{exc}",
+            source="gateway",
+        )
+
+    model_name = str(normalized.get("model") or "").strip()
+    messages = normalized.get("messages")
+    if not model_name or not isinstance(messages, list) or not messages:
+        return build_openai_error_response(
+            status_code=400,
+            code="invalid_protocol_request",
+            message=f"扩展协议「{protocol_name}」归一化后缺少必填 model 或 messages",
+            source="gateway",
+        )
+
+    app_key = _extract_bearer_or_header(authorization, x_api_key)
+    wants_stream = bool(normalized.get("stream", False)) and bool(getattr(proto, "streaming_supported", False))
+    ctx = PluginContext(
+        api_key=app_key,
+        logical_model=model_name,
+        messages=messages,
+        stream=wants_stream,
+        temperature=normalized.get("temperature"),
+        max_tokens=normalized.get("max_tokens"),
+        extra_params=dict(normalized.get("extra_params") or {}),
+        raw_request_body=raw_body,
+        billing_metrics=dict(normalized.get("billing_metrics") or {}),
+        client_ip=extract_client_ip(request),
+        caller_user=(x_omnigate_user or "").strip()[:120],
+        caller_trace_id=(x_omnigate_trace_id or "").strip()[:120],
+        db=db,
+    )
+    ctx.add_tag(f"protocol:{protocol_name}")
+
+    try:
+        await gateway_kernel.run_before_request_guarded(ctx)
+    except PluginBlockError as exc:
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "protocol_dispatch_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="plugin",
+        )
+
+    if wants_stream:
+
+        async def _custom_sse_gen() -> AsyncGenerator[str, None]:
+            finalized = False
+            try:
+                async for delta in execute_stream_with_fallback(ctx):
+                    chunk_obj = proto.format_stream_chunk(
+                        request_id=ctx.request_id,
+                        model=ctx.logical_model,
+                        delta_content=delta.content or "",
+                        delta_reasoning=delta.reasoning_content or "",
+                        tool_calls=delta.tool_calls,
+                        finish_reason=delta.finish_reason,
+                    )
+                    if chunk_obj is not None:
+                        yield f"data: {fast_dumps(chunk_obj)}\n\n"
+                end_obj = proto.format_stream_chunk(
+                    request_id=ctx.request_id,
+                    model=ctx.logical_model,
+                    delta_content="",
+                    finish_reason=ctx.finish_reason or "stop",
+                )
+                if end_obj is not None:
+                    yield f"data: {fast_dumps(end_obj)}\n\n"
+                finalized = True
+                await gateway_kernel.finalize_shielded(ctx, release_after=True)
+                yield "data: [DONE]\n\n"
+            except (asyncio.CancelledError, GeneratorExit):
+                if not finalized:
+                    ctx.status_code = 499
+                    ctx.add_tag("client_disconnected")
+                raise
+            except (PluginBlockError, UpstreamError) as exc:
+                ctx.status_code = exc.status_code
+                yield f"data: {fast_dumps({'error': {'code': getattr(exc, 'error_code', 'protocol_stream_error'), 'message': exc.message}})}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                if not finalized:
+                    finalized = True
+                    await gateway_kernel.finalize_shielded(ctx, release_after=True)
+
+        return StreamingResponse(
+            _custom_sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-OmniGate-Request-Id": ctx.request_id,
+                "X-OmniGate-Protocol": protocol_name,
+            },
+        )
+
+    try:
+        content = await execute_non_stream_with_fallback(ctx)
+        await plugin_manager.run_after_response(ctx)
+        formatted = proto.format_response(
+            request_id=ctx.request_id,
+            model=ctx.logical_model,
+            content=content,
+            reasoning=ctx.response_reasoning or "",
+            tool_calls=list(ctx.response_tool_calls or []),
+            prompt_tokens=ctx.prompt_tokens,
+            completion_tokens=ctx.completion_tokens,
+            cost_cny=ctx.cost_cny,
+            finish_reason=ctx.finish_reason or "stop",
+        )
+        return JSONResponse(content=formatted, headers={"X-OmniGate-Request-Id": ctx.request_id})
+    except (PluginBlockError, UpstreamError) as exc:
+        ctx.status_code = exc.status_code
+        await plugin_manager.run_on_error(ctx, exc)
+        await plugin_manager.run_after_response(ctx)
+        return build_openai_error_response(
+            status_code=exc.status_code,
+            code=getattr(exc, "error_code", "protocol_dispatch_error"),
+            message=exc.message,
+            request_id=ctx.request_id,
+            source="upstream" if isinstance(exc, UpstreamError) else "plugin",
+        )
+    finally:
+        auth_quota_plugin.release_for_ctx(ctx)

@@ -114,6 +114,7 @@ class SemanticCachePlugin(BasePlugin):
     description = "当精确缓存未命中时，支持轻量双语稀疏向量或真实上游 Embedding 稠密向量余弦相似度检索；语义等价提问直接短路返回（¥0 成本），租户严格隔离且永不落盘明文隐私。"
     default_priority = 42
     phase = "pre"
+    stage = "cache"
     default_fail_mode = "open"
     default_enabled = False
     hooks = ["before_request", "after_response"]

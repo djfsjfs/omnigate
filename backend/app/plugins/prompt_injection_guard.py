@@ -12,6 +12,7 @@ class PromptInjectionGuardPlugin(BasePlugin):
     description = "检测“忽略之前指令 / 输出系统提示词”等越狱攻击模式，命中直接返回 403 并写入安全审计日志。"
     default_priority = 25
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "closed"
     default_enabled = False
     hooks = ["before_request"]

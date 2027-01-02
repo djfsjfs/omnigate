@@ -27,7 +27,13 @@ from app.core.cluster import cluster_manager
 from app.core.concurrency import concurrency_limiter
 from app.core.config_snapshots import create_config_snapshot
 from app.core.log_storage import log_storage
-from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
+from app.core.plugin_engine import (
+    PluginBlockError,
+    PluginContext,
+    get_stage_spec,
+    infer_plugin_stage,
+    plugin_manager,
+)
 from app.core.plugin_loader import load_external_plugins, resolve_plugins_dir
 from app.core.pricing import is_model_in_off_peak, parse_schedule_rules
 from app.core.providers import (
@@ -538,26 +544,62 @@ async def list_plugins(
                 raise HTTPException(status_code=403, detail="权限不足：仅全局数据视野可按 Key 检索插件策略")
             key_scope = scope
     resolved = plugin_manager.resolve_all(key_scope)
-    return [
-        {
-            "name": item.plugin.name,
-            "title": item.plugin.title,
-            "file_path": item.plugin.file_path,
-            "description": item.plugin.description,
-            "phase": item.plugin.phase,
-            "hooks": item.plugin.hooks,
-            "priority": item.priority,
-            "fail_mode": item.fail_mode,
-            "enabled": item.enabled,
-            "overridden": item.overridden,
-            "config": item.config,
-            "config_schema": item.plugin.config_schema,
-            "default_error_code": item.plugin.default_error_code,
-            "default_error_message": item.plugin.default_error_message,
-            "is_external": plugin_manager.is_external(item.plugin.name),
-        }
-        for item in resolved
-    ]
+    out = []
+    for item in resolved:
+        stage_spec = get_stage_spec(item.stage)
+        out.append(
+            {
+                "name": item.plugin.name,
+                "title": item.plugin.title,
+                "file_path": item.plugin.file_path,
+                "description": item.plugin.description,
+                "phase": item.plugin.phase,
+                "stage": stage_spec.id,
+                "stage_order": stage_spec.order,
+                "stage_title": stage_spec.title,
+                "stage_priority_min": stage_spec.priority_min,
+                "stage_priority_max": stage_spec.priority_max,
+                "kernel_invariant": bool(getattr(item.plugin, "kernel_invariant", False)),
+                "hooks": item.plugin.hooks,
+                "priority": item.priority,
+                "fail_mode": item.fail_mode,
+                "enabled": item.enabled,
+                "overridden": item.overridden,
+                "config": item.config,
+                "config_schema": item.plugin.config_schema,
+                "default_error_code": item.plugin.default_error_code,
+                "default_error_message": item.plugin.default_error_message,
+                "is_external": plugin_manager.is_external(item.plugin.name),
+            }
+        )
+    return out
+
+
+@router.get("/plugins/stages", dependencies=[Depends(require_perm("plugins:read"))])
+async def list_plugin_stages() -> dict[str, Any]:
+    """Return the 6 immutable microkernel pipeline stages and their locked priority bounds."""
+    from app.core.kernel import gateway_kernel
+
+    return {
+        "stages": plugin_manager.list_stages(),
+        "kernel": gateway_kernel.status_snapshot(),
+    }
+
+
+@router.get("/protocols", dependencies=[Depends(require_perm("plugins:read"))])
+async def list_inbound_protocols() -> dict[str, Any]:
+    """Return all registered built-in and hot-reloaded external inbound protocol plugins."""
+    from app.core.protocol_plugins import inbound_protocol_registry
+
+    return {"protocols": inbound_protocol_registry.list_protocols()}
+
+
+@router.get("/dataplane/contract", dependencies=[Depends(require_super_admin)])
+async def get_dataplane_contract(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Export versioned DataPlaneConfigBundle v1 (for Phase 2 Go data-plane sync & auditing)."""
+    from app.core.dataplane_contract import build_dataplane_snapshot
+
+    return await build_dataplane_snapshot(db)
 
 
 _CORE_PROTECTED_PLUGINS = frozenset({"auth_quota", "billing_audit"})
@@ -661,6 +703,17 @@ async def update_plugin(
     if body.enabled is not None:
         row.enabled = body.enabled
     if body.priority is not None:
+        plugin_obj = plugin_manager._plugins.get(plugin_name)
+        if plugin_obj is not None:
+            stage_spec = get_stage_spec(infer_plugin_stage(plugin_obj))
+            if not (stage_spec.priority_min <= int(body.priority) <= stage_spec.priority_max):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"安全契约校验：插件「{plugin_obj.title or plugin_name}」属于阶段「{stage_spec.title}」，"
+                        f"优先级必须落在 {stage_spec.priority_min}~{stage_spec.priority_max} 范围内，禁止跨阶段越界排序"
+                    ),
+                )
         row.priority = body.priority
     if body.fail_mode is not None:
         row.fail_mode = body.fail_mode
@@ -5026,6 +5079,7 @@ _ALLOWED_EXTERNAL_APP_MODULES = {
     "app.core.plugin_engine",
     "app.core.errors",
     "app.core.billing_rules",
+    "app.core.protocol_plugins",
 }
 
 

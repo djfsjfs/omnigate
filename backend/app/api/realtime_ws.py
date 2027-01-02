@@ -14,7 +14,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select, update
 
 from app.config import settings
+from app.core.fast_json import fast_dumps, fast_loads
 from app.core.finops_reports import deduct_department_budget
+from app.core.kernel import gateway_kernel
 from app.core.log_storage import log_storage
 from app.core.metrics import metrics_collector
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
@@ -29,7 +31,7 @@ from app.plugins.end_user_quota import deduct_end_user_quota
 logger = logging.getLogger("omnigate.realtime_ws")
 
 realtime_router = APIRouter(tags=["realtime-ws"])
-_DETACHED_WS_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
+_DETACHED_WS_FINALIZE_TASKS = gateway_kernel._detached_tasks
 
 _MOCK_AUDIO_CHUNK_B64 = base64.b64encode(b"\x00\x01" * 240).decode("ascii")  # 480 bytes (~10ms @ 24kHz PCM16)
 
@@ -252,7 +254,7 @@ class _RealtimeSessionMeter:
 
 async def _safe_ws_send_json(websocket: WebSocket, payload: dict[str, Any], timeout: float = 15.0) -> bool:
     try:
-        await asyncio.wait_for(websocket.send_text(json.dumps(payload, ensure_ascii=False)), timeout=timeout)
+        await asyncio.wait_for(websocket.send_text(fast_dumps(payload)), timeout=timeout)
         return True
     except Exception:
         return False
@@ -861,7 +863,7 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
                     continue
 
                 try:
-                    event = json.loads(raw_text or "{}")
+                    event = fast_loads(raw_text or "{}")
                 except json.JSONDecodeError:
                     await _safe_ws_send_json(
                         websocket,
@@ -916,7 +918,7 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
                             meter.total_messages_out += 1
                             continue
                         try:
-                            parsed = json.loads(raw_msg)
+                            parsed = fast_loads(raw_msg)
                         except json.JSONDecodeError:
                             parsed = None
                         if isinstance(parsed, dict):
@@ -987,10 +989,10 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
                     await asyncio.wait_for(upstream_ws.send(raw_bytes), timeout=15.0)
                 elif raw_text is not None:
                     try:
-                        parsed = json.loads(raw_text)
+                        parsed = fast_loads(raw_text)
                         if isinstance(parsed, dict) and parsed.get("type") == "input_audio_buffer.append":
                             meter.record_audio_in(str(parsed.get("audio") or ""))
-                    except json.JSONDecodeError:
+                    except ValueError:
                         pass
                     await asyncio.wait_for(upstream_ws.send(raw_text), timeout=15.0)
     except Exception as exc:
@@ -1045,9 +1047,7 @@ async def realtime_websocket_proxy(websocket: WebSocket) -> None:
             finally:
                 auth_quota_plugin.release_for_ctx(ctx)
 
-        fin_task = asyncio.create_task(_finalize_ws_session())
-        _DETACHED_WS_FINALIZE_TASKS.add(fin_task)
-        fin_task.add_done_callback(_DETACHED_WS_FINALIZE_TASKS.discard)
+        fin_task = gateway_kernel.track_task(_finalize_ws_session())
         try:
             await asyncio.shield(fin_task)
         except BaseException:

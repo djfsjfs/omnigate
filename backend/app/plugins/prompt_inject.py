@@ -16,6 +16,7 @@ class PromptInjectPlugin(BasePlugin):
     description = "自动匹配「Prompt 模板中心」中已启用的系统提示词模板（按 应用 > 模型 > 全局 优先级），支持变量渲染与前置/替换/追加注入，业务代码免发版热更新。"
     default_priority = 18
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["before_request"]

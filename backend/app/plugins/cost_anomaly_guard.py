@@ -15,6 +15,7 @@ class CostAnomalyGuardPlugin(BasePlugin):
     description = "实时监测单个应用在短时间窗口内的消费金额与请求速率突增（防止 Agent 死循环刷爆账单），触发阈值后自动紧急熔断并发送告警。"
     default_priority = 12
     phase = "pre"
+    stage = "auth_quota"
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["before_request", "after_response", "on_error"]

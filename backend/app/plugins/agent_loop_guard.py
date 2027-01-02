@@ -81,6 +81,7 @@ class AgentLoopGuardPlugin(BasePlugin):
     description = "基于 X-OmniGate-Trace-Id 追踪 Agent 多步执行链路，当单链路步数、累计费用或连续重复工具调用/提问超过阈值时立即熔断，防止 Agent 失控烧钱。"
     default_priority = 18
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request", "after_response", "on_error"]

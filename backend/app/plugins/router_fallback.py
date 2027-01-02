@@ -21,6 +21,7 @@ class RouterFallbackPlugin(BasePlugin):
     description = "严格按模型提前绑定的主 API Key 发起调用（不做 Key 负载均衡）；主 Key 失败/429/熔断且开启兜底时，按优先级顺次切换同供应商备 Key 兜底。"
     default_priority = 50
     phase = "pre"
+    stage = "route_upstream"
     default_fail_mode = "closed"
     default_enabled = True
     hooks = ["before_request", "on_error"]

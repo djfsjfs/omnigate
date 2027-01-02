@@ -12,6 +12,7 @@ class SmartRouterPlugin(BasePlugin):
     description = "当请求指定逻辑模型 auto-route 时，自动根据问题长度、多模态/工具调用及复杂关键词动态分流至快模型或旗舰模型，兼顾效果与成本。"
     default_priority = 15
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["before_request"]

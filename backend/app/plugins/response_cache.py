@@ -15,6 +15,7 @@ class ResponseCachePlugin(BasePlugin):
     description = "相同提问命中 TTL 缓存时直接短路返回，跳过上游模型调用（0 成本、极速响应）；缓存异常自动 Fail-Open 跳过。"
     default_priority = 40
     phase = "pre"
+    stage = "cache"
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["before_request", "after_response"]

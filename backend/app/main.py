@@ -193,10 +193,12 @@ async def lifespan(_app: FastAPI):
         from app.api.protocols import _DETACHED_FINALIZE_TASKS as _PROTO_FINALIZE_TASKS
         from app.api.protocols_ext import _DETACHED_EXT_FINALIZE_TASKS
         from app.api.proxy import _DETACHED_FINALIZE_TASKS as _PROXY_FINALIZE_TASKS
-        from app.api.realtime_ws import _DETACHED_WS_FINALIZE_TASKS
         from app.core.batch_runner import batch_runner
+        from app.core.kernel import gateway_kernel
         from app.plugins import rate_limit_plugin, response_cache_plugin
         from app.plugins.billing_audit import _SHADOW_TASKS as _BILLING_SHADOW_TASKS
+
+        await gateway_kernel.drain_detached_tasks(timeout_sec=5.0)
 
         for bid, btask in list(batch_runner._tasks.items()):
             batch_runner.mark_cancelled(bid)
@@ -205,11 +207,7 @@ async def lifespan(_app: FastAPI):
         pending_bg: list[asyncio.Task[object]] = [
             t
             for t in (
-                list(_PROXY_FINALIZE_TASKS)
-                + list(_PROTO_FINALIZE_TASKS)
-                + list(_DETACHED_EXT_FINALIZE_TASKS)
-                + list(_DETACHED_WS_FINALIZE_TASKS)
-                + list(_BILLING_SHADOW_TASKS)
+                list(_BILLING_SHADOW_TASKS)
                 + list(getattr(alert_dispatcher, "_bg_tasks", ()))
                 + list(getattr(otel_exporter, "_bg_tasks", ()))
                 + list(getattr(quality_judge, "_bg_tasks", ()))
@@ -375,12 +373,15 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    from app.core.kernel import gateway_kernel
+
     return {
         "status": "ok",
         "service": settings.omnigate_app_name,
         "storage_backend": get_storage_mode(),
         "log_storage": log_storage.get_modes(),
         "cluster": cluster_manager.get_status(),
+        "kernel": gateway_kernel.status_snapshot(),
     }
 
 

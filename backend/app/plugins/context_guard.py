@@ -18,6 +18,7 @@ class ContextGuardPlugin(BasePlugin):
     description = "发往上游前预估多轮对话 Token 规模：超限时可自动改道至更大上下文模型、智能裁剪早期历史（严格保持 tool_call/tool 成对完整），或直接 400 拦截。"
     default_priority = 22
     phase = "pre"
+    stage = "rate_guard"
     default_fail_mode = "closed"
     default_enabled = False
     hooks = ["before_request"]

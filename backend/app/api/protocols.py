@@ -20,7 +20,9 @@ from app.core.adaptive_router import adaptive_router
 from app.core.alerts import alert_dispatcher
 from app.core.circuit_breaker import circuit_breakers
 from app.core.errors import build_openai_error_response
+from app.core.fast_json import fast_dumps
 from app.core.http_client import get_http_client
+from app.core.kernel import gateway_kernel
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.providers import breaker_key_for_api_key, provider_registry
 from app.core.security import extract_client_ip, validate_upstream_base_url_async
@@ -35,7 +37,7 @@ from app.db.database import AsyncSessionLocal, get_db
 from app.plugins import auth_quota_plugin
 
 router = APIRouter(tags=["protocols"])
-_DETACHED_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
+_DETACHED_FINALIZE_TASKS = gateway_kernel._detached_tasks
 
 
 async def _run_stream_after_response(ctx: PluginContext, *, release_after: bool = False) -> None:
@@ -409,7 +411,7 @@ async def anthropic_messages(
     if req.stream:
         async def anthropic_sse() -> AsyncGenerator[str, None]:
             def _ev(name: str, payload: dict[str, Any]) -> str:
-                return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                return f"event: {name}\ndata: {fast_dumps(payload)}\n\n"
 
             est_prompt_toks = sum(estimate_tokens(m.get("content")) for m in ctx.messages) + 8
             message_started = False
@@ -645,13 +647,7 @@ async def anthropic_messages(
                 if not after_done:
                     after_done = True
                     released_via_task = True
-                    task = asyncio.create_task(_run_stream_after_response(ctx, release_after=True))
-                    _DETACHED_FINALIZE_TASKS.add(task)
-                    task.add_done_callback(_DETACHED_FINALIZE_TASKS.discard)
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        pass
+                    await gateway_kernel.finalize_shielded(ctx, release_after=True)
                 if not released_via_task:
                     auth_quota_plugin.release_for_ctx(ctx)
 

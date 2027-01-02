@@ -15,6 +15,8 @@ from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.core.errors import build_error_payload, build_openai_error_response
+from app.core.fast_json import fast_dumps
+from app.core.kernel import gateway_kernel
 from app.core.plugin_engine import PluginBlockError, PluginContext, plugin_manager
 from app.core.security import AuthPrincipal, extract_client_ip, hash_app_key, require_perm
 from app.core.providers import provider_registry
@@ -29,7 +31,7 @@ from app.plugins import auth_quota_plugin
 from app.schemas.api_schemas import ChatCompletionRequest, PlaygroundChatRequest
 
 router = APIRouter()
-_DETACHED_FINALIZE_TASKS: set[asyncio.Task[Any]] = set()
+_DETACHED_FINALIZE_TASKS = gateway_kernel._detached_tasks
 
 
 async def _run_stream_after_response(ctx: PluginContext, *, release_after: bool = False) -> None:
@@ -404,7 +406,7 @@ async def chat_completions(
                             }
                         ],
                     }
-                    yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+                    yield f"data: {fast_dumps(chunk_payload)}\n\n"
 
                 end_payload: dict[str, Any] = {
                     "id": ctx.request_id,
@@ -419,7 +421,7 @@ async def chat_completions(
                         "completion_tokens": ctx.completion_tokens,
                         "total_tokens": ctx.prompt_tokens + ctx.completion_tokens,
                     }
-                yield f"data: {json.dumps(end_payload, ensure_ascii=False)}\n\n"
+                yield f"data: {fast_dumps(end_payload)}\n\n"
                 # Persist billing & audit BEFORE sending [DONE] so clients closing immediately
                 # on [DONE] cannot cancel the DB commit.
                 await _finalize_once()
@@ -471,13 +473,7 @@ async def chat_completions(
                 if not after_done:
                     after_done = True
                     released_via_task = True
-                    task = asyncio.create_task(_run_stream_after_response(ctx, release_after=True))
-                    _DETACHED_FINALIZE_TASKS.add(task)
-                    task.add_done_callback(_DETACHED_FINALIZE_TASKS.discard)
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        pass
+                    await gateway_kernel.finalize_shielded(ctx, release_after=True)
                 if not released_via_task:
                     auth_quota_plugin.release_for_ctx(ctx)
 
@@ -909,7 +905,7 @@ async def playground_stream(
                             }
                         ],
                     }
-                    yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+                    yield f"data: {fast_dumps(chunk_payload)}\n\n"
 
                 end_payload = {
                     "id": ctx.request_id,
@@ -918,7 +914,7 @@ async def playground_stream(
                     "model": ctx.logical_model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": ctx.finish_reason or "stop"}],
                 }
-                yield f"data: {json.dumps(end_payload, ensure_ascii=False)}\n\n"
+                yield f"data: {fast_dumps(end_payload)}\n\n"
             except PluginBlockError as exc:
                 ctx.status_code = exc.status_code
                 err_state = {
@@ -1007,13 +1003,7 @@ async def playground_stream(
             if not after_done:
                 after_done = True
                 released_via_task = True
-                task = asyncio.create_task(_run_stream_after_response(ctx, release_after=True))
-                _DETACHED_FINALIZE_TASKS.add(task)
-                task.add_done_callback(_DETACHED_FINALIZE_TASKS.discard)
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    pass
+                await gateway_kernel.finalize_shielded(ctx, release_after=True)
             if not released_via_task:
                 auth_quota_plugin.release_for_ctx(ctx)
 

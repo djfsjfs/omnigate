@@ -46,6 +46,8 @@ class BillingAuditPlugin(BasePlugin):
     description = "结合输入/输出/缓存命中价、高低峰分时折扣与免费额度池精确核算费用，扣减预算并写入审计日志。"
     default_priority = 90
     phase = "post"
+    stage = "billing_telemetry"
+    kernel_invariant = True
     default_fail_mode = "open"
     default_enabled = True
     hooks = ["on_stream_chunk", "after_response"]
