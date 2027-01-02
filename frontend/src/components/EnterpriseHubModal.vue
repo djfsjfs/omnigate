@@ -248,6 +248,111 @@ const otelForm = ref<OtelConfigItem>({
 
 const pendingCount = computed(() => approvals.value.filter((a) => a.status === 'pending').length)
 
+// R2-UE-10: Live search & status filters for Routing Rules, Approvals, and Quality Eval
+const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
+const ruleSearchQuery = ref('')
+
+const ruleStatusCounts = computed(() => {
+  let enabled = 0
+  let disabled = 0
+  for (const r of routingRules.value) {
+    if (r.enabled) enabled++
+    else disabled++
+  }
+  return { all: routingRules.value.length, enabled, disabled }
+})
+
+const filteredRoutingRules = computed(() => {
+  const q = ruleSearchQuery.value.trim().toLowerCase()
+  return routingRules.value.filter((r) => {
+    if (ruleStatusFilter.value === 'enabled' && !r.enabled) return false
+    if (ruleStatusFilter.value === 'disabled' && r.enabled) return false
+    if (!q) return true
+    const appName = r.match_app_id ? props.apps.find((a) => a.id === r.match_app_id)?.name || '' : ''
+    return (
+      (r.name || '').toLowerCase().includes(q) ||
+      (r.match_model || '').toLowerCase().includes(q) ||
+      (r.match_department || '').toLowerCase().includes(q) ||
+      appName.toLowerCase().includes(q) ||
+      (r.target_models || []).some((m) => m.toLowerCase().includes(q))
+    )
+  })
+})
+
+const hasRoutingFilter = computed(() => ruleStatusFilter.value !== 'all' || ruleSearchQuery.value.trim().length > 0)
+function resetRoutingFilters() {
+  ruleStatusFilter.value = 'all'
+  ruleSearchQuery.value = ''
+}
+
+const approvalStatusFilter = ref<'pending' | 'approved' | 'rejected' | 'all'>('all')
+const approvalSearchQuery = ref('')
+
+const approvalStatusCounts = computed(() => {
+  let pending = 0
+  let approved = 0
+  let rejected = 0
+  for (const a of approvals.value) {
+    if (a.status === 'pending') pending++
+    else if (a.status === 'approved') approved++
+    else if (a.status === 'rejected') rejected++
+  }
+  return { pending, approved, rejected, all: approvals.value.length }
+})
+
+const filteredApprovals = computed(() => {
+  const q = approvalSearchQuery.value.trim().toLowerCase()
+  return approvals.value.filter((a) => {
+    if (approvalStatusFilter.value !== 'all' && a.status !== approvalStatusFilter.value) return false
+    if (!q) return true
+    return (
+      (a.app_name || '').toLowerCase().includes(q) ||
+      (a.applicant_username || '').toLowerCase().includes(q) ||
+      (a.reason || '').toLowerCase().includes(q) ||
+      (a.requested_models || []).some((m) => m.toLowerCase().includes(q)) ||
+      (a.reviewer_username || '').toLowerCase().includes(q) ||
+      (a.review_note || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+const hasApprovalFilter = computed(
+  () => approvalStatusFilter.value !== 'all' || approvalSearchQuery.value.trim().length > 0
+)
+function resetApprovalFilters() {
+  approvalStatusFilter.value = 'all'
+  approvalSearchQuery.value = ''
+}
+
+const qualityModelFilter = ref('all')
+const qualityLowScoreOnly = ref(false)
+
+const qualityAvailableModels = computed(() => {
+  const set = new Set<string>()
+  for (const m of qualityByModel.value) {
+    if (m.logical_model) set.add(m.logical_model)
+  }
+  for (const q of qualityItems.value) {
+    if (q.logical_model) set.add(q.logical_model)
+  }
+  return Array.from(set).sort()
+})
+
+const filteredQualityItems = computed(() => {
+  const threshold = Number(qualityConfig.value.min_score_alert ?? 3.0)
+  return qualityItems.value.filter((q) => {
+    if (qualityModelFilter.value !== 'all' && q.logical_model !== qualityModelFilter.value) return false
+    if (qualityLowScoreOnly.value && !(q.score < threshold)) return false
+    return true
+  })
+})
+
+const hasQualityFilter = computed(() => qualityModelFilter.value !== 'all' || qualityLowScoreOnly.value)
+function resetQualityFilters() {
+  qualityModelFilter.value = 'all'
+  qualityLowScoreOnly.value = false
+}
+
 let loadSeq = 0
 
 watch(
@@ -1221,13 +1326,6 @@ onMounted(() => {
           </div>
         </div>
         <div class="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            @click="toggleGuidesHidden"
-            class="og-btn-ghost px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer"
-          >
-            {{ guidesHidden ? '显示使用指引' : '收起使用指引' }}
-          </button>
           <button type="button" @click="requestClose" class="og-icon-btn" aria-label="关闭企业治理中心">✕</button>
         </div>
       </div>
@@ -1306,8 +1404,9 @@ onMounted(() => {
               <button
                 type="button"
                 @click="toggleGuidesHidden"
-                class="og-btn-ghost px-2 py-0.5 rounded-md border text-[11px] cursor-pointer"
-                title="显示或隐藏当前页面的操作指引"
+                :class="guidesHidden ? 'og-btn-ghost border' : 'og-badge-accent'"
+                class="px-2 py-0.5 rounded-md text-[11px] cursor-pointer"
+                :title="guidesHidden ? '显示当前页面的操作指引' : '收起当前页面的操作指引'"
               >
                 ? 指引
               </button>
@@ -1450,13 +1549,50 @@ onMounted(() => {
               </div>
             </form>
 
-            <div class="space-y-2">
-              <div class="font-semibold">已配置的路由规则 ({{ routingRules.length }})</div>
+            <div class="space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="font-semibold og-tabular">
+                  已配置的路由规则 ({{ hasRoutingFilter ? `${filteredRoutingRules.length} / ${routingRules.length}` : routingRules.length }})
+                </div>
+                <div v-if="routingRules.length" class="flex flex-wrap items-center gap-2">
+                  <div class="inline-flex items-center gap-1">
+                    <button
+                      v-for="st in [
+                        { id: 'all' as const, label: `全部 (${ruleStatusCounts.all})` },
+                        { id: 'enabled' as const, label: `启用 (${ruleStatusCounts.enabled})` },
+                        { id: 'disabled' as const, label: `停用 (${ruleStatusCounts.disabled})` },
+                      ]"
+                      :key="st.id"
+                      type="button"
+                      @click="ruleStatusFilter = st.id"
+                      :class="ruleStatusFilter === st.id ? 'og-seg-active' : 'og-btn-ghost'"
+                      class="px-2 py-0.5 rounded-md border text-[11px] cursor-pointer og-tabular"
+                    >
+                      {{ st.label }}
+                    </button>
+                  </div>
+                  <div class="og-search-box w-52">
+                    <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                    <input
+                      v-model="ruleSearchQuery"
+                      placeholder="搜索规则名 / 模型 / 部门..."
+                      class="og-input w-full border rounded-lg py-1 text-[11px]"
+                    />
+                    <button v-if="ruleSearchQuery" type="button" aria-label="清空搜索" @click="ruleSearchQuery = ''" class="og-search-clear">✕</button>
+                  </div>
+                </div>
+              </div>
               <div v-if="!routingRules.length" class="og-surface border rounded-xl p-5 text-center og-muted">
                 暂无自定义规则。点击上方「填入示例」再点「添加规则」即可体验。
               </div>
+              <div v-else-if="!filteredRoutingRules.length" class="og-surface border rounded-xl p-5 text-center og-muted space-y-2">
+                <div>当前筛选条件下暂无匹配的路由规则</div>
+                <button type="button" @click="resetRoutingFilters" class="og-btn-ghost border px-3 py-1 rounded-lg text-[11px] cursor-pointer">
+                  重置筛选
+                </button>
+              </div>
               <div
-                v-for="r in routingRules"
+                v-for="r in filteredRoutingRules"
                 :key="r.id"
                 :class="editingRuleId === r.id ? 'og-card-selected' : ''"
                 class="og-card border rounded-xl px-4 py-3 flex items-center justify-between gap-3"
@@ -1588,7 +1724,7 @@ onMounted(() => {
                       周期：{{ BUDGET_PERIOD_LABELS[d.budget_period] || d.budget_period }} · 报表：{{ REPORT_SCHEDULE_LABELS[d.report_schedule] || d.report_schedule }} · 负责人：{{ d.owner_email || '未填' }}
                     </div>
                   </div>
-                  <span :class="d.usage_pct >= 90 ? 'og-badge-danger' : d.usage_pct >= 70 ? 'og-badge-warn' : 'og-badge-success'" class="px-2 py-0.5 rounded font-mono">
+                  <span :class="d.usage_pct >= 90 ? 'og-badge-danger' : d.usage_pct >= 70 ? 'og-badge-warn' : 'og-badge-success'" class="px-2 py-0.5 rounded font-mono og-tabular shrink-0">
                     {{ d.usage_pct }}%
                   </span>
                 </div>
@@ -1599,13 +1735,25 @@ onMounted(() => {
                     :style="{ width: `${Math.min(100, d.usage_pct)}%` }"
                   />
                 </div>
-                <div class="grid grid-cols-3 gap-2 text-[11px] og-surface rounded-lg p-2">
-                  <div><div class="og-muted">已用 / 总额</div><div class="font-mono font-semibold">¥{{ d.used_cny.toFixed(4) }} / ¥{{ d.budget_cny }}</div></div>
-                  <div><div class="og-muted">近7天日均</div><div class="font-mono">¥{{ d.daily_burn_cny.toFixed(4) }}/天</div></div>
-                  <div><div class="og-muted">预计可用</div><div class="font-mono">{{ d.projected_days_left !== null ? `${d.projected_days_left} 天` : '充足' }}</div></div>
+                <div class="grid grid-cols-3 gap-2 text-[11px] og-surface rounded-lg p-2 og-tabular">
+                  <div class="min-w-0">
+                    <div class="og-muted">已用 / 总额</div>
+                    <div class="font-mono font-semibold leading-tight mt-0.5" :title="`精确已用：¥${d.used_cny.toFixed(4)}`">
+                      ¥{{ d.used_cny.toFixed(2) }}
+                    </div>
+                    <div class="font-mono og-muted text-[10px] leading-tight">/ ¥{{ d.budget_cny }}</div>
+                  </div>
+                  <div class="min-w-0">
+                    <div class="og-muted">近7天日均</div>
+                    <div class="font-mono mt-0.5">¥{{ d.daily_burn_cny.toFixed(4) }}/天</div>
+                  </div>
+                  <div class="min-w-0">
+                    <div class="og-muted">预计可用</div>
+                    <div class="font-mono mt-0.5">{{ d.projected_days_left !== null ? `${d.projected_days_left} 天` : '充足' }}</div>
+                  </div>
                 </div>
                 <div v-if="canManageApps" class="flex items-center justify-between pt-1">
-                  <span class="og-muted text-[10px]">近7天 {{ d.window_requests }} 次 · {{ d.window_tokens.toLocaleString() }} tokens</span>
+                  <span class="og-muted text-[10px] og-tabular">近7天 {{ d.window_requests }} 次 · {{ d.window_tokens.toLocaleString() }} tokens</span>
                   <div class="flex items-center gap-1.5">
                     <button type="button" :disabled="actionBusy !== null" @click="startEditDeptBudget(d)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
                     <button type="button" :disabled="actionBusy !== null" @click="sendDeptReport(d)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">
@@ -1677,9 +1825,11 @@ onMounted(() => {
               </div>
             </form>
 
-            <div class="space-y-2">
+            <div class="space-y-2.5">
               <div class="flex items-center justify-between gap-2 flex-wrap">
-                <div class="font-semibold">工单列表 ({{ approvals.length }})</div>
+                <div class="font-semibold og-tabular">
+                  工单列表 ({{ hasApprovalFilter ? `${filteredApprovals.length} / ${approvals.length}` : approvals.length }})
+                </div>
                 <span :class="canReviewApprovals ? 'og-badge-success' : 'og-surface border og-muted'" class="px-2 py-0.5 rounded text-[11px]">
                   {{
                     canReviewApprovals
@@ -1690,8 +1840,42 @@ onMounted(() => {
                   }}
                 </span>
               </div>
+              <div v-if="approvals.length" class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    v-for="tab in [
+                      { id: 'pending' as const, label: `待审批 (${approvalStatusCounts.pending})` },
+                      { id: 'approved' as const, label: `已通过 (${approvalStatusCounts.approved})` },
+                      { id: 'rejected' as const, label: `已驳回 (${approvalStatusCounts.rejected})` },
+                      { id: 'all' as const, label: `全部 (${approvalStatusCounts.all})` },
+                    ]"
+                    :key="tab.id"
+                    type="button"
+                    @click="approvalStatusFilter = tab.id"
+                    :class="approvalStatusFilter === tab.id ? 'og-seg-active' : 'og-btn-ghost'"
+                    class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer og-tabular"
+                  >
+                    {{ tab.label }}
+                  </button>
+                </div>
+                <div class="og-search-box w-full sm:w-64">
+                  <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                  <input
+                    v-model="approvalSearchQuery"
+                    placeholder="搜索应用 / 申请人 / 理由 / 模型..."
+                    class="og-input w-full border rounded-lg py-1 text-[11px]"
+                  />
+                  <button v-if="approvalSearchQuery" type="button" aria-label="清空搜索" @click="approvalSearchQuery = ''" class="og-search-clear">✕</button>
+                </div>
+              </div>
               <div v-if="!approvals.length" class="og-surface border rounded-xl p-6 text-center og-muted">暂无申请工单。</div>
-              <div v-for="a in approvals" :key="a.id" class="og-card border rounded-xl px-4 py-3 space-y-2">
+              <div v-else-if="!filteredApprovals.length" class="og-surface border rounded-xl p-6 text-center og-muted space-y-2">
+                <div>当前筛选条件下暂无匹配的申请工单</div>
+                <button type="button" @click="resetApprovalFilters" class="og-btn-ghost border px-3 py-1 rounded-lg text-[11px] cursor-pointer">
+                  重置筛选
+                </button>
+              </div>
+              <div v-for="a in filteredApprovals" :key="a.id" class="og-card border rounded-xl px-4 py-3 space-y-2">
                 <div class="flex items-center justify-between gap-3 flex-wrap">
                   <div class="space-y-1 min-w-0">
                     <div class="flex items-center gap-2 flex-wrap">
@@ -1819,10 +2003,34 @@ onMounted(() => {
               </div>
             </div>
 
-            <div class="space-y-2">
-              <div class="font-semibold">最近质检记录 ({{ qualityItems.length }})</div>
+            <div class="space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="font-semibold og-tabular">
+                  最近质检记录 ({{ hasQualityFilter ? `${filteredQualityItems.length} / ${qualityItems.length}` : qualityItems.length }})
+                </div>
+                <div v-if="qualityItems.length" class="flex flex-wrap items-center gap-2.5">
+                  <select
+                    v-model="qualityModelFilter"
+                    aria-label="按模型筛选质检记录"
+                    class="og-input border rounded-lg px-2.5 py-1 text-[11px] font-mono cursor-pointer"
+                  >
+                    <option value="all">全部模型</option>
+                    <option v-for="mName in qualityAvailableModels" :key="mName" :value="mName">{{ mName }}</option>
+                  </select>
+                  <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-[11px]">
+                    <input v-model="qualityLowScoreOnly" type="checkbox" />
+                    <span>仅看低分预警 (&lt; {{ qualityConfig.min_score_alert }} 分)</span>
+                  </label>
+                </div>
+              </div>
               <div v-if="!qualityItems.length" class="og-surface border rounded-xl p-5 text-center og-muted">暂无抽检记录，可点上方「立即评估并记录」试跑一条。</div>
-              <div v-for="q in qualityItems" :key="q.id" class="og-card border rounded-xl px-4 py-2.5 space-y-2">
+              <div v-else-if="!filteredQualityItems.length" class="og-surface border rounded-xl p-5 text-center og-muted space-y-2">
+                <div>当前筛选条件下暂无符合条件的质检记录</div>
+                <button type="button" @click="resetQualityFilters" class="og-btn-ghost border px-3 py-1 rounded-lg text-[11px] cursor-pointer">
+                  重置筛选
+                </button>
+              </div>
+              <div v-for="q in filteredQualityItems" :key="q.id" class="og-card border rounded-xl px-4 py-2.5 space-y-2">
                 <div class="flex items-center justify-between gap-3">
                   <div class="min-w-0 space-y-0.5 flex-1">
                     <div class="flex items-center gap-2 flex-wrap">
@@ -1933,17 +2141,63 @@ onMounted(() => {
                     </div>
                     <div class="og-muted text-[11px] font-mono mt-0.5 break-all">上游：{{ s.upstream_url }} · 协议：{{ s.transport || 'streamable_http' }} · 白名单：{{ s.allowed_tools.join(', ') }}</div>
                   </div>
-                  <div class="flex items-center gap-1.5 flex-wrap">
-                    <button @click="$emit('copy', `${gatewayOrigin}${s.endpoint_path}`, 'MCP 网关入口')" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
-                      复制入口
+                  <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+                    <button
+                      v-if="canManagePlugins"
+                      type="button"
+                      :disabled="actionBusy !== null"
+                      @click="probeMcp(s)"
+                      class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {{ actionBusy === `probeMcp:${s.id}` ? '探测中...' : '探测工具' }}
                     </button>
-                    <button type="button" @click="copyMcpClientJson(s)" class="og-badge-info px-2.5 py-1 rounded-lg cursor-pointer" title="复制 Cursor / Claude Desktop 标准 mcpServers JSON 配置">
+                    <button
+                      type="button"
+                      @click="copyMcpClientJson(s)"
+                      class="og-badge-info px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+                      title="复制 Cursor / Claude Desktop 标准 mcpServers JSON 配置"
+                    >
                       复制接入 JSON
                     </button>
-                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="startEditMcp(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">编辑</button>
-                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="toggleMcpEnabled(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer disabled:opacity-50">{{ s.enabled ? '停用' : '启用' }}</button>
-                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="probeMcp(s)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">探测工具</button>
-                    <button v-if="canManagePlugins" :disabled="actionBusy !== null" @click="removeMcp(s.id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">删除</button>
+                  </div>
+                </div>
+                <div class="flex items-center justify-between gap-2 flex-wrap pt-1.5 border-t og-border text-[11px]">
+                  <div class="flex items-center gap-1 flex-wrap">
+                    <button
+                      type="button"
+                      @click="$emit('copy', `${gatewayOrigin}${s.endpoint_path}`, 'MCP 网关入口')"
+                      class="og-action-link og-muted"
+                    >
+                      复制入口
+                    </button>
+                    <template v-if="canManagePlugins">
+                      <button
+                        type="button"
+                        :disabled="actionBusy !== null"
+                        @click="startEditMcp(s)"
+                        class="og-action-link disabled:opacity-50"
+                        style="color: var(--og-accent-text)"
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="actionBusy !== null"
+                        @click="toggleMcpEnabled(s)"
+                        class="og-action-link og-muted disabled:opacity-50"
+                      >
+                        {{ s.enabled ? '停用' : '启用' }}
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="actionBusy !== null"
+                        @click="removeMcp(s.id)"
+                        class="og-action-link disabled:opacity-50"
+                        style="color: var(--og-danger-text)"
+                      >
+                        删除
+                      </button>
+                    </template>
                   </div>
                 </div>
                 <!-- Interactive Clickable Whitelist Tool Chips (UE-09) -->

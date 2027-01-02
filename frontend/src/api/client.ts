@@ -1392,14 +1392,18 @@ export const api = {
   deleteKey: (id: number) => req<{ ok: boolean; id: number; name: string }>(`/api/keys/${id}`, { method: 'DELETE' }),
   resetKeyBudget: (id: number) => req<VirtualKeyItem>(`/api/keys/${id}/reset-budget`, { method: 'POST' }),
 
-  getLogs: (tag = 'all', task_phase?: string) => {
+  getLogs: (tag = 'all', task_phase?: string, status_code?: number | null) => {
     const qs = new URLSearchParams({ tag })
     if (task_phase && task_phase !== 'all') qs.set('task_phase', task_phase)
+    if (typeof status_code === 'number' && status_code >= 100) {
+      qs.set('status_code', String(Math.trunc(status_code)))
+    }
     return req<AuditLogItem[]>(`/api/logs?${qs.toString()}`)
   },
   getLogsPaginated: (params: {
     tag?: string
     status?: string
+    status_code?: number | null
     q?: string
     model?: string
     plugin?: string
@@ -1411,6 +1415,9 @@ export const api = {
     const qs = new URLSearchParams({ paginated: 'true' })
     if (params.tag && params.tag !== 'all') qs.set('tag', params.tag)
     if (params.status && params.status !== 'all') qs.set('status', params.status)
+    if (typeof params?.status_code === 'number' && params.status_code >= 100) {
+      qs.set('status_code', String(Math.trunc(params.status_code)))
+    }
     if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     if (params.model && params.model.trim()) qs.set('model', params.model.trim())
     if (params.plugin && params.plugin.trim()) qs.set('plugin', params.plugin.trim())
@@ -1434,7 +1441,8 @@ export const api = {
   updateAlert: (id: number, body: Record<string, unknown>) =>
     req<AlertWebhookItem>(`/api/alerts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteAlert: (id: number) => req(`/api/alerts/${id}`, { method: 'DELETE' }),
-  testAlert: (id: number) => req<{ ok: boolean; detail: string }>(`/api/alerts/${id}/test`, { method: 'POST' }),
+  testAlert: (id: number) =>
+    req<{ ok: boolean; detail: string; latency_ms?: number }>(`/api/alerts/${id}/test`, { method: 'POST' }),
 
   getPrompts: () => req<PromptTemplateItem[]>('/api/prompts'),
   createPrompt: (body: Record<string, unknown>) =>

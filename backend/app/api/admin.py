@@ -2630,6 +2630,7 @@ async def _visible_key_filters(db: AsyncSession, principal: AuthPrincipal) -> se
 async def list_logs(
     tag: str = Query(default="all"),
     status: str = Query(default="all"),  # all | ok | error
+    status_code: int | None = Query(default=None, ge=100, le=599),
     task_phase: str = Query(default="all"),  # all | async | sync
     q: str = Query(default=""),
     model: str = Query(default=""),
@@ -2651,7 +2652,9 @@ async def list_logs(
     if tag and tag != "all":
         escaped_tag = tag.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         filters.append(("," + func.coalesce(AuditLog.tags, "") + ",").like(f"%,{escaped_tag},%", escape="\\"))
-    if status == "ok":
+    if status_code is not None:
+        filters.append(AuditLog.status_code == status_code)
+    elif status == "ok":
         filters.append(AuditLog.status_code.between(200, 299))
     elif status == "error":
         filters.append(~AuditLog.status_code.between(200, 299))
@@ -3315,6 +3318,7 @@ async def test_alert(
     a = await db.get(AlertWebhook, alert_id)
     if a is None:
         raise HTTPException(status_code=404, detail="告警通道不存在")
+    t0 = time.monotonic()
     ok, detail = await alert_dispatcher.send_single(
         a,
         event="test_ping",
@@ -3322,7 +3326,8 @@ async def test_alert(
         title="OmniGate 告警连通性测试",
         detail=f"来自告警通道「{a.name}」的测试通知，收到即表示配置正常。",
     )
-    return {"ok": ok, "detail": detail}
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    return {"ok": ok, "detail": detail, "latency_ms": latency_ms}
 
 
 # ==================== PROMPT HUB TEMPLATES ====================

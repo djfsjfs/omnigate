@@ -4,12 +4,28 @@ import { api, type ErrorCatalogEntry } from '../api/client'
 
 const props = defineProps<{
   gatewayOrigin?: string
+  canReadLogs?: boolean
+  canReadPlugins?: boolean
+  knownPlugins?: string[]
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'copy', text: string, label: string): void
+  (e: 'open-plugin', pluginName: string): void
+  (e: 'open-logs', payload: { statusCode: number; plugin?: string }): void
 }>()
+
+function statusBadgeClass(status: number): string {
+  if (status >= 500) return 'og-badge-danger'
+  if (status === 429) return 'og-badge-warn'
+  if (status === 401 || status === 402 || status === 403) return 'og-badge-accent'
+  return 'og-surface border'
+}
+
+function isKnownPlugin(pluginName: string): boolean {
+  return Boolean(props.canReadPlugins && pluginName && props.knownPlugins?.includes(pluginName))
+}
 
 const loading = ref(true)
 const items = ref<ErrorCatalogEntry[]>([])
@@ -152,20 +168,25 @@ onMounted(async () => {
                 <th class="px-3 py-2 font-medium">来源插件</th>
                 <th class="px-3 py-2 font-medium">可重试</th>
                 <th class="px-3 py-2 font-medium">说明与处理建议</th>
+                <th v-if="canReadLogs" class="px-3 py-2 font-medium text-right">快捷诊断</th>
               </tr>
             </thead>
             <tbody class="divide-y og-border">
               <tr v-if="loading">
-                <td colspan="5" class="px-4 py-6 text-center og-muted">加载中...</td>
+                <td :colspan="canReadLogs ? 6 : 5" class="px-4 py-6 text-center og-muted">加载中...</td>
               </tr>
               <tr v-else-if="loadError">
-                <td colspan="5" class="px-4 py-6 text-center" style="color: var(--og-danger-text)">{{ loadError }}</td>
+                <td :colspan="canReadLogs ? 6 : 5" class="px-4 py-6 text-center" style="color: var(--og-danger-text)">{{ loadError }}</td>
               </tr>
               <tr v-else-if="!filteredItems.length">
-                <td colspan="5" class="px-4 py-6 text-center og-muted">无匹配的错误码条目</td>
+                <td :colspan="canReadLogs ? 6 : 5" class="px-4 py-6 text-center og-muted">无匹配的错误码条目</td>
               </tr>
               <tr v-for="it in filteredItems" :key="`${it.plugin}-${it.code}-${it.customized}`" class="og-row-hover">
-                <td class="px-3 py-2.5 font-mono font-semibold">{{ it.http_status }}</td>
+                <td class="px-3 py-2.5">
+                  <span :class="statusBadgeClass(it.http_status)" class="px-1.5 py-0.5 rounded font-mono font-semibold og-tabular">
+                    {{ it.http_status }}
+                  </span>
+                </td>
                 <td class="px-3 py-2.5 font-mono">
                   <div class="inline-flex items-center gap-1.5">
                     <button
@@ -180,7 +201,20 @@ onMounted(async () => {
                     <span v-if="it.customized" class="og-badge-warn px-1.5 py-0.5 rounded text-[10px]">自定义</span>
                   </div>
                 </td>
-                <td class="px-3 py-2.5 font-mono og-muted">{{ it.plugin }}</td>
+                <td class="px-3 py-2.5 font-mono">
+                  <button
+                    v-if="isKnownPlugin(it.plugin)"
+                    type="button"
+                    @click="$emit('open-plugin', it.plugin)"
+                    class="og-action-link font-mono text-left"
+                    style="color: var(--og-accent-text)"
+                    :title="`打开插件 ${it.plugin} 策略配置`"
+                  >
+                    <span>{{ it.plugin }}</span>
+                    <span class="text-[10px] opacity-80">配置策略 ↗</span>
+                  </button>
+                  <span v-else class="og-muted">{{ it.plugin }}</span>
+                </td>
                 <td class="px-3 py-2.5">
                   <span :class="it.retryable ? 'og-badge-success' : 'og-surface og-muted border'" class="px-1.5 py-0.5 rounded">
                     {{ it.retryable ? '可重试' : '勿重试' }}
@@ -190,6 +224,16 @@ onMounted(async () => {
                   <div class="font-medium">{{ it.message }}</div>
                   <div class="og-muted text-[11px] mt-0.5">{{ it.suggestion }}</div>
                 </td>
+                <td v-if="canReadLogs" class="px-3 py-2.5 text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    @click="$emit('open-logs', { statusCode: it.http_status, plugin: it.plugin })"
+                    class="og-action-link text-[11px]"
+                    style="color: var(--og-accent-text)"
+                  >
+                    查此类日志
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -197,8 +241,8 @@ onMounted(async () => {
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-          <div class="og-surface border rounded-xl p-3 space-y-2">
-            <div class="flex items-center justify-between">
+          <div class="og-code-frame flex flex-col">
+            <div class="og-code-frame-bar">
               <span class="font-semibold">统一异常 JSON 响应结构</span>
               <button
                 v-if="!loading && !loadError && Object.keys(schemaSample).length"
@@ -210,13 +254,13 @@ onMounted(async () => {
                 {{ copiedKey === 'schema' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
-            <div v-if="loading" class="og-skeleton h-28 rounded-lg" />
-            <div v-else-if="loadError" class="og-badge-danger px-3 py-2 rounded-lg">{{ loadError }}</div>
-            <pre v-else-if="Object.keys(schemaSample).length" class="og-code border rounded-lg p-2.5 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ JSON.stringify(schemaSample, null, 2) }}</pre>
-            <div v-else class="og-muted py-4 text-center">暂无异常结构示例</div>
+            <div v-if="loading" class="p-3"><div class="og-skeleton h-28 rounded-lg" /></div>
+            <div v-else-if="loadError" class="p-3"><div class="og-badge-danger px-3 py-2 rounded-lg">{{ loadError }}</div></div>
+            <pre v-else-if="Object.keys(schemaSample).length" class="p-3 font-mono text-[11px] overflow-x-auto max-h-52 overflow-y-auto leading-relaxed" style="color: var(--og-code-text)">{{ JSON.stringify(schemaSample, null, 2) }}</pre>
+            <div v-else class="og-muted py-6 text-center">暂无异常结构示例</div>
           </div>
-          <div class="og-surface border rounded-xl p-3 space-y-2">
-            <div class="flex items-center justify-between">
+          <div class="og-code-frame flex flex-col">
+            <div class="og-code-frame-bar">
               <span class="font-semibold">Python Agent 自动退避重试模板</span>
               <button
                 type="button"
@@ -227,7 +271,7 @@ onMounted(async () => {
                 {{ copiedKey === 'retry' ? '✓ 已复制' : '复制代码' }}
               </button>
             </div>
-            <pre class="og-code border rounded-lg p-2.5 font-mono text-[11px] overflow-x-auto leading-relaxed">{{ retrySnippet }}</pre>
+            <pre class="p-3 font-mono text-[11px] overflow-x-auto max-h-52 overflow-y-auto leading-relaxed" style="color: var(--og-code-text)">{{ retrySnippet }}</pre>
           </div>
         </div>
       </div>

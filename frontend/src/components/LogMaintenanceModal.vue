@@ -534,9 +534,9 @@ onUnmounted(() => {
                 配置引擎 →
               </button>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto_1fr] gap-2 items-stretch">
               <!-- L1 Relational -->
-              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col min-w-0">
                 <div class="h-0.5 w-full" style="background-color: var(--og-accent)" />
                 <div class="p-2.5 space-y-1.5 flex-1">
                   <div class="flex items-center justify-between gap-1">
@@ -549,8 +549,15 @@ onUnmounted(() => {
                   </div>
                 </div>
               </div>
+              <!-- Arrow L1 -> L2 -->
+              <div class="hidden sm:flex items-center justify-center og-muted opacity-60 px-0.5" aria-hidden="true">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 12h14" />
+                  <path d="m13 5 7 7-7 7" />
+                </svg>
+              </div>
               <!-- L2 Document -->
-              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col min-w-0">
                 <div class="h-0.5 w-full" style="background-color: var(--og-info-text)" />
                 <div class="p-2.5 space-y-1.5 flex-1">
                   <div class="flex items-center justify-between gap-1">
@@ -569,8 +576,8 @@ onUnmounted(() => {
                     </span>
                   </div>
                   <div
-                    class="text-[10px] truncate"
-                    :class="info.log_storage.document.ok ? 'og-muted' : ''"
+                    class="text-[10px]"
+                    :class="info.log_storage.document.ok ? 'og-muted truncate' : 'break-all line-clamp-3 leading-snug'"
                     :style="!info.log_storage.document.ok ? 'color: var(--og-danger-text)' : ''"
                     :title="info.log_storage.document.detail"
                   >
@@ -578,8 +585,15 @@ onUnmounted(() => {
                   </div>
                 </div>
               </div>
+              <!-- Arrow L2 -> L3 -->
+              <div class="hidden sm:flex items-center justify-center og-muted opacity-60 px-0.5" aria-hidden="true">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 12h14" />
+                  <path d="m13 5 7 7-7 7" />
+                </svg>
+              </div>
               <!-- L3 Object -->
-              <div class="og-card border rounded-xl overflow-hidden flex flex-col">
+              <div class="og-card border rounded-xl overflow-hidden flex flex-col min-w-0">
                 <div class="h-0.5 w-full" style="background-color: var(--og-success-text)" />
                 <div class="p-2.5 space-y-1.5 flex-1">
                   <div class="flex items-center justify-between gap-1">
@@ -598,8 +612,8 @@ onUnmounted(() => {
                     </span>
                   </div>
                   <div
-                    class="text-[10px] truncate"
-                    :class="info.log_storage.object.ok ? 'og-muted' : ''"
+                    class="text-[10px]"
+                    :class="info.log_storage.object.ok ? 'og-muted truncate' : 'break-all line-clamp-3 leading-snug'"
                     :style="!info.log_storage.object.ok ? 'color: var(--og-danger-text)' : ''"
                     :title="info.log_storage.object.detail"
                   >
