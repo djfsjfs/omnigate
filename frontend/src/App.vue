@@ -307,6 +307,10 @@ interface ToastItem {
   message: string
   tone: 'success' | 'error' | 'warn' | 'info'
   durationMs: number
+  remainingMs: number
+  startedAt: number
+  barDurationMs: number
+  barKey: number
   paused: boolean
 }
 const toasts = ref<ToastItem[]>([])
@@ -619,12 +623,15 @@ const commandQuery = ref('')
 
 // Search & Filter states across pages
 const providerSearchQuery = ref('')
+const providerStatusFilter = ref<'all' | 'ready' | 'issue' | 'disabled'>('all')
 const modelStatusFilter = ref<'all' | 'routable' | 'issue'>('all')
 const modelBillingFilter = ref<'all' | 'token' | 'standard_mm' | 'advanced_rule' | 'realtime_ws'>('all')
 const modelExecModeFilter = ref<'all' | 'sync' | 'async'>('all')
 const modelSortBy = ref<'newest' | 'routable_first' | 'name_asc' | 'price_asc' | 'priority_asc'>('newest')
 const pluginSearchQuery = ref('')
 const pluginStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all')
+const pluginStageFilter = ref<string>('all')
+const pluginOnlyOverridden = ref(false)
 const appSearchQuery = ref('')
 const logSearchQuery = ref('')
 
@@ -1006,6 +1013,15 @@ const nearBudgetApps = computed(() =>
 const hasRealReadyProvider = computed(() =>
   providers.value.some((p) => p.enabled && p.ready && p.adapter_type !== 'mock')
 )
+const onboardingDismissed = ref(
+  typeof window !== 'undefined' && window.sessionStorage.getItem('omnigate_onboarding_dismissed') === '1'
+)
+function dismissOnboarding() {
+  onboardingDismissed.value = true
+  if (typeof window !== 'undefined') {
+    window.sessionStorage.setItem('omnigate_onboarding_dismissed', '1')
+  }
+}
 
 // New Modular Modals (Dry-Run, Batch Import Models, Config Transfer, Error Catalog, Log Maintenance)
 const showDryRunModal = ref(false)
@@ -1696,6 +1712,8 @@ const loginForm = ref({ username: 'admin', password: '', totp_code: '' })
 const loginMfaRequired = ref(false)
 const loginLoading = ref(false)
 const loginError = ref('')
+const sessionExpiredNotice = ref('')
+const returnTabAfterLogin = ref<TabId | null>(null)
 
 watch(
   () => loginForm.value.username,
@@ -1786,11 +1804,42 @@ function ensurePermittedActiveTab() {
 // Change Own Password & TOTP MFA Modal
 const showChangePwdModal = ref(false)
 const changePwdForm = ref({ old_password: '', new_password: '', confirm_password: '' })
+const pwdCapsLockOn = ref(false)
 const totpSetupData = ref<{ secret: string; otpauth_uri: string } | null>(null)
 const totpVerifyCode = ref('')
 const totpDisablePassword = ref('')
 const totpDisableCode = ref('')
 const totpBusy = ref(false)
+
+function onChangePwdKeyEvent(e: KeyboardEvent) {
+  if (typeof e.getModifierState === 'function') {
+    pwdCapsLockOn.value = e.getModifierState('CapsLock')
+  }
+}
+
+const isSameAsOldPwd = computed(
+  () =>
+    Boolean(changePwdForm.value.old_password) &&
+    changePwdForm.value.new_password.length > 0 &&
+    changePwdForm.value.new_password === changePwdForm.value.old_password
+)
+
+const changePwdStrength = computed<{ level: 0 | 1 | 2 | 3; label: string; colorVar: string; barClass: string }>(() => {
+  const pwd = changePwdForm.value.new_password
+  if (!pwd) return { level: 0, label: '', colorVar: 'var(--og-muted)', barClass: '' }
+  let variety = 0
+  if (/[a-z]/.test(pwd)) variety++
+  if (/[A-Z]/.test(pwd)) variety++
+  if (/\d/.test(pwd)) variety++
+  if (/[^a-zA-Z0-9]/.test(pwd)) variety++
+  if ((pwd.length >= 10 && variety >= 3) || (pwd.length >= 12 && variety >= 2)) {
+    return { level: 3, label: '强', colorVar: 'var(--og-success-text)', barClass: 'bg-emerald-500' }
+  }
+  if ((pwd.length >= 8 && variety >= 2) || pwd.length >= 10) {
+    return { level: 2, label: '中', colorVar: 'var(--og-warn-text)', barClass: 'bg-amber-500' }
+  }
+  return { level: 1, label: '弱', colorVar: 'var(--og-danger-text)', barClass: 'bg-rose-500' }
+})
 const notificationDrawerRef = ref<{ requestClose: () => void } | null>(null)
 const logMaintenanceModalRef = ref<{ requestClose: () => void } | null>(null)
 const enterpriseHubModalRef = ref<{ requestClose: () => void } | null>(null)
@@ -1820,6 +1869,7 @@ const configTransferModalRef = ref<{ requestClose: () => void } | null>(null)
 function openChangePwdModal() {
   changePwdForm.value = { old_password: '', new_password: '', confirm_password: '' }
   showChangePwdPlain.value = false
+  pwdCapsLockOn.value = false
   totpSetupData.value = null
   totpVerifyCode.value = ''
   totpDisablePassword.value = ''
@@ -1831,6 +1881,7 @@ function closeChangePwdModal() {
   if (pwdSaving.value || totpBusy.value) return
   showChangePwdModal.value = false
   showChangePwdPlain.value = false
+  pwdCapsLockOn.value = false
   changePwdForm.value = { old_password: '', new_password: '', confirm_password: '' }
   totpSetupData.value = null
   totpVerifyCode.value = ''
@@ -4072,6 +4123,9 @@ const providerForm = ref({
 
 // Modal: Add / Edit Provider API Key
 const showProvKeyModal = ref(false)
+const showProvKeyPlain = ref(false)
+const probingProviderKeysId = ref<number | null>(null)
+const recoveringCircuits = ref(false)
 const editingProvKeyId = ref<number | null>(null)
 const provKeyForm = ref({
   label: '',
@@ -4244,37 +4298,61 @@ const PIPELINE_STAGE_META: Array<{ id: string; order: number; title: string; ran
   { id: 'billing_telemetry', order: 6, title: 'Stage 6 · 精准计费、审计与观测', range: 'P89~P99', desc: '多模态精准计费、三层日志与异步质检' },
 ]
 
+const activePluginScopeApp = computed(() => {
+  const aid = scopeAppId()
+  return aid === null ? null : keys.value.find((k) => k.id === aid) || null
+})
+
+const overriddenPluginCount = computed(() => plugins.value.filter((p) => p.overridden).length)
+
+function resetPluginFilters() {
+  pluginSearchQuery.value = ''
+  pluginStatusFilter.value = 'all'
+  pluginStageFilter.value = 'all'
+  pluginOnlyOverridden.value = false
+}
+
+function onPluginScopeChange() {
+  if (pluginScope.value === 'global') {
+    pluginOnlyOverridden.value = false
+  }
+  loadPlugins()
+}
+
 const groupedPlugins = computed(() => {
   const q = pluginSearchQuery.value.trim().toLowerCase()
-  return PIPELINE_STAGE_META.map((st) => ({
-    ...st,
-    items: plugins.value
-      .filter((p) => {
-        const pStage =
-          p.stage ||
-          (p.phase === 'post'
-            ? p.priority >= 89
-              ? 'billing_telemetry'
-              : 'stream_filter'
-            : p.priority <= 14
-              ? 'auth_quota'
-              : p.priority <= 37
-                ? 'rate_guard'
-                : p.priority <= 47
-                  ? 'cache'
-                  : 'route_upstream')
-        if (pStage !== st.id) return false
-        if (pluginStatusFilter.value === 'enabled' && !p.enabled) return false
-        if (pluginStatusFilter.value === 'disabled' && p.enabled) return false
-        if (!q) return true
-        return (
-          p.title.toLowerCase().includes(q) ||
-          p.name.toLowerCase().includes(q) ||
-          p.description.toLowerCase().includes(q)
-        )
-      })
-      .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name)),
-  })).filter((g) => g.items.length > 0)
+  return PIPELINE_STAGE_META.filter((st) => pluginStageFilter.value === 'all' || st.id === pluginStageFilter.value)
+    .map((st) => ({
+      ...st,
+      items: plugins.value
+        .filter((p) => {
+          const pStage =
+            p.stage ||
+            (p.phase === 'post'
+              ? p.priority >= 89
+                ? 'billing_telemetry'
+                : 'stream_filter'
+              : p.priority <= 14
+                ? 'auth_quota'
+                : p.priority <= 37
+                  ? 'rate_guard'
+                  : p.priority <= 47
+                    ? 'cache'
+                    : 'route_upstream')
+          if (pStage !== st.id) return false
+          if (pluginStatusFilter.value === 'enabled' && !p.enabled) return false
+          if (pluginStatusFilter.value === 'disabled' && p.enabled) return false
+          if (pluginScope.value !== 'global' && pluginOnlyOverridden.value && !p.overridden) return false
+          if (!q) return true
+          return (
+            p.title.toLowerCase().includes(q) ||
+            p.name.toLowerCase().includes(q) ||
+            p.description.toLowerCase().includes(q)
+          )
+        })
+        .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name)),
+    }))
+    .filter((g) => g.items.length > 0)
 })
 
 function openPluginDrawer(p: PluginItem) {
@@ -5119,7 +5197,18 @@ function showToast(msg: string, tone?: 'success' | 'error' | 'warn' | 'info') {
           : 'info')
   const id = nextToastId++
   const durationMs = autoTone === 'error' ? 4600 : 3400
-  toasts.value.push({ id, message: msg, tone: autoTone, durationMs, paused: false })
+  const now = Date.now()
+  toasts.value.push({
+    id,
+    message: msg,
+    tone: autoTone,
+    durationMs,
+    remainingMs: durationMs,
+    startedAt: now,
+    barDurationMs: durationMs,
+    barKey: 0,
+    paused: false,
+  })
   while (toasts.value.length > 3) {
     const dropped = toasts.value.shift()
     if (dropped) {
@@ -5136,7 +5225,10 @@ function showToast(msg: string, tone?: 'success' | 'error' | 'warn' | 'info') {
 
 function pauseToastTimer(id: number) {
   const item = toasts.value.find((t) => t.id === id)
-  if (item) item.paused = true
+  if (!item || item.paused) return
+  const elapsed = Math.max(0, Date.now() - item.startedAt)
+  item.remainingMs = Math.max(0, item.remainingMs - elapsed)
+  item.paused = true
   const t = toastTimers.get(id)
   if (t) {
     clearTimeout(t)
@@ -5146,9 +5238,19 @@ function pauseToastTimer(id: number) {
 
 function resumeToastTimer(id: number) {
   const item = toasts.value.find((t) => t.id === id)
-  if (!item) return
+  if (!item || !item.paused) return
+  const wasClamped = item.remainingMs < 1200
+  const nextMs = Math.max(1200, item.remainingMs)
+  item.remainingMs = nextMs
+  item.startedAt = Date.now()
+  if (wasClamped) {
+    item.barDurationMs = nextMs
+    item.barKey += 1
+  }
   item.paused = false
-  const t = setTimeout(() => dismissToast(id), 2200)
+  const old = toastTimers.get(id)
+  if (old) clearTimeout(old)
+  const t = setTimeout(() => dismissToast(id), nextMs)
   toastTimers.set(id, t)
 }
 
@@ -5339,21 +5441,58 @@ function resetLogFilters() {
   fetchPaginatedLogs(true)
 }
 
+function providerTrippedCount(p: ProviderItem): number {
+  return (p.api_keys || []).filter((k) => k.circuit_state !== 'CLOSED').length
+}
+
+function providerErrorKeyCount(p: ProviderItem): number {
+  return (p.api_keys || []).filter((k) => k.enabled && k.last_health_status === 'error').length
+}
+
+function isProviderIssue(p: ProviderItem): boolean {
+  return p.enabled && (!p.ready || providerTrippedCount(p) > 0 || providerErrorKeyCount(p) > 0)
+}
+
+const providerStatusCounts = computed(() => {
+  let ready = 0
+  let issue = 0
+  let disabled = 0
+  for (const p of providers.value) {
+    if (!p.enabled) disabled++
+    else if (isProviderIssue(p)) issue++
+    else ready++
+  }
+  return { all: providers.value.length, ready, issue, disabled }
+})
+
+const hasProviderFilter = computed(
+  () => Boolean(providerSearchQuery.value.trim()) || providerStatusFilter.value !== 'all'
+)
+
+function resetProviderFilters() {
+  providerSearchQuery.value = ''
+  providerStatusFilter.value = 'all'
+}
+
 const filteredProviders = computed(() => {
   const q = providerSearchQuery.value.trim().toLowerCase()
-  if (!q) return providers.value
-  return providers.value.filter(
-    (p) =>
+  return providers.value.filter((p) => {
+    if (providerStatusFilter.value === 'disabled' && p.enabled) return false
+    if (providerStatusFilter.value === 'issue' && !isProviderIssue(p)) return false
+    if (providerStatusFilter.value === 'ready' && (!p.enabled || isProviderIssue(p))) return false
+    if (!q) return true
+    return (
       p.name.toLowerCase().includes(q) ||
       p.adapter_label.toLowerCase().includes(q) ||
       p.adapter_type.toLowerCase().includes(q) ||
       p.base_url.toLowerCase().includes(q) ||
       (p.region_tag || '').toLowerCase().includes(q)
-  )
+    )
+  })
 })
 
 const selectedProvider = computed(() => {
-  if (providerSearchQuery.value.trim()) {
+  if (hasProviderFilter.value) {
     return filteredProviders.value.find((p) => p.id === selectedProviderId.value) || filteredProviders.value[0] || null
   }
   return providers.value.find((p) => p.id === selectedProviderId.value) || filteredProviders.value[0] || providers.value[0] || null
@@ -5723,7 +5862,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     if (showUserDrawer.value) { if (!crudSaving.value) showUserDrawer.value = false; return }
     if (showChangePwdModal.value) { closeChangePwdModal(); return }
     if (showPluginIdeModal.value) { closePluginIdeModal(); return }
-    if (showProvKeyModal.value) { if (!crudSaving.value) showProvKeyModal.value = false; return }
+    if (showProvKeyModal.value) { closeProvKeyModal(); return }
     if (showProviderModal.value) { if (!crudSaving.value) showProviderModal.value = false; return }
     if (showPolicyToolsMenu.value) { showPolicyToolsMenu.value = false; return }
     if (openAppActionMenuId.value !== null) { openAppActionMenuId.value = null; return }
@@ -5762,6 +5901,137 @@ const selectedPlugin = computed(
 const enabledPluginCount = computed(() => plugins.value.filter((p) => p.enabled).length)
 const preActivePlugins = computed(() => plugins.value.filter((p) => p.phase === 'pre' && p.enabled))
 const postActivePlugins = computed(() => plugins.value.filter((p) => p.phase === 'post' && p.enabled))
+
+function _stableStringify(val: unknown): string {
+  if (val === null || val === undefined) return String(val)
+  if (Array.isArray(val)) return `[${val.map(_stableStringify).join(',')}]`
+  if (typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    return `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${_stableStringify(rec[k])}`).join(',')}}`
+  }
+  return JSON.stringify(val)
+}
+
+function stableEqual(a: unknown, b: unknown): boolean {
+  return _stableStringify(a) === _stableStringify(b)
+}
+
+const hasPluginFactoryDefaults = computed(() => {
+  const p = selectedPlugin.value
+  if (!p) return false
+  return p.default_priority !== undefined || p.default_fail_mode !== undefined || p.default_config !== undefined
+})
+
+const pluginDiffFromDefaultCount = computed(() => {
+  const p = selectedPlugin.value
+  if (!p || !hasPluginFactoryDefaults.value) return 0
+  let diffs = 0
+  if (p.default_priority !== undefined && Number(pluginPriorityDraft.value) !== p.default_priority) {
+    diffs++
+  }
+  if (p.default_fail_mode !== undefined && pluginFailModeDraft.value !== p.default_fail_mode) {
+    diffs++
+  }
+  if (p.default_config !== undefined) {
+    let curCfg: Record<string, unknown> = configFormDraft.value
+    if (pluginConfigMode.value === 'json') {
+      try {
+        const parsed = JSON.parse(configDraft.value)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          curCfg = parsed as Record<string, unknown>
+        }
+      } catch {
+        // Keep last valid form draft when JSON is temporarily incomplete
+      }
+    }
+    const defCfg = p.default_config || {}
+    const keysToCheck = new Set([...Object.keys(defCfg), 'custom_error_code', 'custom_error_message'])
+    for (const k of keysToCheck) {
+      const defVal = k === 'custom_error_code' || k === 'custom_error_message' ? String(defCfg[k] ?? '') : defCfg[k]
+      const curVal = k === 'custom_error_code' || k === 'custom_error_message' ? String(curCfg[k] ?? '').trim() : curCfg[k]
+      if (!stableEqual(curVal, defVal)) diffs++
+    }
+  }
+  return diffs
+})
+
+function restorePluginFactoryDefaults() {
+  const p = selectedPlugin.value
+  if (!p || !canEditGlobalPlugins.value || !hasPluginFactoryDefaults.value) return
+  if (pluginScope.value === 'global') {
+    if (p.default_priority !== undefined) pluginPriorityDraft.value = p.default_priority
+    if (p.default_fail_mode !== undefined) pluginFailModeDraft.value = p.default_fail_mode
+  }
+  if (p.default_config !== undefined) {
+    const cloned = JSON.parse(JSON.stringify(p.default_config || {})) as Record<string, unknown>
+    if (cloned.custom_error_code === undefined) cloned.custom_error_code = ''
+    if (cloned.custom_error_message === undefined) cloned.custom_error_message = ''
+    configFormDraft.value = cloned
+    _syncStringListRawDrafts(cloned, p)
+    configDraft.value = JSON.stringify(cloned, null, 2)
+  }
+  showToast('已填入出厂默认值，请确认后点击「保存配置」使其生效', 'info')
+}
+
+function getStringListCount(key: string): number {
+  return getStringListDraft(key)
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean).length
+}
+
+function onPluginNumberInput(field: { key: string; type: string }, ev: Event) {
+  const str = (ev.target as HTMLInputElement).value.trim()
+  if (str === '' || str === '-' || str.endsWith('.')) {
+    configFormDraft.value[field.key] = str
+    return
+  }
+  const raw = Number(str)
+  if (Number.isFinite(raw)) {
+    configFormDraft.value[field.key] = field.type === 'integer' ? Math.round(raw) : raw
+  }
+}
+
+function onPluginNumberBlur(field: { key: string; type: string }) {
+  const val = configFormDraft.value[field.key]
+  const raw = Number(val)
+  if (val !== '' && Number.isFinite(raw)) {
+    configFormDraft.value[field.key] = field.type === 'integer' ? Math.round(raw) : raw
+  } else if (val === '-' || String(val ?? '').endsWith('.')) {
+    configFormDraft.value[field.key] = ''
+  }
+}
+
+function applyFreeQuotaPreset(tokens: number) {
+  modelForm.value.free_quota_tokens = tokens
+}
+
+const isSunsetTimePast = computed(() => {
+  const local = modelForm.value.sunset_at_local
+  if (!local) return false
+  const ts = new Date(local).getTime()
+  return !Number.isNaN(ts) && ts <= Date.now()
+})
+
+const sunsetReplacementCandidates = computed(() => {
+  const selfName = modelForm.value.model_name.trim()
+  return allLogicalModelNames.value.filter((name) => name !== selfName)
+})
+
+function applySunsetQuickPreset(preset: '24h' | '7d' | '30d' | 'month_end') {
+  const now = new Date()
+  let target: Date
+  if (preset === '24h') {
+    target = new Date(now.getTime() + 24 * 3600_000)
+  } else if (preset === '7d') {
+    target = new Date(now.getTime() + 7 * 24 * 3600_000)
+  } else if (preset === '30d') {
+    target = new Date(now.getTime() + 30 * 24 * 3600_000)
+  } else {
+    target = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 0, 0)
+  }
+  modelForm.value.sunset_at_local = isoToDatetimeLocal(target.toISOString())
+}
 
 const testerRequestPayload = computed(() => {
   const body: Record<string, unknown> = {
@@ -6673,6 +6943,7 @@ async function testProviderConn(p: ProviderItem, keyId?: number) {
 function openAddProvKey() {
   if (!selectedProvider.value) return
   editingProvKeyId.value = null
+  showProvKeyPlain.value = false
   const nextPrio = selectedProvider.value.api_keys.length + 1
   provKeyForm.value = {
     label: nextPrio === 1 ? '主Key' : `兜底备Key-${nextPrio}`,
@@ -6686,6 +6957,7 @@ function openAddProvKey() {
 
 function openEditProvKey(k: ProviderApiKeyItem) {
   editingProvKeyId.value = k.id
+  showProvKeyPlain.value = false
   provKeyForm.value = {
     label: k.label,
     api_key: '',
@@ -6694,6 +6966,12 @@ function openEditProvKey(k: ProviderApiKeyItem) {
     enabled: k.enabled,
   }
   showProvKeyModal.value = true
+}
+
+function closeProvKeyModal() {
+  if (crudSaving.value) return
+  showProvKeyModal.value = false
+  showProvKeyPlain.value = false
 }
 
 async function saveProvKey() {
@@ -6726,6 +7004,7 @@ async function saveProvKey() {
       showToast(`已更新 API Key：${provKeyForm.value.label}`)
     }
     showProvKeyModal.value = false
+    showProvKeyPlain.value = false
     await loadProvidersAndModels()
   } catch (e: unknown) {
     showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -6746,13 +7025,57 @@ async function toggleProvKeyEnabled(k: ProviderApiKeyItem) {
 
 async function toggleProvKeyCircuit(k: ProviderApiKeyItem) {
   if (!selectedProvider.value) return
-  const action = k.circuit_state === 'OPEN' ? 'close' : 'open'
+  const action = k.circuit_state !== 'CLOSED' ? 'close' : 'open'
   try {
     await api.toggleKeyCircuit(selectedProvider.value.id, k.id, action)
     await loadProvidersAndModels()
     showToast(`Key [${k.label}] 熔断器已${action === 'open' ? '强制断开' : '恢复闭合'}`)
   } catch (e: unknown) {
     showToast(`熔断操作失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
+}
+
+async function probeAllProviderKeys(p: ProviderItem) {
+  if (probingProviderKeysId.value !== null) return
+  if (!p.api_keys.some((k) => k.enabled)) {
+    showToast('当前供应商暂无已启用的 API Key', 'warn')
+    return
+  }
+  probingProviderKeysId.value = p.id
+  try {
+    const res = await api.probeProvidersHealth(p.id, true)
+    await loadProvidersAndModels()
+    const okCount = res.healthy_count ?? 0
+    const errCount = Math.max(0, (res.checked_count ?? 0) - okCount)
+    showToast(`${p.name} 探活完成：健康 ${okCount} / 异常 ${errCount}`, errCount > 0 ? 'warn' : 'success')
+  } catch (e: unknown) {
+    showToast(`批量探活失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    probingProviderKeysId.value = null
+  }
+}
+
+async function recoverAllProviderCircuits(p: ProviderItem) {
+  if (recoveringCircuits.value) return
+  const tripped = (p.api_keys || []).filter((k) => k.circuit_state !== 'CLOSED')
+  if (!tripped.length) return
+  recoveringCircuits.value = true
+  try {
+    const results = await Promise.allSettled(
+      tripped.map((k) => api.toggleKeyCircuit(p.id, k.id, 'close'))
+    )
+    const okCount = results.filter((r) => r.status === 'fulfilled').length
+    const failCount = results.length - okCount
+    await loadProvidersAndModels()
+    if (failCount === 0) {
+      showToast(`已恢复「${p.name}」全部 ${okCount} 个熔断/半开 Key`, 'success')
+    } else {
+      showToast(`已恢复 ${okCount} 个 Key，${failCount} 个恢复失败`, 'warn')
+    }
+  } catch (e: unknown) {
+    showToast(`批量恢复失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    recoveringCircuits.value = false
   }
 }
 
@@ -7186,6 +7509,34 @@ async function clearPluginOverride(p: PluginItem) {
   }
 }
 
+async function resetAllPluginOverrides() {
+  if (pluginActionBusy.value || !can('plugins:write')) return
+  const aid = scopeAppId()
+  if (aid === null) return
+  const overridden = plugins.value.filter((p) => p.overridden)
+  if (!overridden.length) return
+  const appName = activePluginScopeApp.value?.name || `#${aid}`
+  const ok = await askConfirm({
+    title: '一键还原应用全部策略覆盖',
+    message: `确定清除应用「${appName}」的 ${overridden.length} 项独立策略覆盖吗？`,
+    detail: '清除后该应用将全部继承全局默认策略开关，操作即时生效。',
+    confirmText: '确认还原默认',
+    tone: 'warn',
+  })
+  if (!ok) return
+  pluginActionBusy.value = true
+  try {
+    await Promise.all(overridden.map((p) => api.setPluginOverride(p.name, aid, null)))
+    pluginOnlyOverridden.value = false
+    await loadPlugins()
+    showToast(`已还原应用「${appName}」全部 ${overridden.length} 项策略覆盖`, 'success')
+  } catch (e: unknown) {
+    showToast(`批量还原失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  } finally {
+    pluginActionBusy.value = false
+  }
+}
+
 async function shiftPriority(p: PluginItem, delta: number) {
   if (pluginActionBusy.value || !canEditGlobalPlugins.value) return
   const minP = p.stage_priority_min ?? 1
@@ -7207,11 +7558,11 @@ async function shiftPriority(p: PluginItem, delta: number) {
   }
 }
 
-async function savePluginConfig() {
-  if (crudSaving.value || !selectedPlugin.value) return
+async function savePluginConfig(opts?: { openDryRunAfter?: boolean }): Promise<boolean> {
+  if (crudSaving.value || !selectedPlugin.value) return false
   if (!canEditGlobalPlugins.value) {
     showToast('权限不足：仅全局数据视野管理员可修改全局插件配置', 'warn')
-    return
+    return false
   }
   const useFormMode = pluginConfigMode.value === 'form' && Boolean(selectedPlugin.value.config_schema?.length)
   let parsed: Record<string, unknown>
@@ -7238,13 +7589,13 @@ async function savePluginConfig() {
       const rawParsed = JSON.parse(configDraft.value)
       if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
         showToast('插件配置必须是 JSON 对象（{ ... }）', 'warn')
-        return
+        return false
       }
       parsed = rawParsed as Record<string, unknown>
     }
   } catch {
     showToast('JSON 配置格式错误，请检查语法', 'error')
-    return
+    return false
   }
   crudSaving.value = true
   try {
@@ -7261,7 +7612,7 @@ async function savePluginConfig() {
           'warn'
         )
         crudSaving.value = false
-        return
+        return false
       }
       updateBody.priority = rawP
       updateBody.fail_mode = pluginFailModeDraft.value
@@ -7271,11 +7622,26 @@ async function savePluginConfig() {
     pluginDraftSnapshot.value = ''
     showPluginDrawer.value = false
     showToast(`已热更新「${selectedPlugin.value.title}」配置`)
+    if (opts?.openDryRunAfter) {
+      showDryRunModal.value = true
+    }
+    return true
   } catch (e: unknown) {
     showToast(`保存配置失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+    return false
   } finally {
     crudSaving.value = false
   }
+}
+
+async function saveAndDryRunPlugin() {
+  if (canEditGlobalPlugins.value && isPluginDrawerDirty.value) {
+    await savePluginConfig({ openDryRunAfter: true })
+    return
+  }
+  showPluginDrawer.value = false
+  pluginDraftSnapshot.value = ''
+  showDryRunModal.value = true
 }
 
 async function clearCache() {
@@ -8043,9 +8409,15 @@ async function submitAdminLogin() {
     setAdminToken(res.access_token)
     applyPrincipalState(res)
     isAuthenticated.value = true
+    sessionExpiredNotice.value = ''
     loginForm.value.password = ''
     loginForm.value.totp_code = ''
     loginMfaRequired.value = false
+    if (returnTabAfterLogin.value) {
+      const targetTab = returnTabAfterLogin.value
+      returnTabAfterLogin.value = null
+      activeTab.value = targetTab
+    }
     ensurePermittedActiveTab()
     await loadAll()
   } catch (e: unknown) {
@@ -8156,6 +8528,11 @@ function resetSessionState() {
   statsLastUpdatedAt.value = ''
   plugins.value = []
   pluginScope.value = 'global'
+  pluginStageFilter.value = 'all'
+  pluginOnlyOverridden.value = false
+  providerStatusFilter.value = 'all'
+  showProvKeyPlain.value = false
+  pwdCapsLockOn.value = false
   clearTesterResponse()
   arenaCards.value = []
   arenaModels.value = []
@@ -8193,6 +8570,8 @@ function resetSessionState() {
 
 async function logoutAdmin() {
   stopOverviewAutoRefresh()
+  sessionExpiredNotice.value = ''
+  returnTabAfterLogin.value = null
   try {
     await api.logout()
   } catch {
@@ -8257,6 +8636,10 @@ onMounted(async () => {
     document.addEventListener('visibilitychange', onDocumentVisibilityChange)
   }
   onUnauthorized(() => {
+    if (isAuthenticated.value) {
+      returnTabAfterLogin.value = activeTab.value
+      sessionExpiredNotice.value = '当前登录会话已过期或在其他设备退出，请重新登录（登录后将自动返回原页面）。'
+    }
     resetSessionState()
   })
   consumeSsoHashToken()
@@ -8338,6 +8721,15 @@ onUnmounted(() => {
           <svg v-else-if="themeMode === 'light'" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <svg v-else class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
+      </div>
+
+      <div
+        v-if="sessionExpiredNotice"
+        role="alert"
+        class="og-badge-warn rounded-xl px-3.5 py-2.5 flex items-start gap-2 leading-relaxed"
+      >
+        <span class="shrink-0 font-bold">!</span>
+        <span class="flex-1">{{ sessionExpiredNotice }}</span>
       </div>
 
       <form @submit.prevent="submitAdminLogin" class="space-y-3.5">
@@ -8423,7 +8815,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div class="og-surface border rounded-xl px-3.5 py-2.5 og-muted flex items-center justify-between gap-2">
+      <div class="border border-dashed og-border bg-transparent rounded-xl px-3.5 py-2.5 og-muted flex items-center justify-between gap-2">
         <span>默认账号：<span class="font-mono">admin / omnigate123</span></span>
         <button
           type="button"
@@ -8798,20 +9190,20 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <!-- Main (Wide-Screen Anchored Workspace, W1) -->
-    <main class="flex-1 min-w-0 p-4 lg:px-8 lg:py-6">
+    <!-- Main (Wide-Screen Anchored Workspace, W1 / R3-UI-10) -->
+    <main class="flex-1 min-w-0 p-4 lg:px-5 xl:px-8 lg:py-5 xl:py-6">
       <div class="w-full max-w-[1760px] space-y-5">
-      <!-- Stacked Opaque Semantic Toast Queue (Max 3, Hover Pauses, Progress Bar, U19) -->
+      <!-- Stacked Opaque Semantic Toast Queue (Max 3, Hover Pauses, Progress Bar, U19 / R3-UI-10) -->
       <TransitionGroup
         name="og-toast-list"
         tag="div"
         aria-live="polite"
-        class="fixed top-4 right-4 z-[120] flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-md pointer-events-none"
+        class="fixed top-16 lg:top-4 right-4 z-[120] flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-md pointer-events-none"
       >
         <div
           v-for="t in toasts"
           :key="t.id"
-          role="status"
+          :role="t.tone === 'error' ? 'alert' : 'status'"
           @mouseenter="pauseToastTimer(t.id)"
           @mouseleave="resumeToastTimer(t.id)"
           :style="{
@@ -8846,9 +9238,10 @@ onUnmounted(() => {
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
           <div
-            class="og-toast-bar absolute bottom-0 left-0 right-0 h-[2px] opacity-45"
+            :key="`${t.id}-${t.barKey}`"
+            class="og-toast-bar absolute bottom-0 left-0 right-0 h-[2px] opacity-75"
             :style="{
-              animationDuration: `${t.durationMs}ms`,
+              animationDuration: `${t.barDurationMs}ms`,
               animationPlayState: t.paused ? 'paused' : 'running',
               backgroundColor:
                 t.tone === 'error'
@@ -8888,26 +9281,52 @@ onUnmounted(() => {
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <!-- Left: Provider List with Search -->
-          <div class="lg:col-span-4 space-y-2.5 text-xs lg:max-h-[calc(100vh-11rem)] lg:overflow-y-auto lg:pr-1">
-            <div class="og-search-box">
-              <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <input
-                v-model="providerSearchQuery"
-                placeholder="搜索供应商名称 / 协议..."
-                class="og-input w-full border rounded-lg py-2"
-              />
-              <button v-if="providerSearchQuery" type="button" aria-label="清空搜索" @click="providerSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+          <!-- Left: Provider List with Sticky Search & Status Filter (R3-UI-01 / R3-UE-01) -->
+          <div class="lg:col-span-5 xl:col-span-4 space-y-2.5 text-xs lg:max-h-[calc(100vh-11rem)] lg:overflow-y-auto lg:p-1.5 lg:-m-1.5">
+            <div class="sticky top-0 z-10 pb-2 bg-[var(--og-bg)] space-y-2">
+              <div class="og-search-box">
+                <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input
+                  v-model="providerSearchQuery"
+                  placeholder="搜索供应商名称 / 协议 / 区域..."
+                  class="og-input w-full border rounded-lg py-2"
+                />
+                <button v-if="providerSearchQuery" type="button" aria-label="清空搜索" @click="providerSearchQuery = ''" class="og-search-clear" title="清空">✕</button>
+              </div>
+              <div class="grid grid-cols-4 gap-1 p-0.5 rounded-lg og-surface border">
+                <button
+                  v-for="st in [
+                    { id: 'all' as const, label: '全部', count: providerStatusCounts.all },
+                    { id: 'ready' as const, label: '就绪', count: providerStatusCounts.ready },
+                    { id: 'issue' as const, label: '异常', count: providerStatusCounts.issue },
+                    { id: 'disabled' as const, label: '停用', count: providerStatusCounts.disabled },
+                  ]"
+                  :key="st.id"
+                  type="button"
+                  @click="providerStatusFilter = st.id"
+                  :class="providerStatusFilter === st.id ? 'og-seg-active' : 'og-muted hover:text-[var(--og-text)]'"
+                  class="px-1.5 py-1 rounded-md cursor-pointer font-medium transition flex items-center justify-center gap-1 text-[11px] og-tabular"
+                >
+                  <span>{{ st.label }}</span>
+                  <span
+                    class="font-mono text-[10px]"
+                    :class="providerStatusFilter === st.id ? 'opacity-90' : st.id === 'issue' && st.count > 0 ? 'font-semibold' : 'opacity-70'"
+                    :style="providerStatusFilter !== st.id && st.id === 'issue' && st.count > 0 ? 'color: var(--og-danger-text)' : ''"
+                  >
+                    {{ st.count }}
+                  </span>
+                </button>
+              </div>
             </div>
             <div v-if="!filteredProviders.length" class="og-card border rounded-xl py-8 text-center og-muted space-y-2">
               <div>未找到匹配的供应商</div>
               <button
-                v-if="providerSearchQuery"
+                v-if="hasProviderFilter"
                 type="button"
-                @click="providerSearchQuery = ''"
+                @click="resetProviderFilters"
                 class="og-btn-ghost px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
               >
-                清除搜索
+                清除筛选
               </button>
             </div>
             <div
@@ -8926,7 +9345,15 @@ onUnmounted(() => {
                   <div class="font-semibold text-sm truncate flex items-center gap-2">
                     <span
                       class="w-2 h-2 rounded-full shrink-0"
-                      :class="!p.enabled ? 'bg-slate-400' : p.ready ? 'bg-emerald-500' : 'bg-amber-400'"
+                      :class="
+                        !p.enabled
+                          ? 'bg-slate-400'
+                          : providerTrippedCount(p) > 0 || providerErrorKeyCount(p) > 0
+                            ? 'bg-rose-500'
+                            : p.ready
+                              ? 'bg-emerald-500'
+                              : 'bg-amber-400'
+                      "
                     />
                     <span class="truncate">{{ p.name }}</span>
                   </div>
@@ -8942,6 +9369,23 @@ onUnmounted(() => {
                   {{ !p.enabled ? '已停用' : p.ready ? '已就绪' : '缺 Key' }}
                 </span>
               </div>
+              <div
+                v-if="providerTrippedCount(p) > 0 || providerErrorKeyCount(p) > 0"
+                class="flex flex-wrap items-center gap-1.5 pl-4"
+              >
+                <span
+                  v-if="providerTrippedCount(p) > 0"
+                  class="og-badge-danger px-1.5 py-0.5 rounded font-mono text-[10px] og-tabular"
+                >
+                  熔断 ×{{ providerTrippedCount(p) }}
+                </span>
+                <span
+                  v-if="providerErrorKeyCount(p) > 0"
+                  class="og-badge-warn px-1.5 py-0.5 rounded font-mono text-[10px] og-tabular"
+                >
+                  探活异常 ×{{ providerErrorKeyCount(p) }}
+                </span>
+              </div>
               <div class="flex items-center justify-between font-mono og-muted og-tabular">
                 <span>{{ p.api_keys.length }} 个 Key（{{ p.ready_key_count }} 可用）</span>
                 <span>{{ p.model_count }} 模型 · {{ p.avg_ttft_ms }}ms</span>
@@ -8950,7 +9394,7 @@ onUnmounted(() => {
           </div>
 
           <!-- Right: Selected Provider Info + API Key Failover List -->
-          <div v-if="selectedProvider" class="lg:col-span-8 space-y-4 text-xs">
+          <div v-if="selectedProvider" class="lg:col-span-7 xl:col-span-8 space-y-4 text-xs">
             <div class="og-card border rounded-xl p-4 space-y-3">
               <div class="flex flex-wrap items-start justify-between gap-3">
                 <div class="min-w-0 flex-1">
@@ -9044,6 +9488,14 @@ onUnmounted(() => {
                     {{ testingProviderId === selectedProvider.id && testingKeyId === 'all' ? '检测中...' : '测连通' }}
                   </button>
                   <button
+                    v-if="can('logs:read')"
+                    type="button"
+                    @click="jumpToLogsByQuery(selectedProvider.name, 'all')"
+                    class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
+                  >
+                    调用日志
+                  </button>
+                  <button
                     v-if="can('models:read')"
                     @click="modelFilterProviderId = selectedProvider.id; modelPageMode = 'list'; activeTab = 'models'"
                     class="og-badge-accent px-2.5 py-1.5 rounded-lg cursor-pointer"
@@ -9067,28 +9519,67 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- API Keys -->
+            <!-- API Keys Pool (R3-UI-01 / R3-UE-02) -->
             <div class="og-card border rounded-xl overflow-hidden">
               <div class="px-4 py-3 border-b og-border flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-sm">API Key</span>
-                <button
-                  v-if="can('providers:write')"
-                  @click="openAddProvKey"
-                  class="og-btn-primary px-3 py-1.5 rounded-lg font-medium cursor-pointer"
-                >
-                  + 添加 Key
-                </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-sm">API Key 池</span>
+                  <span
+                    :class="selectedProvider.ready_key_count > 0 ? 'og-badge-success' : 'og-surface og-muted border'"
+                    class="px-2 py-0.5 rounded-full font-mono text-[11px] og-tabular"
+                  >
+                    可用 {{ selectedProvider.ready_key_count }}/{{ selectedProvider.api_keys.length }}
+                  </span>
+                  <span
+                    v-if="providerTrippedCount(selectedProvider) > 0"
+                    class="og-badge-danger px-2 py-0.5 rounded-full font-mono text-[11px] og-tabular"
+                  >
+                    熔断 ×{{ providerTrippedCount(selectedProvider) }}
+                  </span>
+                  <span
+                    v-if="providerErrorKeyCount(selectedProvider) > 0"
+                    class="og-badge-warn px-2 py-0.5 rounded-full font-mono text-[11px] og-tabular"
+                  >
+                    探活异常 ×{{ providerErrorKeyCount(selectedProvider) }}
+                  </span>
+                </div>
+                <div v-if="can('providers:write')" class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    :disabled="probingProviderKeysId === selectedProvider.id || !selectedProvider.api_keys.some((k) => k.enabled)"
+                    @click="probeAllProviderKeys(selectedProvider)"
+                    class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50"
+                  >
+                    {{ probingProviderKeysId === selectedProvider.id ? '探活中...' : '探活全部启用 Key' }}
+                  </button>
+                  <button
+                    v-if="providerTrippedCount(selectedProvider) > 0"
+                    type="button"
+                    :disabled="recoveringCircuits"
+                    @click="recoverAllProviderCircuits(selectedProvider)"
+                    class="og-badge-success px-2.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {{ recoveringCircuits ? '恢复中...' : `恢复全部熔断 (${providerTrippedCount(selectedProvider)})` }}
+                  </button>
+                  <button
+                    type="button"
+                    @click="openAddProvKey"
+                    class="og-btn-primary px-3 py-1.5 rounded-lg font-medium cursor-pointer"
+                  >
+                    + 添加 Key
+                  </button>
+                </div>
               </div>
               <div class="overflow-x-auto">
                 <table class="w-full text-left">
                   <thead class="og-surface og-muted border-b og-border">
                     <tr>
-                      <th class="px-4 py-2.5 font-medium">优先级</th>
-                      <th class="px-4 py-2.5 font-medium">标签</th>
-                      <th class="px-4 py-2.5 font-medium">密钥</th>
-                      <th class="px-4 py-2.5 font-medium">健康状态</th>
+                      <th class="px-3 xl:px-4 py-2.5 font-medium">优先级</th>
+                      <th class="px-3 xl:px-4 py-2.5 font-medium">标签</th>
+                      <th class="px-3 xl:px-4 py-2.5 font-medium">密钥</th>
+                      <th class="px-3 xl:px-4 py-2.5 font-medium">健康状态</th>
                       <th class="px-3 py-2.5 font-medium text-center">启用</th>
-                      <th class="px-4 py-2.5 font-medium text-right">操作</th>
+                      <th class="px-3 xl:px-4 py-2.5 font-medium text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y og-border">
@@ -9098,19 +9589,26 @@ onUnmounted(() => {
                     <tr
                       v-for="k in selectedProvider.api_keys"
                       :key="k.id"
-                      :class="k.enabled ? '' : 'opacity-55'"
+                      :class="[
+                        k.enabled ? '' : 'opacity-55',
+                        k.circuit_state === 'OPEN'
+                          ? 'border-l-[3px] border-l-[var(--og-danger-text)] bg-[var(--og-danger-soft)]/45'
+                          : k.circuit_state === 'HALF_OPEN'
+                            ? 'border-l-[3px] border-l-[var(--og-warn-text)]'
+                            : '',
+                      ]"
                       class="og-row-hover"
                     >
-                      <td class="px-4 py-2.5 font-mono font-semibold og-tabular">
+                      <td class="px-3 xl:px-4 py-2.5 font-mono font-semibold og-tabular">
                         <span>#{{ k.priority }}</span>
                         <span v-if="(k.weight ?? 1) > 1" class="og-badge-accent px-1 py-0.5 rounded text-[10px] ml-1" title="同优先级加权负载均衡权重">W{{ k.weight }}</span>
                       </td>
-                      <td class="px-4 py-2.5 font-medium whitespace-nowrap">{{ k.label }}</td>
-                      <td class="px-4 py-2.5 font-mono og-muted whitespace-nowrap">
+                      <td class="px-3 xl:px-4 py-2.5 font-medium whitespace-nowrap">{{ k.label }}</td>
+                      <td class="px-3 xl:px-4 py-2.5 font-mono og-muted whitespace-nowrap">
                         <span>{{ k.has_api_key ? k.api_key_masked : '未填写' }}</span>
                         <span v-if="k.encrypted" class="og-surface border px-1.5 py-0.5 rounded ml-1.5 text-[10px] og-muted">密文</span>
                       </td>
-                      <td class="px-4 py-2.5 whitespace-nowrap">
+                      <td class="px-3 xl:px-4 py-2.5 whitespace-nowrap">
                         <div
                           class="inline-flex items-center gap-2 flex-wrap"
                           :title="k.last_checked_at ? `上次探活：${formatLogTime(k.last_checked_at)}` : '尚未执行健康探活'"
@@ -9188,8 +9686,8 @@ onUnmounted(() => {
                         </button>
                         <span v-else class="og-muted text-[11px]">{{ k.enabled ? '启用' : '停用' }}</span>
                       </td>
-                      <td class="px-4 py-2.5 whitespace-nowrap text-right">
-                        <div v-if="can('providers:write')" class="inline-flex items-center justify-end gap-1">
+                      <td class="px-3 xl:px-4 py-2.5 xl:whitespace-nowrap text-right">
+                        <div v-if="can('providers:write')" class="inline-flex flex-wrap xl:flex-nowrap items-center justify-end gap-1">
                           <button
                             type="button"
                             :disabled="testingProviderId === selectedProvider.id"
@@ -9200,14 +9698,15 @@ onUnmounted(() => {
                             {{ testingProviderId === selectedProvider.id && testingKeyId === k.id ? '检测中...' : '测连通' }}
                           </button>
                           <button
+                            type="button"
                             @click="toggleProvKeyCircuit(k)"
                             class="og-action-link"
-                            :style="k.circuit_state === 'OPEN' ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'"
+                            :style="k.circuit_state !== 'CLOSED' ? 'color: var(--og-success-text)' : 'color: var(--og-warn-text)'"
                           >
-                            {{ k.circuit_state === 'OPEN' ? '恢复' : '熔断' }}
+                            {{ k.circuit_state !== 'CLOSED' ? '恢复' : '熔断' }}
                           </button>
-                          <button @click="openEditProvKey(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
-                          <button @click="removeProvKey(k)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
+                          <button type="button" @click="openEditProvKey(k)" class="og-action-link og-muted hover:text-[var(--og-text)]">编辑</button>
+                          <button type="button" @click="removeProvKey(k)" class="og-action-link" style="color: var(--og-danger-text)">删除</button>
                         </div>
                         <span v-else class="og-muted text-[11px]">只读</span>
                       </td>
@@ -9217,21 +9716,21 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-          <div v-else class="lg:col-span-8 og-card border rounded-xl p-10 text-center text-xs flex flex-col items-center justify-center gap-3 min-h-[260px]">
+          <div v-else class="lg:col-span-7 xl:col-span-8 og-card border rounded-xl p-10 text-center text-xs flex flex-col items-center justify-center gap-3 min-h-[260px]">
             <div class="text-sm font-semibold">
-              {{ providerSearchQuery ? '当前搜索没有匹配的供应商' : '尚未选择供应商' }}
+              {{ hasProviderFilter ? '当前筛选没有匹配的供应商' : '尚未选择供应商' }}
             </div>
             <div class="og-muted max-w-md leading-relaxed">
-              {{ providerSearchQuery ? '请清空或修改左侧搜索关键词，或新增上游模型供应商。' : '从左侧选择一个供应商查看接口地址、主备 API Key 故障转移与熔断状态。' }}
+              {{ hasProviderFilter ? '请清空或修改左侧搜索词与状态筛选，或新增上游模型供应商。' : '从左侧选择一个供应商查看接口地址、主备 API Key 故障转移与熔断状态。' }}
             </div>
             <div class="flex items-center gap-2">
               <button
-                v-if="providerSearchQuery"
+                v-if="hasProviderFilter"
                 type="button"
-                @click="providerSearchQuery = ''"
+                @click="resetProviderFilters"
                 class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer"
               >
-                清除搜索
+                清除筛选
               </button>
               <button
                 v-if="can('providers:write')"
@@ -10772,9 +11271,26 @@ onUnmounted(() => {
 
           <template v-else>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block og-muted mb-1">免费总额度 (tokens · {{ formatTokens(modelForm.free_quota_tokens) }})</label>
+            <div class="space-y-2">
+              <label class="block og-muted">免费总额度 (tokens · {{ formatTokens(modelForm.free_quota_tokens) }})</label>
               <input v-model.number="modelForm.free_quota_tokens" type="number" step="100000" min="0" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-for="chip in [
+                    { v: 1000000, l: '100万' },
+                    { v: 5000000, l: '500万' },
+                    { v: 10000000, l: '1000万' },
+                    { v: 0, l: '清零' },
+                  ]"
+                  :key="'fq-' + chip.v"
+                  type="button"
+                  @click="applyFreeQuotaPreset(chip.v)"
+                  :class="modelForm.free_quota_tokens === chip.v ? 'og-seg-active' : 'og-btn-ghost'"
+                  class="px-2 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer transition"
+                >
+                  {{ chip.l }}
+                </button>
+              </div>
             </div>
             <div v-if="editingModelId !== null">
               <label class="block og-muted mb-1">已消耗免费 (tokens)</label>
@@ -10782,8 +11298,21 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <div
+            v-if="modelForm.free_quota_tokens > 0 && modelForm.used_free_tokens >= modelForm.free_quota_tokens"
+            role="alert"
+            class="og-badge-danger rounded-lg px-3.5 py-2 text-[11px] font-medium flex items-center gap-2"
+          >
+            <span>⚠</span>
+            <span>
+              免费额度已耗尽（已消耗 {{ modelForm.used_free_tokens.toLocaleString() }} / 总额度 {{ modelForm.free_quota_tokens.toLocaleString() }} tokens）{{
+                modelForm.stop_on_free_exhausted ? '，已开启「用完即停」，该模型将暂停路由。' : '，后续调用将按标准计费规则计费。'
+              }}
+            </span>
+          </div>
+
           <div v-if="modelForm.free_quota_tokens > 0" class="space-y-1.5">
-            <div class="flex justify-between font-mono og-muted">
+            <div class="flex justify-between font-mono og-muted og-tabular">
               <span>
                 剩余 {{ Math.max(0, Math.min(100, Math.round(((modelForm.free_quota_tokens - modelForm.used_free_tokens) / modelForm.free_quota_tokens) * 100))) }}%
               </span>
@@ -10791,7 +11320,8 @@ onUnmounted(() => {
             </div>
             <div class="og-surface w-full h-2 rounded-full overflow-hidden">
               <div
-                class="h-full bg-indigo-500 transition-all"
+                class="h-full transition-all"
+                :class="modelForm.used_free_tokens >= modelForm.free_quota_tokens ? 'bg-rose-500' : 'bg-indigo-500'"
                 :style="{ width: Math.max(0, Math.min(100, ((modelForm.free_quota_tokens - modelForm.used_free_tokens) / modelForm.free_quota_tokens) * 100)) + '%' }"
               />
             </div>
@@ -11028,12 +11558,13 @@ onUnmounted(() => {
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label class="block og-muted mb-1">计划下线时间（本地时间）</label>
+            <div class="space-y-2">
+              <label class="block og-muted">计划下线时间（本地时间）</label>
               <div class="flex items-center gap-1.5">
                 <input
                   v-model="modelForm.sunset_at_local"
                   type="datetime-local"
+                  :class="isSunsetTimePast ? 'og-input-error' : ''"
                   class="og-input flex-1 border rounded-lg px-3 py-2 font-mono"
                 />
                 <button
@@ -11045,6 +11576,29 @@ onUnmounted(() => {
                 >
                   清除
                 </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-for="sp in [
+                    { id: '24h' as const, l: '+24h' },
+                    { id: '7d' as const, l: '+7天' },
+                    { id: '30d' as const, l: '+30天' },
+                    { id: 'month_end' as const, l: '本月底' },
+                  ]"
+                  :key="sp.id"
+                  type="button"
+                  @click="applySunsetQuickPreset(sp.id)"
+                  class="og-btn-ghost px-2 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer"
+                >
+                  {{ sp.l }}
+                </button>
+              </div>
+              <div
+                v-if="isSunsetTimePast"
+                role="alert"
+                class="og-badge-danger rounded-lg px-2.5 py-1.5 text-[11px] leading-snug"
+              >
+                ⚠ 所选下线时间早于或等于当前时间，保存后可能立即触发下线通知或自动停用
               </div>
             </div>
 
@@ -11093,9 +11647,13 @@ onUnmounted(() => {
               <label class="block og-muted mb-1">推荐替代模型（选填）</label>
               <input
                 v-model="modelForm.sunset_replacement_model"
+                list="og-sunset-replacement-models"
                 placeholder="例如 deepseek-chat / qwen-max"
                 class="og-input w-full border rounded-lg px-3 py-2 font-mono"
               />
+              <datalist id="og-sunset-replacement-models">
+                <option v-for="cand in sunsetReplacementCandidates" :key="'srep-' + cand" :value="cand" />
+              </datalist>
             </div>
             <div>
               <label class="block og-muted mb-1">迁移说明 / 备注（选填）</label>
@@ -11210,10 +11768,10 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Row 2: Filter Bar -->
+        <!-- Row 2: Filter Bar (R3-UI-03 / R3-UE-04) -->
         <div class="og-card border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex flex-wrap items-center gap-2">
-            <div class="og-search-box w-56">
+            <div class="og-search-box w-52">
               <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
               <input
                 v-model="pluginSearchQuery"
@@ -11238,10 +11796,31 @@ onUnmounted(() => {
                 {{ pst.label }}
               </button>
             </div>
+            <div class="flex flex-wrap p-0.5 rounded-lg og-surface border" role="group" aria-label="按微内核阶段筛选">
+              <button
+                type="button"
+                @click="pluginStageFilter = 'all'"
+                :class="pluginStageFilter === 'all' ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-1 rounded-md cursor-pointer font-medium transition"
+              >
+                全部阶段
+              </button>
+              <button
+                v-for="st in PIPELINE_STAGE_META"
+                :key="'psf-' + st.id"
+                type="button"
+                @click="pluginStageFilter = st.id"
+                :title="`${st.title} (${st.range})`"
+                :class="pluginStageFilter === st.id ? 'og-seg-active' : 'og-muted'"
+                class="px-2 py-1 rounded-md cursor-pointer font-mono font-medium transition"
+              >
+                S{{ st.order }}
+              </button>
+            </div>
             <button
-              v-if="pluginSearchQuery || pluginStatusFilter !== 'all'"
+              v-if="pluginSearchQuery || pluginStatusFilter !== 'all' || pluginStageFilter !== 'all' || pluginOnlyOverridden"
               type="button"
-              @click="pluginSearchQuery = ''; pluginStatusFilter = 'all'"
+              @click="resetPluginFilters"
               class="og-btn-ghost px-2.5 py-1.5 rounded-lg border cursor-pointer"
             >
               重置筛选
@@ -11249,12 +11828,56 @@ onUnmounted(() => {
           </div>
           <div class="flex items-center gap-2">
             <span class="og-muted">生效范围：</span>
-            <select v-model="pluginScope" @change="loadPlugins" aria-label="策略生效范围" class="og-input border rounded-lg px-3 py-1.5 cursor-pointer">
+            <select v-model="pluginScope" @change="onPluginScopeChange" aria-label="策略生效范围" class="og-input border rounded-lg px-3 py-1.5 cursor-pointer">
               <option value="global">全局默认</option>
               <option v-for="k in keys" :key="k.id" :value="`app:${k.id}`">
                 {{ k.name }} ({{ k.key_masked }})
               </option>
             </select>
+          </div>
+        </div>
+
+        <!-- App Override Context Banner (R3-UE-04) -->
+        <div
+          v-if="pluginScope !== 'global'"
+          class="og-callout-info rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <span class="og-badge-accent px-2 py-0.5 rounded font-medium shrink-0">应用独立覆盖视角</span>
+            <span class="font-semibold truncate">{{ activePluginScopeApp?.name || pluginScope }}</span>
+            <span v-if="activePluginScopeApp?.key_masked" class="font-mono og-muted text-[11px]">({{ activePluginScopeApp.key_masked }})</span>
+            <span
+              :class="overriddenPluginCount > 0 ? 'og-badge-warn' : 'og-surface og-muted border'"
+              class="px-2 py-0.5 rounded-full font-mono text-[11px] og-tabular"
+            >
+              {{ overriddenPluginCount > 0 ? `已覆盖 ${overriddenPluginCount} 项` : '全部继承全局默认' }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              @click="pluginOnlyOverridden = !pluginOnlyOverridden"
+              :class="pluginOnlyOverridden ? 'og-seg-active' : 'og-btn-ghost'"
+              class="px-2.5 py-1 rounded-lg border font-medium cursor-pointer transition"
+            >
+              仅看已覆盖{{ overriddenPluginCount > 0 ? ` (${overriddenPluginCount})` : '' }}
+            </button>
+            <button
+              v-if="overriddenPluginCount > 0 && can('plugins:write')"
+              type="button"
+              :disabled="pluginActionBusy"
+              @click="resetAllPluginOverrides"
+              class="og-badge-warn px-2.5 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+            >
+              一键还原全部默认
+            </button>
+            <button
+              type="button"
+              @click="pluginScope = 'global'; onPluginScopeChange()"
+              class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+            >
+              切回全局默认
+            </button>
           </div>
         </div>
 
@@ -11352,9 +11975,10 @@ onUnmounted(() => {
         <!-- Categorized Policy Card Wall (2~3 Columns) -->
         <div v-if="!groupedPlugins.length" class="og-card border rounded-2xl py-14 text-center space-y-2.5 text-xs">
           <div class="font-medium">没有匹配当前筛选条件的策略插件</div>
-          <div class="og-muted">可清空搜索词或切换状态筛选查看全部可用插件。</div>
+          <div class="og-muted">可清空搜索词、阶段筛选或覆盖筛选查看全部可用插件。</div>
           <button
-            @click="pluginSearchQuery = ''; pluginStatusFilter = 'all'"
+            type="button"
+            @click="resetPluginFilters"
             class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer"
           >
             重置筛选条件
@@ -11387,94 +12011,105 @@ onUnmounted(() => {
               @keydown.enter.prevent="openPluginDrawer(p)"
               @keydown.space.prevent="openPluginDrawer(p)"
               :class="p.enabled ? '' : 'opacity-70'"
-              class="og-model-card border rounded-2xl p-5 flex flex-col justify-between gap-4 cursor-pointer"
+              class="og-model-card border rounded-2xl overflow-hidden flex flex-col cursor-pointer"
             >
-              <div class="space-y-3">
-                <div class="flex items-start justify-between gap-3">
-                  <div class="flex items-center gap-3 min-w-0">
-                    <div
-                      :class="pluginMeta(p.name).tone"
-                      class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
-                    >
-                      <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <path v-for="(d, pi) in pluginMeta(p.name).iconPaths" :key="pi" :d="d" />
-                      </svg>
-                    </div>
-                    <div class="min-w-0">
-                      <div class="font-semibold text-sm truncate">{{ p.title }}</div>
-                      <div class="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                        <span class="og-surface border px-1.5 py-0.5 rounded font-mono og-muted">P{{ p.priority }}</span>
-                        <span :class="p.fail_mode === 'closed' ? 'og-badge-danger' : 'og-badge-success'" class="px-1.5 py-0.5 rounded">
-                          {{ p.fail_mode === 'closed' ? '异常阻断' : '异常放行' }}
-                        </span>
-                        <span
-                          v-if="p.kernel_invariant"
-                          class="og-badge-accent px-1.5 py-0.5 rounded inline-flex items-center gap-1"
-                          title="微内核刚性保障核心组件，受内核并发/预算不变量保护"
-                        >
-                          <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                          <span>内核刚性</span>
-                        </span>
-                        <span v-if="p.is_external" class="og-badge-accent px-1.5 py-0.5 rounded">外部扩展</span>
-                        <span v-if="p.overridden" class="og-badge-warn px-1.5 py-0.5 rounded">应用覆盖</span>
+              <div
+                class="h-[2.5px] w-full shrink-0"
+                :class="p.overridden ? 'bg-amber-500' : p.fail_mode === 'closed' ? 'bg-rose-500' : 'bg-emerald-500'"
+              />
+              <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+                <div class="space-y-2.5">
+                  <!-- Line 1: Icon + Title + Switch -->
+                  <div class="flex items-center justify-between gap-3">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                      <div
+                        :class="pluginMeta(p.name).tone"
+                        class="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                      >
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                          <path v-for="(d, pi) in pluginMeta(p.name).iconPaths" :key="pi" :d="d" />
+                        </svg>
                       </div>
+                      <div class="font-semibold text-sm truncate" :title="p.title">{{ p.title }}</div>
                     </div>
+
+                    <button
+                      v-if="pluginScope === 'global' ? canEditGlobalPlugins : can('plugins:write')"
+                      type="button"
+                      role="switch"
+                      :aria-checked="p.enabled"
+                      :aria-label="`${p.title} ${p.enabled ? '已启用' : '已停用'}`"
+                      @click.stop="togglePlugin(p)"
+                      :data-on="String(p.enabled)"
+                      :title="p.enabled ? '点击停用' : '点击启用'"
+                      class="og-switch shrink-0"
+                    >
+                      <span class="og-switch-knob" />
+                    </button>
+                  </div>
+
+                  <!-- Line 2: Clean aligned meta pills -->
+                  <div class="flex items-center gap-1.5 flex-wrap min-h-[1.375rem]">
+                    <span class="og-surface border px-1.5 py-0.5 rounded font-mono og-muted text-[11px] og-tabular">P{{ p.priority }}</span>
+                    <span :class="p.fail_mode === 'closed' ? 'og-badge-danger' : 'og-badge-success'" class="px-1.5 py-0.5 rounded text-[11px]">
+                      {{ p.fail_mode === 'closed' ? '异常阻断' : '异常放行' }}
+                    </span>
+                    <span
+                      v-if="p.kernel_invariant"
+                      class="og-badge-accent px-1.5 py-0.5 rounded text-[11px] inline-flex items-center gap-1"
+                      title="微内核刚性保障核心组件，受内核并发/预算不变量保护"
+                    >
+                      <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                      <span>内核刚性</span>
+                    </span>
+                    <span v-if="p.is_external" class="og-badge-accent px-1.5 py-0.5 rounded text-[11px]">外部扩展</span>
+                    <span v-if="p.overridden" class="og-badge-warn px-1.5 py-0.5 rounded text-[11px]">应用覆盖</span>
+                  </div>
+
+                  <p class="og-muted leading-relaxed line-clamp-2 min-h-[2.5rem]">
+                    {{ p.description }}
+                  </p>
+                </div>
+
+                <div class="pt-3 border-t og-border flex items-center justify-between gap-2" @click.stop>
+                  <div class="flex items-center gap-1">
+                    <button
+                      v-if="pluginScope === 'global' && canEditGlobalPlugins"
+                      type="button"
+                      @click="shiftPriority(p, -5)"
+                      title="提高执行优先级"
+                      class="og-btn-ghost px-2 py-1 rounded-md border font-mono cursor-pointer"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      v-if="pluginScope === 'global' && canEditGlobalPlugins"
+                      type="button"
+                      @click="shiftPriority(p, 5)"
+                      title="降低执行优先级"
+                      class="og-btn-ghost px-2 py-1 rounded-md border font-mono cursor-pointer"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      v-if="p.overridden && pluginScope !== 'global' && can('plugins:write')"
+                      type="button"
+                      @click="clearPluginOverride(p)"
+                      class="og-btn-ghost px-2 py-1 rounded-md border og-muted cursor-pointer"
+                    >
+                      还原默认
+                    </button>
                   </div>
 
                   <button
-                    v-if="pluginScope === 'global' ? canEditGlobalPlugins : can('plugins:write')"
                     type="button"
-                    role="switch"
-                    :aria-checked="p.enabled"
-                    :aria-label="`${p.title} ${p.enabled ? '已启用' : '已停用'}`"
-                    @click.stop="togglePlugin(p)"
-                    :data-on="String(p.enabled)"
-                    :title="p.enabled ? '点击停用' : '点击启用'"
-                    class="og-switch mt-1"
+                    @click="openPluginDrawer(p)"
+                    class="font-medium hover:underline cursor-pointer"
+                    style="color: var(--og-accent-text)"
                   >
-                    <span class="og-switch-knob" />
+                    配置参数 →
                   </button>
                 </div>
-
-                <p class="og-muted leading-relaxed line-clamp-2 min-h-[2.5rem]">
-                  {{ p.description }}
-                </p>
-              </div>
-
-              <div class="pt-3 border-t og-border flex items-center justify-between gap-2" @click.stop>
-                <div class="flex items-center gap-1">
-                  <button
-                    v-if="pluginScope === 'global' && canEditGlobalPlugins"
-                    @click="shiftPriority(p, -5)"
-                    title="提高执行优先级"
-                    class="og-btn-ghost px-2 py-1 rounded-md border font-mono cursor-pointer"
-                  >
-                    ↑
-                  </button>
-                  <button
-                    v-if="pluginScope === 'global' && canEditGlobalPlugins"
-                    @click="shiftPriority(p, 5)"
-                    title="降低执行优先级"
-                    class="og-btn-ghost px-2 py-1 rounded-md border font-mono cursor-pointer"
-                  >
-                    ↓
-                  </button>
-                  <button
-                    v-if="p.overridden && pluginScope !== 'global' && can('plugins:write')"
-                    @click="clearPluginOverride(p)"
-                    class="og-btn-ghost px-2 py-1 rounded-md border og-muted cursor-pointer"
-                  >
-                    还原默认
-                  </button>
-                </div>
-
-                <button
-                  @click="openPluginDrawer(p)"
-                  class="font-medium hover:underline cursor-pointer"
-                  style="color: var(--og-accent-text)"
-                >
-                  配置参数 →
-                </button>
               </div>
             </div>
           </div>
@@ -11534,8 +12169,28 @@ onUnmounted(() => {
               提示：当前仅开关支持按应用覆盖；此处详细参数保存后将作用于全局策略配置。
             </div>
 
-            <!-- Editable Execution Priority & Fail Mode (Global Scope) -->
-            <div class="og-surface border rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <!-- Editable Execution Priority & Visual Fail Mode Cards (R3-UI-04 / R3-UE-05) -->
+            <div class="og-surface border rounded-xl p-3.5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-semibold">执行与容错策略</span>
+                  <span
+                    v-if="hasPluginFactoryDefaults && pluginDiffFromDefaultCount > 0"
+                    class="og-badge-warn px-2 py-0.5 rounded-full font-mono text-[10px] og-tabular"
+                  >
+                    已偏离默认 {{ pluginDiffFromDefaultCount }} 项
+                  </span>
+                </div>
+                <button
+                  v-if="canEditGlobalPlugins && hasPluginFactoryDefaults && pluginDiffFromDefaultCount > 0"
+                  type="button"
+                  @click="restorePluginFactoryDefaults"
+                  class="og-btn-ghost px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer"
+                >
+                  恢复出厂默认
+                </button>
+              </div>
+
               <div>
                 <label class="block font-medium mb-1">
                   阶段内优先级 (P{{ selectedPlugin.stage_priority_min ?? 1 }}~P{{ selectedPlugin.stage_priority_max ?? 99 }}，越小越先)
@@ -11552,16 +12207,55 @@ onUnmounted(() => {
                   所属锁定阶段：{{ selectedPlugin.stage_title }}（禁止跨阶段越界）
                 </div>
               </div>
+
               <div>
-                <label class="block font-medium mb-1">异常容错策略 (Fail Mode)</label>
-                <select
-                  v-model="pluginFailModeDraft"
-                  :disabled="!canEditGlobalPlugins || pluginScope !== 'global'"
-                  class="og-input w-full border rounded-lg px-3 py-1.5 cursor-pointer disabled:opacity-60"
-                >
-                  <option value="open">Fail-Open（插件异常时跳过放行）</option>
-                  <option value="closed">Fail-Closed（插件异常时阻断请求）</option>
-                </select>
+                <label class="block font-medium mb-1.5">异常容错策略 (Fail Mode)</label>
+                <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label="异常容错策略">
+                  <button
+                    type="button"
+                    role="radio"
+                    :aria-checked="pluginFailModeDraft === 'closed'"
+                    :disabled="!canEditGlobalPlugins || pluginScope !== 'global'"
+                    @click="pluginFailModeDraft = 'closed'"
+                    :class="
+                      pluginFailModeDraft === 'closed'
+                        ? 'og-badge-danger ring-1 ring-[var(--og-danger-text)]'
+                        : 'og-card border og-border og-muted hover:text-[var(--og-text)]'
+                    "
+                    class="rounded-xl p-2.5 text-left transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed space-y-1"
+                  >
+                    <div class="flex items-center justify-between gap-1.5">
+                      <span class="font-semibold flex items-center gap-1.5">
+                        <span class="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                        <span>Fail-Closed · 阻断</span>
+                      </span>
+                      <span v-if="pluginFailModeDraft === 'closed'" class="font-mono text-[10px]">✓</span>
+                    </div>
+                    <div class="text-[11px] opacity-85 leading-snug">插件异常时立即阻断请求</div>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    :aria-checked="pluginFailModeDraft === 'open'"
+                    :disabled="!canEditGlobalPlugins || pluginScope !== 'global'"
+                    @click="pluginFailModeDraft = 'open'"
+                    :class="
+                      pluginFailModeDraft === 'open'
+                        ? 'og-badge-success ring-1 ring-[var(--og-success-text)]'
+                        : 'og-card border og-border og-muted hover:text-[var(--og-text)]'
+                    "
+                    class="rounded-xl p-2.5 text-left transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed space-y-1"
+                  >
+                    <div class="flex items-center justify-between gap-1.5">
+                      <span class="font-semibold flex items-center gap-1.5">
+                        <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                        <span>Fail-Open · 放行</span>
+                      </span>
+                      <span v-if="pluginFailModeDraft === 'open'" class="font-mono text-[10px]">✓</span>
+                    </div>
+                    <div class="text-[11px] opacity-85 leading-snug">插件异常时跳过并继续放行</div>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -11588,7 +12282,7 @@ onUnmounted(() => {
               <span v-else class="og-surface border px-2 py-0.5 rounded font-mono og-muted text-[11px]">JSON 模式</span>
             </div>
 
-            <!-- Visual Parameter Form with Descriptions -->
+            <!-- Visual Parameter Form with Right-Aligned .og-code Key Pills (R3-UI-04 / R3-UE-05) -->
             <div v-if="pluginConfigMode === 'form' && selectedPlugin.config_schema?.length" class="space-y-3">
               <div
                 v-for="field in selectedPlugin.config_schema"
@@ -11596,10 +12290,10 @@ onUnmounted(() => {
                 class="og-surface border rounded-xl p-3.5 space-y-1.5"
               >
                 <div v-if="field.type === 'boolean'" class="flex items-start justify-between gap-3">
-                  <div class="space-y-0.5 min-w-0">
-                    <div class="flex items-center gap-1.5 flex-wrap">
+                  <div class="space-y-1 min-w-0 flex-1">
+                    <div class="flex items-center justify-between gap-2">
                       <span class="font-medium">{{ field.label }}</span>
-                      <span class="font-mono og-muted">{{ field.key }}</span>
+                      <code class="og-code border px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0">{{ field.key }}</code>
                     </div>
                     <div class="og-muted leading-relaxed">{{ field.description }}</div>
                   </div>
@@ -11618,34 +12312,17 @@ onUnmounted(() => {
                 </div>
 
                 <template v-else-if="field.type === 'integer' || field.type === 'number'">
-                  <div class="flex items-center gap-1.5 flex-wrap">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-medium">{{ field.label }}</span>
-                    <span class="font-mono og-muted">{{ field.key }}</span>
+                    <code class="og-code border px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0">{{ field.key }}</code>
                   </div>
                   <div class="og-muted leading-relaxed">{{ field.description }}</div>
                   <div class="flex items-center gap-2 pt-1">
                     <input
                       :disabled="!canEditGlobalPlugins"
                       :value="configFormDraft[field.key] ?? ''"
-                      @input="
-                        const str = ($event.target as HTMLInputElement).value.trim();
-                        if (str === '' || str === '-' || str.endsWith('.')) {
-                          configFormDraft[field.key] = str;
-                        } else {
-                          const raw = Number(str);
-                          if (Number.isFinite(raw)) {
-                            configFormDraft[field.key] = field.type === 'integer' ? Math.round(raw) : raw;
-                          }
-                        }
-                      "
-                      @blur="
-                        const raw = Number(configFormDraft[field.key]);
-                        if (configFormDraft[field.key] !== '' && Number.isFinite(raw)) {
-                          configFormDraft[field.key] = field.type === 'integer' ? Math.round(raw) : raw;
-                        } else if (configFormDraft[field.key] === '-' || String(configFormDraft[field.key] ?? '').endsWith('.')) {
-                          configFormDraft[field.key] = '';
-                        }
-                      "
+                      @input="onPluginNumberInput(field, $event)"
+                      @blur="onPluginNumberBlur(field)"
                       type="number"
                       :min="field.min"
                       :max="field.max"
@@ -11657,9 +12334,9 @@ onUnmounted(() => {
                 </template>
 
                 <template v-else-if="field.type === 'select'">
-                  <div class="flex items-center gap-1.5 flex-wrap">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-medium">{{ field.label }}</span>
-                    <span class="font-mono og-muted">{{ field.key }}</span>
+                    <code class="og-code border px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0">{{ field.key }}</code>
                   </div>
                   <div class="og-muted leading-relaxed">{{ field.description }}</div>
                   <select
@@ -11675,9 +12352,9 @@ onUnmounted(() => {
                 </template>
 
                 <template v-else-if="field.type === 'string_list'">
-                  <div class="flex items-center gap-1.5 flex-wrap">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-medium">{{ field.label }}</span>
-                    <span class="font-mono og-muted">{{ field.key }}</span>
+                    <code class="og-code border px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0">{{ field.key }}</code>
                   </div>
                   <div class="og-muted leading-relaxed">{{ field.description }}</div>
                   <textarea
@@ -11685,14 +12362,18 @@ onUnmounted(() => {
                     :value="getStringListDraft(field.key)"
                     @input="setStringListDraft(field.key, ($event.target as HTMLTextAreaElement).value)"
                     rows="5"
+                    placeholder="每行输入 1 项，空行将被自动忽略..."
                     class="og-input w-full border rounded-lg p-2.5 font-mono text-xs leading-relaxed disabled:opacity-60"
                   />
+                  <div class="flex items-center justify-between text-[11px] og-muted font-mono og-tabular">
+                    <span>共 {{ getStringListCount(field.key) }} 条 · 每行 1 项</span>
+                  </div>
                 </template>
 
                 <template v-else>
-                  <div class="flex items-center gap-1.5 flex-wrap">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-medium">{{ field.label }}</span>
-                    <span class="font-mono og-muted">{{ field.key }}</span>
+                    <code class="og-code border px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0">{{ field.key }}</code>
                   </div>
                   <div class="og-muted leading-relaxed">{{ field.description }}</div>
                   <input
@@ -11830,19 +12511,29 @@ onUnmounted(() => {
           </div>
 
           <!-- Drawer Footer -->
-          <div class="p-4 border-t og-border flex items-center justify-end gap-2 shrink-0">
-            <button type="button" @click="closePluginDrawer" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
-              取消
-            </button>
+          <div class="p-4 border-t og-border flex items-center justify-between gap-2 shrink-0">
             <button
-              v-if="canEditGlobalPlugins"
               type="button"
               :disabled="crudSaving"
-              @click="savePluginConfig"
-              class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+              @click="saveAndDryRunPlugin"
+              class="og-badge-success px-3.5 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50"
             >
-              {{ crudSaving ? '保存中...' : '保存配置' }}
+              {{ canEditGlobalPlugins && isPluginDrawerDirty ? '保存并演练' : '仿真演练' }}
             </button>
+            <div class="flex items-center gap-2">
+              <button type="button" @click="closePluginDrawer" class="og-btn-ghost px-4 py-2 rounded-lg border cursor-pointer">
+                取消
+              </button>
+              <button
+                v-if="canEditGlobalPlugins"
+                type="button"
+                :disabled="crudSaving"
+                @click="savePluginConfig()"
+                class="og-btn-primary px-4 py-2 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+              >
+                {{ crudSaving ? '保存中...' : '保存配置' }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -13086,7 +13777,7 @@ onUnmounted(() => {
 
         <!-- Actionable Real-Time Health Alerts & 3-Step Quick Onboarding -->
         <div
-          v-if="openCircuitKeys.length || nearBudgetApps.length || urgentSunsets.length || !hasRealReadyProvider"
+          v-if="openCircuitKeys.length || nearBudgetApps.length || urgentSunsets.length || (!hasRealReadyProvider && !onboardingDismissed)"
           class="space-y-2 text-xs"
         >
           <div
@@ -13153,7 +13844,7 @@ onUnmounted(() => {
           </div>
 
           <div
-            v-if="!hasRealReadyProvider"
+            v-if="!hasRealReadyProvider && !onboardingDismissed"
             class="og-card border rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
           >
             <div class="flex flex-wrap items-center gap-2">
@@ -13163,33 +13854,50 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center gap-2">
               <button
                 v-if="can('providers:read')"
+                type="button"
                 @click="activeTab = 'providers'"
-                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+                :class="hasRealReadyProvider ? 'og-badge-success' : 'og-badge-accent'"
+                class="px-2.5 py-1 rounded-lg font-medium cursor-pointer"
               >
-                ① 填供应商 Key
+                {{ hasRealReadyProvider ? '✓ 填供应商 Key' : '① 填供应商 Key' }}
               </button>
               <span class="og-muted">→</span>
               <button
                 v-if="can('apps:read')"
+                type="button"
                 @click="activeTab = 'keys'"
-                class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer"
+                :class="keys.length > 0 ? 'og-badge-success' : hasRealReadyProvider ? 'og-badge-accent' : 'og-btn-ghost border'"
+                class="px-2.5 py-1 rounded-lg font-medium cursor-pointer"
               >
-                ② 创建应用拿 Key
+                {{ keys.length > 0 ? '✓ 创建应用拿 Key' : '② 创建应用拿 Key' }}
               </button>
               <span class="og-muted">→</span>
               <button
                 v-if="keys.length"
+                type="button"
                 @click="openSdkGuide(keys[0])"
-                class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+                :class="(stats?.total_requests || 0) > 0 ? 'og-badge-success' : hasRealReadyProvider ? 'og-badge-accent' : 'og-btn-ghost border'"
+                class="px-2.5 py-1 rounded-lg font-medium cursor-pointer"
               >
-                ③ 复制 SDK 代码
+                {{ (stats?.total_requests || 0) > 0 ? '✓ 复制 SDK 代码' : '③ 复制 SDK 代码' }}
               </button>
               <button
                 v-else-if="can('tester:use')"
+                type="button"
                 @click="activeTab = 'tester'"
-                class="og-badge-accent px-2.5 py-1 rounded-lg font-medium cursor-pointer"
+                :class="(stats?.total_requests || 0) > 0 ? 'og-badge-success' : 'og-btn-ghost border'"
+                class="px-2.5 py-1 rounded-lg font-medium cursor-pointer"
               >
-                ③ 在线调试验证
+                {{ (stats?.total_requests || 0) > 0 ? '✓ 在线调试验证' : '③ 在线调试验证' }}
+              </button>
+              <button
+                type="button"
+                @click="dismissOnboarding"
+                class="og-icon-btn ml-1"
+                title="本次会话不再显示"
+                aria-label="关闭快速接入引导"
+              >
+                ✕
               </button>
             </div>
           </div>
@@ -16331,7 +17039,14 @@ onUnmounted(() => {
             </div>
             <div>
               <label class="block og-muted mb-1">原密码 <span class="og-required">*</span></label>
-              <input v-model="changePwdForm.old_password" :type="showChangePwdPlain ? 'text' : 'password'" autocomplete="current-password" class="og-input w-full border rounded-lg px-3 py-2" />
+              <input
+                v-model="changePwdForm.old_password"
+                :type="showChangePwdPlain ? 'text' : 'password'"
+                autocomplete="current-password"
+                @keydown="onChangePwdKeyEvent"
+                @keyup="onChangePwdKeyEvent"
+                class="og-input w-full border rounded-lg px-3 py-2"
+              />
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
@@ -16340,15 +17055,24 @@ onUnmounted(() => {
                   v-model="changePwdForm.new_password"
                   :type="showChangePwdPlain ? 'text' : 'password'"
                   autocomplete="new-password"
-                  :class="changePwdForm.new_password.length > 0 && changePwdForm.new_password.length < 6 ? 'og-input-error' : ''"
+                  @keydown="onChangePwdKeyEvent"
+                  @keyup="onChangePwdKeyEvent"
+                  :class="(changePwdForm.new_password.length > 0 && changePwdForm.new_password.trim().length < 6) || isSameAsOldPwd ? 'og-input-error' : ''"
                   class="og-input w-full border rounded-lg px-3 py-2"
                 />
                 <div
-                  v-if="changePwdForm.new_password.length > 0 && changePwdForm.new_password.length < 6"
+                  v-if="changePwdForm.new_password.length > 0 && changePwdForm.new_password.trim().length < 6"
                   class="text-[11px] mt-1"
                   style="color: var(--og-danger-text)"
                 >
-                  至少需要 6 位字符
+                  至少需要 6 位非空白字符
+                </div>
+                <div
+                  v-else-if="isSameAsOldPwd"
+                  class="text-[11px] mt-1"
+                  style="color: var(--og-danger-text)"
+                >
+                  新密码不能与原密码相同
                 </div>
               </div>
               <div>
@@ -16357,6 +17081,8 @@ onUnmounted(() => {
                   v-model="changePwdForm.confirm_password"
                   :type="showChangePwdPlain ? 'text' : 'password'"
                   autocomplete="new-password"
+                  @keydown="onChangePwdKeyEvent"
+                  @keyup="onChangePwdKeyEvent"
                   :class="changePwdForm.confirm_password.length > 0 && changePwdForm.new_password !== changePwdForm.confirm_password ? 'og-input-error' : ''"
                   class="og-input w-full border rounded-lg px-3 py-2"
                 />
@@ -16369,10 +17095,28 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
+            <!-- 3-Level Password Strength Meter & CapsLock Warning (R3-UE-10) -->
+            <div v-if="changePwdForm.new_password.length > 0" class="space-y-1">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="og-muted">密码强度</span>
+                <span class="font-semibold" :style="{ color: changePwdStrength.colorVar }">{{ changePwdStrength.label }}</span>
+              </div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <div
+                  v-for="seg in [1, 2, 3]"
+                  :key="'pwd-str-' + seg"
+                  class="h-1.5 rounded-full transition-colors"
+                  :class="changePwdStrength.level >= seg ? changePwdStrength.barClass : 'og-surface'"
+                />
+              </div>
+            </div>
+            <div v-if="pwdCapsLockOn" class="text-[11px] font-medium" style="color: var(--og-warn-text)">
+              ⚠ 已开启大写锁定 (Caps Lock)，请注意密码大小写
+            </div>
             <div class="flex justify-end">
               <button
                 type="submit"
-                :disabled="pwdSaving || changePwdForm.new_password.length < 6 || changePwdForm.new_password !== changePwdForm.confirm_password"
+                :disabled="pwdSaving || !changePwdForm.old_password || changePwdForm.new_password.trim().length < 6 || isSameAsOldPwd || changePwdForm.new_password !== changePwdForm.confirm_password"
                 class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
               >
                 {{ pwdSaving ? '修改中...' : '确认修改密码' }}
@@ -16664,22 +17408,43 @@ onUnmounted(() => {
     </div>
     </Transition>
 
-    <!-- ==================== MODAL: PROVIDER API KEY ==================== -->
+    <!-- ==================== MODAL: PROVIDER API KEY (R3-UI-02) ==================== -->
     <Transition name="og-modal">
-    <div v-if="showProvKeyModal" @click.self="!crudSaving && (showProvKeyModal = false)" role="dialog" aria-modal="true" aria-label="供应商 API Key 配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
-      <form @submit.prevent="saveProvKey" class="og-card og-modal-panel border rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl">
-        <div class="flex items-center justify-between">
-          <h3 class="font-semibold text-sm">{{ editingProvKeyId ? '编辑 API Key' : '添加 API Key' }}</h3>
-          <button type="button" aria-label="关闭" @click="showProvKeyModal = false" class="og-icon-btn">✕</button>
+    <div v-if="showProvKeyModal" @click.self="closeProvKeyModal" role="dialog" aria-modal="true" aria-label="供应商 API Key 配置" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-4 text-xs">
+      <form @submit.prevent="saveProvKey" class="og-card og-modal-panel border rounded-xl max-w-md w-full p-0 overflow-hidden shadow-xl">
+        <div class="px-5 py-4 border-b og-border flex items-center justify-between">
+          <div>
+            <h3 class="font-semibold text-sm">{{ editingProvKeyId ? '编辑 API Key' : '添加 API Key' }}</h3>
+            <div v-if="selectedProvider" class="og-muted text-[11px] mt-0.5">{{ selectedProvider.name }}</div>
+          </div>
+          <button type="button" aria-label="关闭" @click="closeProvKeyModal" class="og-icon-btn">✕</button>
         </div>
-        <div class="space-y-3">
+        <div class="p-5 space-y-3.5">
           <div>
             <label class="block og-muted mb-1">标签 <span class="og-required">*</span></label>
             <input v-model="provKeyForm.label" autocomplete="off" placeholder="主Key / 备Key" class="og-input w-full border rounded-lg px-3 py-2" />
           </div>
           <div>
             <label class="block og-muted mb-1">密钥 {{ editingProvKeyId ? '（留空不变）' : '' }}</label>
-            <input v-model="provKeyForm.api_key" type="password" autocomplete="new-password" placeholder="sk-..." class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
+            <div class="relative">
+              <input
+                v-model="provKeyForm.api_key"
+                :type="showProvKeyPlain ? 'text' : 'password'"
+                autocomplete="new-password"
+                placeholder="sk-..."
+                class="og-input w-full border rounded-lg pl-3 pr-9 py-2 font-mono"
+              />
+              <button
+                type="button"
+                @click="showProvKeyPlain = !showProvKeyPlain"
+                class="og-icon-btn absolute right-1 top-1/2 -translate-y-1/2"
+                :title="showProvKeyPlain ? '隐藏密钥' : '显示密钥'"
+                :aria-label="showProvKeyPlain ? '隐藏密钥' : '显示密钥'"
+              >
+                <svg v-if="!showProvKeyPlain" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg v-else class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+            </div>
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div>
@@ -16691,13 +17456,19 @@ onUnmounted(() => {
               <input v-model.number="provKeyForm.weight" type="number" min="1" max="100" class="og-input w-full border rounded-lg px-3 py-2 font-mono" />
             </div>
           </div>
+          <div class="og-surface border rounded-lg px-3 py-2 text-[11px] og-muted flex items-center gap-2 font-mono og-tabular">
+            <span class="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
+            <span>
+              将以 <strong class="text-[var(--og-text)]">#{{ Math.max(1, Number(provKeyForm.priority) || 1) }}</strong> 优先级参与故障转移，同级权重 <strong class="text-[var(--og-text)]">W{{ Math.max(1, Math.min(100, Number(provKeyForm.weight) || 1)) }}</strong>
+            </span>
+          </div>
           <label class="flex items-center gap-2 cursor-pointer">
             <input v-model="provKeyForm.enabled" type="checkbox" />
-            <span>启用</span>
+            <span>启用该 API Key</span>
           </label>
         </div>
-        <div class="flex justify-end gap-2">
-          <button type="button" @click="showProvKeyModal = false" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
+        <div class="px-5 py-3.5 border-t og-border og-surface flex justify-end gap-2">
+          <button type="button" @click="closeProvKeyModal" class="og-btn-ghost px-3 py-1.5 rounded-lg border cursor-pointer">取消</button>
           <button type="submit" :disabled="crudSaving" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">{{ crudSaving ? '保存中...' : '保存' }}</button>
         </div>
       </form>
@@ -17010,9 +17781,9 @@ onUnmounted(() => {
             <div v-else class="space-y-1.5">
               <div
                 v-if="activeExtFilename && !extPluginFiles.some((f) => f.filename === activeExtFilename)"
-                class="og-nav-active w-full px-3 py-2 rounded-lg border text-left font-mono flex items-center justify-between gap-2"
+                class="og-nav-active w-full px-3 py-2 rounded-lg border text-left font-mono flex items-center justify-between gap-2 overflow-hidden"
               >
-                <span class="truncate">{{ activeExtFilename }}</span>
+                <span class="truncate min-w-0">{{ activeExtFilename }}</span>
                 <span class="og-badge-warn px-1.5 py-0.5 rounded text-[10px] shrink-0">草稿</span>
               </div>
               <button
@@ -17021,53 +17792,60 @@ onUnmounted(() => {
                 type="button"
                 @click="selectExtPluginFile(f)"
                 :class="activeExtFilename === f.filename ? 'og-nav-active' : 'og-surface og-row-hover border-transparent'"
-                class="w-full px-3 py-2 rounded-lg border text-left font-mono flex items-center justify-between gap-2 cursor-pointer"
+                class="w-full px-3 py-2 rounded-lg border text-left font-mono flex items-center justify-between gap-2 overflow-hidden cursor-pointer"
               >
-                <span class="truncate">{{ f.filename }}</span>
+                <span class="truncate min-w-0">{{ f.filename }}</span>
                 <span class="og-muted text-[10px] shrink-0">{{ f.size_bytes }}B</span>
               </button>
             </div>
           </div>
 
-          <!-- Right Code Editor -->
-          <div class="md:col-span-8 p-4 flex flex-col gap-2.5 min-h-0">
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-mono font-semibold" style="color: var(--og-accent-text)">
-                {{ activeExtFilename ? `plugins_ext/${activeExtFilename}` : '请选择或新建插件文件' }}
-              </span>
-              <button
-                v-if="activeExtFilename"
-                type="button"
-                @click="deleteActiveExtPlugin"
-                class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer"
-              >
-                {{ extPluginFiles.some((f) => f.filename === activeExtFilename) ? '删除文件' : '丢弃草稿' }}
-              </button>
-            </div>
-            <div class="flex-1 min-h-0 flex border rounded-xl overflow-hidden og-code">
-              <div
-                ref="extCodeGutterRef"
-                aria-hidden="true"
-                class="w-10 py-3.5 px-2 text-right font-mono text-xs leading-5 og-muted og-surface border-r og-border select-none overflow-hidden shrink-0 og-tabular"
-              >
-                <div v-for="ln in extCodeLineCount" :key="ln">{{ ln }}</div>
+          <!-- Right Code Editor (R3-UI-04) -->
+          <div class="md:col-span-8 p-4 flex flex-col gap-2 min-h-0">
+            <div class="og-code-frame flex-1 min-h-0 flex flex-col">
+              <div class="og-code-frame-bar">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="font-mono font-semibold truncate" style="color: var(--og-accent-text)">
+                    {{ activeExtFilename ? `plugins_ext/${activeExtFilename}` : '请选择或新建插件文件' }}
+                  </span>
+                  <span class="og-muted font-mono text-[10px] shrink-0 og-tabular">
+                    {{ extCodeLineCount }} 行 · {{ extCodeDraft.length }} 字符
+                  </span>
+                </div>
+                <button
+                  v-if="activeExtFilename"
+                  type="button"
+                  @click="deleteActiveExtPlugin"
+                  class="og-badge-danger px-2 py-0.5 rounded-md text-[11px] shrink-0 cursor-pointer"
+                >
+                  {{ extPluginFiles.some((f) => f.filename === activeExtFilename) ? '删除文件' : '丢弃草稿' }}
+                </button>
               </div>
-              <textarea
-                v-model="extCodeDraft"
-                :disabled="!activeExtFilename"
-                :placeholder="activeExtFilename ? '' : '请先在左侧选择已有插件文件，或输入名称新建插件文件'"
-                spellcheck="false"
-                wrap="off"
-                @scroll="syncExtCodeGutterScroll"
-                @keydown.tab.prevent="onExtCodeTab"
-                @keydown.ctrl.s.prevent="saveAndReloadExtPlugin"
-                @keydown.meta.s.prevent="saveAndReloadExtPlugin"
-                class="flex-1 w-full bg-transparent p-3.5 font-mono text-xs leading-5 whitespace-pre overflow-x-auto resize-none outline-none disabled:opacity-50"
-              />
+              <div class="flex-1 min-h-0 flex overflow-hidden og-code">
+                <div
+                  ref="extCodeGutterRef"
+                  aria-hidden="true"
+                  class="min-w-[3rem] py-3.5 px-2.5 text-right font-mono text-xs leading-5 og-muted og-surface border-r og-border select-none overflow-hidden shrink-0 og-tabular"
+                >
+                  <div v-for="ln in extCodeLineCount" :key="ln">{{ ln }}</div>
+                </div>
+                <textarea
+                  v-model="extCodeDraft"
+                  :disabled="!activeExtFilename"
+                  :placeholder="activeExtFilename ? '' : '请先在左侧选择已有插件文件，或输入名称新建插件文件'"
+                  spellcheck="false"
+                  wrap="off"
+                  @scroll="syncExtCodeGutterScroll"
+                  @keydown.tab.prevent="onExtCodeTab"
+                  @keydown.ctrl.s.prevent="saveAndReloadExtPlugin"
+                  @keydown.meta.s.prevent="saveAndReloadExtPlugin"
+                  class="flex-1 w-full bg-transparent p-3.5 font-mono text-xs leading-5 whitespace-pre overflow-x-auto resize-none outline-none disabled:opacity-50"
+                />
+              </div>
             </div>
             <div class="flex items-center justify-between text-[11px] og-muted font-mono">
               <span>Tab 插入 4 空格 · Ctrl+S / ⌘S 语法检查并热重载</span>
-              <span class="og-tabular">{{ extCodeLineCount }} 行 · {{ extCodeDraft.length }} 字符</span>
+              <span>Python AST 预检</span>
             </div>
           </div>
         </div>

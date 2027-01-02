@@ -32,8 +32,24 @@ const defaultAlwaysFree = ref(false)
 const defaultPriceIn = ref(2.0)
 const defaultPriceOut = ref(8.0)
 const defaultContext = ref(128000)
+const modelNamePrefix = ref('')
 
 const existingSet = computed(() => new Set(props.existingModelNames))
+
+function targetModelName(name: string): string {
+  const prefix = modelNamePrefix.value.trim()
+  return prefix ? `${prefix}${name}` : name
+}
+
+function isExistingModel(name: string): boolean {
+  return existingSet.value.has(targetModelName(name))
+}
+
+const probeNoteClass = computed(() => {
+  if (probeNote.value.includes('拉取失败')) return 'og-badge-danger'
+  if (probeNote.value.includes('成功')) return 'og-badge-success'
+  return 'og-callout-info'
+})
 
 const candidateModels = computed(() => {
   const all = new Set<string>(discoveredList.value)
@@ -47,23 +63,46 @@ const candidateModels = computed(() => {
 const filteredCandidateModels = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return candidateModels.value.filter((name) => {
-    if (hideExisting.value && existingSet.value.has(name)) return false
-    if (q && !name.toLowerCase().includes(q)) return false
+    if (hideExisting.value && isExistingModel(name)) return false
+    if (q) {
+      const target = targetModelName(name).toLowerCase()
+      if (!name.toLowerCase().includes(q) && !target.includes(q)) return false
+    }
     return true
   })
 })
 
 const validSelectedNames = computed(() => {
   const candSet = new Set(candidateModels.value)
-  return selectedNames.value.filter((m) => candSet.has(m) && !existingSet.value.has(m))
+  return selectedNames.value.filter((m) => candSet.has(m) && !isExistingModel(m))
 })
+
+const importStats = computed(() => {
+  let existing = 0
+  for (const name of candidateModels.value) {
+    if (isExistingModel(name)) existing++
+  }
+  return {
+    available: candidateModels.value.length - existing,
+    existing,
+    selected: validSelectedNames.value.length,
+  }
+})
+
+function candidateRowClass(name: string): string {
+  if (isExistingModel(name)) return 'opacity-55'
+  if (selectedNames.value.includes(name)) {
+    return 'cursor-pointer border-[var(--og-accent)] bg-[var(--og-accent-soft)]/60'
+  }
+  return 'cursor-pointer og-row-hover'
+}
 
 watch(customInput, (rawVal) => {
   const nextCustom = new Set(
     rawVal
       .split(/[\n,，]+/)
       .map((s) => s.trim())
-      .filter((s) => Boolean(s) && !existingSet.value.has(s))
+      .filter((s) => Boolean(s) && !isExistingModel(s))
   )
   const toAdd: string[] = []
   for (const name of nextCustom) {
@@ -95,7 +134,7 @@ async function probeUpstream() {
       probeNote.value = `拉取失败：${res.detail || '上游连接失败'}（未自动勾选，可检查 Key 后重试或手动粘贴导入）`
     } else if (res.models?.length) {
       discoveredList.value = Array.from(new Set([...res.models, ...discoveredList.value]))
-      const allNew = res.models.filter((m) => !existingSet.value.has(m))
+      const allNew = res.models.filter((m) => !isExistingModel(m))
       const newlyDiscovered = allNew.slice(0, 10)
       selectedNames.value = Array.from(new Set([...selectedNames.value, ...newlyDiscovered]))
       const capHint = allNew.length > 10 ? `，已自动勾选前 10 个未导入模型` : ''
@@ -117,7 +156,7 @@ function toggleSelect(name: string) {
 }
 
 function selectAllNew() {
-  const visibleNew = filteredCandidateModels.value.filter((m) => !existingSet.value.has(m))
+  const visibleNew = filteredCandidateModels.value.filter((m) => !isExistingModel(m))
   selectedNames.value = Array.from(new Set([...selectedNames.value, ...visibleNew]))
 }
 
@@ -143,7 +182,7 @@ async function submitBatch() {
       bound_key_id: boundKeyId.value,
       fallback_to_backup_keys: fallbackEnabled.value,
       models: toImport.map((name) => ({
-        model_name: name,
+        model_name: targetModelName(name),
         upstream_model: name,
         context_length: safeContext,
         max_input_tokens: safeContext,
@@ -199,7 +238,9 @@ defineExpose({
               {{ probing ? '拉取上游模型中...' : '从上游 /v1/models 拉取列表' }}
             </button>
           </div>
-          <div v-if="probeNote" class="og-muted">{{ probeNote }}</div>
+          <div v-if="probeNote" :class="probeNoteClass" class="rounded-lg px-3 py-2 text-[11px] leading-relaxed">
+            {{ probeNote }}
+          </div>
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block og-muted mb-1">绑定主 API Key</label>
@@ -213,6 +254,20 @@ defineExpose({
             <div>
               <label class="block og-muted mb-1">默认上下文长度</label>
               <input v-model.number="defaultContext" type="number" min="1024" step="1024" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+            </div>
+            <div class="col-span-2">
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <label class="og-muted">统一对外模型名前缀（选填）</label>
+                <span v-if="modelNamePrefix.trim()" class="font-mono text-[10px]" style="color: var(--og-accent-text)">
+                  示例：deepseek-chat → {{ modelNamePrefix.trim() }}deepseek-chat
+                </span>
+              </div>
+              <input
+                v-model="modelNamePrefix"
+                autocomplete="off"
+                placeholder="留空则与上游模型名一致（如 ds- / prod/ 用于避免跨厂商重名冲突）"
+                class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+              />
             </div>
             <template v-if="!defaultAlwaysFree">
             <div>
@@ -239,7 +294,7 @@ defineExpose({
 
         <div class="space-y-2">
           <div class="flex items-center justify-between gap-2 flex-wrap">
-            <span class="font-semibold">2. 勾选待导入模型（已选 {{ validSelectedNames.length }} / 共 {{ candidateModels.length }}）</span>
+            <span class="font-semibold">2. 勾选待导入模型（共 {{ candidateModels.length }}）</span>
             <div class="flex items-center gap-2">
               <label class="inline-flex items-center gap-1 og-muted cursor-pointer text-[11px]">
                 <input v-model="hideExisting" type="checkbox" />
@@ -251,6 +306,13 @@ defineExpose({
               <button type="button" @click="selectedNames = []" class="og-action-link og-muted">清空</button>
             </div>
           </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px] og-tabular">
+            <span class="og-badge-success px-2 py-0.5 rounded-md font-mono">可新增 {{ importStats.available }}</span>
+            <span :class="importStats.existing > 0 ? 'og-badge-warn' : 'og-surface border og-muted'" class="px-2 py-0.5 rounded-md font-mono">
+              已存在冲突 {{ importStats.existing }}
+            </span>
+            <span class="og-badge-accent px-2 py-0.5 rounded-md font-mono font-semibold">已勾选 {{ importStats.selected }}</span>
+          </div>
           <div class="og-search-box">
             <svg class="og-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
             <input
@@ -260,26 +322,37 @@ defineExpose({
             />
             <button v-if="searchQuery" type="button" aria-label="清空模型搜索" @click="searchQuery = ''" class="og-search-clear">✕</button>
           </div>
-          <div class="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+          <div class="min-h-[220px] max-h-[42vh] overflow-y-auto space-y-1.5 pr-1">
             <label
               v-for="name in filteredCandidateModels"
               :key="name"
-              :class="existingSet.has(name) ? 'opacity-55' : 'cursor-pointer og-row-hover'"
-              class="og-card border rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+              :class="candidateRowClass(name)"
+              class="og-card border rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition"
             >
               <div class="flex items-center gap-2 min-w-0">
                 <input
                   type="checkbox"
-                  :disabled="existingSet.has(name)"
-                  :checked="selectedNames.includes(name)"
+                  :disabled="isExistingModel(name)"
+                  :checked="!isExistingModel(name) && selectedNames.includes(name)"
                   @change="toggleSelect(name)"
                 />
                 <span class="font-mono font-medium truncate" :title="name">{{ name }}</span>
+                <template v-if="modelNamePrefix.trim()">
+                  <span class="og-muted shrink-0">→</span>
+                  <span
+                    class="font-mono text-[11px] truncate"
+                    style="color: var(--og-accent-text)"
+                    :title="targetModelName(name)"
+                  >
+                    {{ targetModelName(name) }}
+                  </span>
+                </template>
               </div>
-              <span v-if="existingSet.has(name)" class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted">已存在</span>
+              <span v-if="isExistingModel(name)" class="og-surface border px-1.5 py-0.5 rounded text-[10px] og-muted shrink-0">已存在</span>
+              <span v-else-if="selectedNames.includes(name)" class="og-badge-accent px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0">待导入</span>
             </label>
             <div v-if="!filteredCandidateModels.length" class="og-muted py-6 text-center og-surface border rounded-xl">
-              {{ candidateModels.length ? '当前筛选条件无匹配模型，请清除搜索词' : '点击上方「从上游拉取列表」或在下方粘贴模型名' }}
+              {{ candidateModels.length ? '当前筛选条件无匹配模型，请清除搜索词或取消勾选「隐藏已存在」' : '点击上方「从上游拉取列表」或在下方粘贴模型名' }}
             </div>
           </div>
         </div>

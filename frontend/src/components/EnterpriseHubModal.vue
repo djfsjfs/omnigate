@@ -1699,8 +1699,8 @@ onMounted(() => {
               </div>
             </form>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div v-if="!deptBudgets.length" class="md:col-span-2 og-surface border rounded-xl p-6 text-center og-muted">
+            <div class="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
+              <div v-if="!deptBudgets.length" class="xl:col-span-2 og-surface border rounded-xl p-6 text-center og-muted">
                 尚未配置部门级硬预算池。
               </div>
               <div
@@ -1728,11 +1728,17 @@ onMounted(() => {
                     {{ d.usage_pct }}%
                   </span>
                 </div>
-                <div class="w-full h-2 rounded-full overflow-hidden og-surface">
+                <div class="relative w-full h-2 rounded-full overflow-hidden og-surface-2">
                   <div
                     class="h-full rounded-full transition-all"
                     :class="d.usage_pct >= 90 ? 'bg-rose-500' : d.usage_pct >= 70 ? 'bg-amber-500' : 'bg-indigo-500'"
                     :style="{ width: `${Math.min(100, d.usage_pct)}%` }"
+                  />
+                  <div
+                    v-if="d.soft_budget_pct && d.soft_budget_pct > 0"
+                    class="absolute top-0 bottom-0 w-0.5 bg-amber-500 z-[1]"
+                    :style="{ left: `${Math.min(99, d.soft_budget_pct)}%` }"
+                    :title="`软上限降级阈值：${d.soft_budget_pct}%`"
                   />
                 </div>
                 <div class="grid grid-cols-3 gap-2 text-[11px] og-surface rounded-lg p-2 og-tabular">
@@ -1752,9 +1758,9 @@ onMounted(() => {
                     <div class="font-mono mt-0.5">{{ d.projected_days_left !== null ? `${d.projected_days_left} 天` : '充足' }}</div>
                   </div>
                 </div>
-                <div v-if="canManageApps" class="flex items-center justify-between pt-1">
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t og-border">
                   <span class="og-muted text-[10px] og-tabular">近7天 {{ d.window_requests }} 次 · {{ d.window_tokens.toLocaleString() }} tokens</span>
-                  <div class="flex items-center gap-1.5">
+                  <div v-if="canManageApps" class="flex items-center gap-1.5 flex-wrap">
                     <button type="button" :disabled="actionBusy !== null" @click="startEditDeptBudget(d)" class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">编辑</button>
                     <button type="button" :disabled="actionBusy !== null" @click="sendDeptReport(d)" class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50">
                       {{ actionBusy === `sendReport:${d.id}` ? '发送中...' : '立即发报表' }}
@@ -2249,7 +2255,7 @@ onMounted(() => {
               </div>
             </div>
 
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
               <!-- SSO -->
               <form v-if="canManageRbac" autocomplete="off" @submit.prevent="saveSso" class="og-surface border rounded-xl p-4 space-y-3">
                 <div class="flex items-center justify-between gap-2">
@@ -2283,7 +2289,7 @@ onMounted(() => {
                     {{ preset.label }}
                   </button>
                 </div>
-                <div class="grid grid-cols-2 gap-2.5">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label class="block og-muted mb-1">登录按钮显示名</label>
                     <input v-model="ssoForm.display_name" autocomplete="off" class="og-input w-full border rounded-lg px-2.5 py-1.5" />
@@ -2327,11 +2333,11 @@ onMounted(() => {
                   </div>
                   <input v-model="ssoForm.redirect_uri" autocomplete="off" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
-                <div class="flex items-center justify-between pt-1">
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t og-border">
                   <label class="inline-flex items-center gap-1.5 cursor-pointer">
                     <input v-model="ssoForm.auto_create_user" type="checkbox" /> 首次登录自动建号
                   </label>
-                  <button type="submit" :disabled="actionBusy === 'saveSso' || !ssoLoaded" class="og-btn-primary px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
+                  <button type="submit" :disabled="actionBusy === 'saveSso' || !ssoLoaded" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">
                     {{ actionBusy === 'saveSso' ? '保存中...' : '保存 SSO' }}
                   </button>
                 </div>
@@ -2370,17 +2376,32 @@ onMounted(() => {
                   <label class="block og-muted mb-1">导出认证 Headers（逗号分隔，如 Authorization=Basic xxx）</label>
                   <input v-model="otelForm.headers" autocomplete="off" placeholder="可选" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
                 </div>
-                <div class="og-card border rounded-lg p-3 flex items-center justify-between text-[11px]">
-                  <span>累计导出 Span：<strong class="font-mono">{{ otelForm.exported_spans }}</strong> · 失败：<strong class="font-mono">{{ otelForm.export_errors }}</strong></span>
-                  <button type="submit" :disabled="actionBusy === 'saveOtel' || !otelLoaded" class="og-btn-primary px-4 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
+                <div class="grid grid-cols-2 gap-2.5 og-tabular">
+                  <div class="og-card border rounded-xl px-3 py-2.5">
+                    <div class="og-muted text-[11px]">累计导出 Span</div>
+                    <div class="font-mono font-bold text-base mt-0.5">{{ otelForm.exported_spans.toLocaleString() }}</div>
+                  </div>
+                  <div
+                    :class="otelForm.export_errors > 0 ? 'og-badge-danger' : 'og-card border'"
+                    class="rounded-xl px-3 py-2.5"
+                  >
+                    <div class="text-[11px]" :class="otelForm.export_errors > 0 ? '' : 'og-muted'">导出失败</div>
+                    <div class="font-mono font-bold text-base mt-0.5">{{ otelForm.export_errors.toLocaleString() }}</div>
+                  </div>
+                </div>
+                <div v-if="otelForm.last_error" class="og-badge-danger px-3 py-1.5 rounded-lg text-[11px] font-mono break-all">
+                  最近导出错误：{{ otelForm.last_error }}
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t og-border">
+                  <span class="og-muted text-[11px]">
+                    {{ otelForm.enabled ? '每次网关请求完成后异步上报 OTLP Span' : '开启后将自动上报请求链路与耗时瀑布' }}
+                  </span>
+                  <button type="submit" :disabled="actionBusy === 'saveOtel' || !otelLoaded" class="og-btn-primary px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50">
                     {{ actionBusy === 'saveOtel' ? '保存中...' : '保存 OTel' }}
                   </button>
                 </div>
-                <div v-if="otelForm.last_error" class="og-badge-danger px-3 py-1.5 rounded-lg text-[11px] font-mono">
-                  最近导出错误：{{ otelForm.last_error }}
-                </div>
               </form>
-              <div v-if="!canManageRbac && !canManagePlugins" class="lg:col-span-2 og-surface border rounded-xl p-6 text-center og-muted">
+              <div v-if="!canManageRbac && !canManagePlugins" class="xl:col-span-2 og-surface border rounded-xl p-6 text-center og-muted">
                 当前账号无「权限中心 (rbac:manage)」或「策略中心 (plugins:write)」写权限，暂无法配置企业 SSO 与 OpenTelemetry。
               </div>
             </div>

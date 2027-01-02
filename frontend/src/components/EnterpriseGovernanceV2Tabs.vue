@@ -7,6 +7,7 @@ import {
   triggerBlobDownload,
   type AdaptiveNodeMetric,
   type BatchJobItem,
+  type BatchJobResultItem,
   type ConfigSnapshotDiffChange,
   type ConfigSnapshotItem,
   type CostTagBucket,
@@ -85,6 +86,17 @@ function batchProgressPct(b: BatchJobItem): number {
   return Math.min(100, Math.round(((b.completed_items + b.failed_items) / b.total_items) * 100))
 }
 
+function batchSuccessPct(b: BatchJobItem): number {
+  if (!b.total_items || b.total_items <= 0) return 0
+  return Math.min(100, (b.completed_items / b.total_items) * 100)
+}
+
+function batchFailedPct(b: BatchJobItem): number {
+  if (!b.total_items || b.total_items <= 0) return 0
+  const okPct = batchSuccessPct(b)
+  return Math.min(Math.max(0, 100 - okPct), (b.failed_items / b.total_items) * 100)
+}
+
 function quotaPct(used: number, limit: number): number {
   if (!limit || limit <= 0) return 0
   return Math.min(100, Math.round((used / limit) * 100))
@@ -116,6 +128,93 @@ const shadowCfg = ref<ShadowConfigItem>({
 const shadowCfgLoaded = ref(false)
 const shadowCfgSaved = ref('')
 const replayCfgSaved = ref('')
+const SHADOW_RATE_CHIPS = [
+  { label: '5%', value: 0.05 },
+  { label: '10%', value: 0.1 },
+  { label: '25%', value: 0.25 },
+  { label: '100%', value: 1 },
+]
+const selectedShadowPair = ref<string | null>(null)
+const shadowRowFilter = ref<'all' | 'error' | 'degraded'>('all')
+
+const shadowSameModelError = computed(() => {
+  const src = (shadowCfg.value.source_model || '').trim()
+  const tgt = (shadowCfg.value.target_model || '').trim()
+  return Boolean(src) && src === tgt
+})
+
+function swapShadowModels() {
+  if (!props.canManagePlugins) return
+  const src = shadowCfg.value.source_model
+  shadowCfg.value.source_model = shadowCfg.value.target_model
+  shadowCfg.value.target_model = src
+}
+
+function shadowPairKey(primary: string, shadow: string): string {
+  return `${primary}->${shadow}`
+}
+
+function toggleShadowPairFilter(p: ShadowPairSummary) {
+  const key = shadowPairKey(p.primary_model, p.shadow_model)
+  selectedShadowPair.value = selectedShadowPair.value === key ? null : key
+}
+
+function shadowLatencyDeltaPct(primaryMs: number, shadowMs: number): number | null {
+  if (!primaryMs || primaryMs <= 0) return null
+  return Math.round(((shadowMs - primaryMs) / primaryMs) * 100)
+}
+
+function shadowScoreDiff(primaryScore: number, shadowScore: number): number {
+  return Number((shadowScore - primaryScore).toFixed(2))
+}
+
+function shadowPairWinStats(primary: string, shadow: string): { win: number; tie: number; lose: number } {
+  let win = 0
+  let tie = 0
+  let lose = 0
+  for (const it of shadowItems.value) {
+    if (it.primary_model === primary && it.shadow_model === shadow) {
+      if (it.shadow_score > it.primary_score) win++
+      else if (it.shadow_score < it.primary_score) lose++
+      else tie++
+    }
+  }
+  return { win, tie, lose }
+}
+
+const shadowItemsByPairFiltered = computed(() => {
+  if (!selectedShadowPair.value) return shadowItems.value
+  return shadowItems.value.filter(
+    (it) => shadowPairKey(it.primary_model, it.shadow_model) === selectedShadowPair.value
+  )
+})
+
+const shadowRowFilterCounts = computed(() => {
+  const base = shadowItemsByPairFiltered.value
+  let error = 0
+  let degraded = 0
+  for (const it of base) {
+    if ((it.shadow_status || 200) !== 200) error++
+    if (it.shadow_score < it.primary_score) degraded++
+  }
+  return { all: base.length, error, degraded }
+})
+
+const filteredShadowItems = computed(() => {
+  return shadowItemsByPairFiltered.value.filter((it) => {
+    if (shadowRowFilter.value === 'error') return (it.shadow_status || 200) !== 200
+    if (shadowRowFilter.value === 'degraded') return it.shadow_score < it.primary_score
+    return true
+  })
+})
+
+function shadowMsDelta(it: ShadowCompareItem): number {
+  return Math.round((it.shadow_ms || 0) - (it.primary_ms || 0))
+}
+
+function shadowCostDelta(it: ShadowCompareItem): number {
+  return (it.shadow_cost_cny || 0) - (it.primary_cost_cny || 0)
+}
 
 // #6 End-User Quota & Cost Tags + #7 Invoice Reconciliation
 const endUsers = ref<EndUserQuotaItem[]>([])
@@ -165,6 +264,13 @@ watch(
 const batches = ref<BatchJobItem[]>([])
 const submittingBatch = ref(false)
 const v2Busy = ref<string | null>(null)
+const batchFormRef = ref<HTMLDivElement | null>(null)
+const batchStatusFilter = ref<'all' | 'active' | 'completed' | 'failed'>('all')
+const batchAutoRefresh = ref(true)
+const expandedBatchId = ref<string | null>(null)
+const loadingBatchResultId = ref<string | null>(null)
+const batchResultsMap = ref<Record<string, BatchJobResultItem[]>>({})
+const batchResultFilter = ref<'all' | 'failed'>('all')
 const batchForm = ref({
   name: '',
   app_id: 0,
@@ -174,13 +280,186 @@ const batchForm = ref({
   prompts_text: '请总结一下 FastAPI 的三大优势。\n请用一句话解释什么是 OpenTelemetry。',
 })
 
+const batchStatusCounts = computed(() => {
+  let active = 0
+  let completed = 0
+  let failed = 0
+  for (const b of batches.value) {
+    if (b.status === 'queued' || b.status === 'running' || b.status === 'paused_peak') active++
+    else if (b.status === 'completed') completed++
+    else if (b.status === 'failed' || b.status === 'cancelled') failed++
+  }
+  return { all: batches.value.length, active, completed, failed }
+})
+
+const filteredBatches = computed(() => {
+  return batches.value.filter((b) => {
+    if (batchStatusFilter.value === 'active') {
+      return b.status === 'queued' || b.status === 'running' || b.status === 'paused_peak'
+    }
+    if (batchStatusFilter.value === 'completed') return b.status === 'completed'
+    if (batchStatusFilter.value === 'failed') return b.status === 'failed' || b.status === 'cancelled'
+    return true
+  })
+})
+
+function batchAllResults(batchId: string): BatchJobResultItem[] {
+  return batchResultsMap.value[batchId] || []
+}
+
+function batchFailedResultsCount(batchId: string): number {
+  return batchAllResults(batchId).filter((r) => r.status !== 'ok').length
+}
+
+function batchPreviewRows(batchId: string): BatchJobResultItem[] {
+  const rows = batchAllResults(batchId)
+  const filtered = batchResultFilter.value === 'failed' ? rows.filter((r) => r.status !== 'ok') : rows
+  return filtered.slice(0, 50)
+}
+
+function batchFilteredTotalCount(batchId: string): number {
+  const rows = batchAllResults(batchId)
+  return batchResultFilter.value === 'failed' ? rows.filter((r) => r.status !== 'ok').length : rows.length
+}
+
 // #10 Snapshots & #8 Replay Capture
 const snapshots = ref<ConfigSnapshotItem[]>([])
 const snapSummary = ref('')
 const activeDiff = ref<{ snapshotId: number; version: string; changed_count: number; changes: ConfigSnapshotDiffChange[] } | null>(null)
+const diffSectionFilter = ref<'all' | 'plugin' | 'routing_rule' | 'prompt'>('all')
 const replayCfg = ref<ReplayCaptureConfig>({ enabled: true, max_bytes: 16384, mask_pii: true })
 const replayCfgLoaded = ref(false)
 const expandedShadowIds = ref<Record<number, boolean>>({})
+
+function normalizeDiffSection(section: string): 'plugin' | 'routing_rule' | 'prompt' | 'other' {
+  const s = (section || '').toLowerCase()
+  if (s === 'plugin' || s === 'plugins') return 'plugin'
+  if (s === 'routing_rule' || s === 'routing_rules' || s === 'rule' || s === 'rules') return 'routing_rule'
+  if (s === 'prompt' || s === 'prompts') return 'prompt'
+  return 'other'
+}
+
+function diffSectionLabel(section: string): string {
+  const norm = normalizeDiffSection(section)
+  if (norm === 'plugin') return '插件'
+  if (norm === 'routing_rule') return '路由'
+  if (norm === 'prompt') return '模板'
+  return section
+}
+
+const diffSectionCounts = computed(() => {
+  const changes = activeDiff.value?.changes || []
+  let plugin = 0
+  let routing_rule = 0
+  let prompt = 0
+  for (const c of changes) {
+    const norm = normalizeDiffSection(c.section)
+    if (norm === 'plugin') plugin++
+    else if (norm === 'routing_rule') routing_rule++
+    else if (norm === 'prompt') prompt++
+  }
+  return { all: changes.length, plugin, routing_rule, prompt }
+})
+
+const filteredDiffChanges = computed(() => {
+  const changes = activeDiff.value?.changes || []
+  if (diffSectionFilter.value === 'all') return changes
+  return changes.filter((c) => normalizeDiffSection(c.section) === diffSectionFilter.value)
+})
+
+function applyInvoiceRange(preset: 'this_month' | 'last_month' | '7d' | '30d') {
+  const now = new Date()
+  if (preset === 'this_month') {
+    const end = _localDateIso(now)
+    invoiceForm.value.period_start = `${end.slice(0, 7)}-01`
+    invoiceForm.value.period_end = end
+  } else if (preset === 'last_month') {
+    const firstOfLast = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+    const lastOfLast = new Date(now.getFullYear(), now.getMonth(), 0)
+    invoiceForm.value.period_start = _localDateIso(firstOfLast)
+    invoiceForm.value.period_end = _localDateIso(lastOfLast)
+  } else if (preset === '7d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6)
+    invoiceForm.value.period_start = _localDateIso(start)
+    invoiceForm.value.period_end = _localDateIso(now)
+  } else if (preset === '30d') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29)
+    invoiceForm.value.period_start = _localDateIso(start)
+    invoiceForm.value.period_end = _localDateIso(now)
+  }
+}
+
+function escapeCsvCell(val: unknown): string {
+  let s = val === null || val === undefined ? '' : String(val)
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  return s
+}
+
+function exportInvoicesCsv() {
+  if (!invoices.value.length) return
+  const headers = [
+    '供应商',
+    '账期开始',
+    '账期结束',
+    '网关统计(CNY)',
+    '官方实付(CNY)',
+    '差额(CNY)',
+    '偏差率(%)',
+    '请求次数',
+    '总Token',
+    '诊断结论',
+    '备注',
+    '归档人',
+    '归档时间',
+  ]
+  const rows = invoices.value.map((inv) =>
+    [
+      inv.provider_name,
+      inv.period_start,
+      inv.period_end,
+      inv.gateway_cost_cny.toFixed(4),
+      inv.official_cost_cny.toFixed(4),
+      inv.diff_cny.toFixed(4),
+      inv.diff_pct,
+      inv.gateway_requests,
+      inv.gateway_tokens,
+      inv.diagnosis || '',
+      inv.note || '',
+      inv.created_by || '',
+      inv.created_at || '',
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  )
+  const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n')
+  triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), `omnigate_invoices_${_localDateIso()}.csv`)
+  emit('toast', `已导出 ${invoices.value.length} 条账单对账汇总 CSV`, 'success')
+}
+
+async function copyResultText(text: string, label: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    emit('toast', `已复制 ${label}`, 'success')
+  } catch {
+    emit('toast', `复制 ${label} 失败`, 'error')
+  }
+}
 
 const batchPromptCount = computed(
   () =>
@@ -296,10 +575,10 @@ async function loadTab(t: V2Tab) {
       if (seq !== loadSeq) return
       batches.value = res.items || []
       syncDefaultSelects()
-      if (batches.value.some((b) => b.status === 'queued' || b.status === 'running')) {
+      if (batchAutoRefresh.value && batches.value.some((b) => b.status === 'queued' || b.status === 'running')) {
         batchRefreshTimer = setTimeout(() => {
           batchRefreshTimer = null
-          if (props.tab === 'batches') loadTab('batches')
+          if (props.tab === 'batches' && batchAutoRefresh.value) loadTab('batches')
         }, 3000)
       }
     } else if (t === 'snapshots') {
@@ -326,6 +605,22 @@ watch(
   () => props.tab,
   (t) => loadTab(t)
 )
+watch(batchAutoRefresh, (enabled) => {
+  if (!enabled && batchRefreshTimer) {
+    clearTimeout(batchRefreshTimer)
+    batchRefreshTimer = null
+  } else if (
+    enabled &&
+    props.tab === 'batches' &&
+    !batchRefreshTimer &&
+    batches.value.some((b) => b.status === 'queued' || b.status === 'running')
+  ) {
+    batchRefreshTimer = setTimeout(() => {
+      batchRefreshTimer = null
+      if (props.tab === 'batches' && batchAutoRefresh.value) loadTab('batches')
+    }, 3000)
+  }
+})
 onMounted(() => loadTab(props.tab))
 onUnmounted(() => {
   loadSeq++
@@ -354,6 +649,10 @@ async function saveShadowConfig() {
   if (v2Busy.value) return
   if (!shadowCfgLoaded.value) {
     emit('toast', '影子流量配置尚未加载成功，已阻止保存以防覆盖已有线上配置', 'warn')
+    return
+  }
+  if (shadowSameModelError.value) {
+    emit('toast', '源模型与目标对比模型不能相同，请修改后再保存', 'warn')
     return
   }
   const sr = Number(shadowCfg.value.sample_rate)
@@ -691,6 +990,41 @@ async function downloadBatchJsonl(batchId: string) {
   }
 }
 
+async function togglePreviewBatchResults(b: BatchJobItem) {
+  if (expandedBatchId.value === b.batch_id) {
+    expandedBatchId.value = null
+    return
+  }
+  expandedBatchId.value = b.batch_id
+  batchResultFilter.value = 'all'
+  loadingBatchResultId.value = b.batch_id
+  try {
+    const res = await api.getBatchJob(b.batch_id)
+    batchResultsMap.value = {
+      ...batchResultsMap.value,
+      [b.batch_id]: Array.isArray(res.item?.results) ? res.item.results : [],
+    }
+  } catch (e) {
+    emit('toast', `加载批量结果失败：${errMsg(e)}`, 'error')
+  } finally {
+    if (loadingBatchResultId.value === b.batch_id) {
+      loadingBatchResultId.value = null
+    }
+  }
+}
+
+function reuseBatchConfig(b: BatchJobItem) {
+  batchForm.value.name = `${b.name} (复用)`
+  if (props.apps.some((a) => a.id === b.app_id)) {
+    batchForm.value.app_id = b.app_id
+  }
+  batchForm.value.model_name = b.model_name
+  batchForm.value.off_peak_only = Boolean(b.off_peak_only)
+  batchForm.value.concurrency = Math.max(1, Math.min(8, Number(b.concurrency) || 2))
+  batchFormRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  emit('toast', `已复用「${b.name}」配置到新建表单，可直接修改 Prompt 后提交`, 'info')
+}
+
 // ---------- #10 Snapshot & #8 Replay Capture ----------
 async function createSnapshot() {
   if (v2Busy.value) return
@@ -717,6 +1051,7 @@ async function viewDiff(s: ConfigSnapshotItem) {
   try {
     const res = await api.diffConfigSnapshot(s.id)
     if (seq !== diffSeq) return
+    diffSectionFilter.value = 'all'
     activeDiff.value = {
       snapshotId: s.id,
       version: s.version_tag,
@@ -732,10 +1067,45 @@ async function viewDiff(s: ConfigSnapshotItem) {
 
 async function rollbackSnap(s: ConfigSnapshotItem) {
   if (v2Busy.value) return
+  v2Busy.value = `rollbackCheck:${s.id}`
+  let diffRes: { snapshot: ConfigSnapshotItem; diff: { changed_count: number; changes: ConfigSnapshotDiffChange[] } }
+  try {
+    diffRes = await api.diffConfigSnapshot(s.id)
+  } catch (e) {
+    v2Busy.value = null
+    emit('toast', `预检快照差异失败：${errMsg(e)}`, 'error')
+    return
+  }
+  v2Busy.value = null
+
+  if (diffRes.diff.changed_count === 0) {
+    emit('toast', '当前线上配置与该快照完全一致，无需回滚', 'info')
+    return
+  }
+
+  diffSeq++
+  diffSectionFilter.value = 'all'
+  activeDiff.value = {
+    snapshotId: s.id,
+    version: s.version_tag,
+    changed_count: diffRes.diff.changed_count,
+    changes: diffRes.diff.changes,
+  }
+
+  let pluginDiffs = 0
+  let ruleDiffs = 0
+  let promptDiffs = 0
+  for (const c of diffRes.diff.changes) {
+    const norm = normalizeDiffSection(c.section)
+    if (norm === 'plugin') pluginDiffs++
+    else if (norm === 'routing_rule') ruleDiffs++
+    else if (norm === 'prompt') promptDiffs++
+  }
+
   const ok = await askV2Confirm({
     title: `高危确认：回滚至 ${s.version_tag}`,
-    message: `确定将当前全平台插件、路由规则与 Prompt 模板回滚到快照 ${s.version_tag}（${s.change_summary || '历史版本'}）吗？`,
-    detail: '回滚将覆盖当前的插件参数、路由规则和模板配置并即时热生效。',
+    message: `确定将当前全平台配置回滚到快照 ${s.version_tag}（${s.change_summary || '历史版本'}）吗？`,
+    detail: `本次回滚共涉及 ${diffRes.diff.changed_count} 处变更（插件 ${pluginDiffs} 处、路由规则 ${ruleDiffs} 处、Prompt 模板 ${promptDiffs} 处），确认后将覆盖线上配置并即时热生效。`,
     confirmText: '确认一键回滚',
     tone: 'warn',
   })
@@ -904,55 +1274,209 @@ defineExpose({
           </button>
         </div>
       </div>
-      <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
-        <div>
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+        <div class="lg:col-span-4">
           <label class="block og-muted mb-1">被采样的主模型（源模型）</label>
-          <input v-model="shadowCfg.source_model" list="v2-model-options" :disabled="!canManagePlugins" autocomplete="off" placeholder="如：chat-smart" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+          <input
+            v-model="shadowCfg.source_model"
+            list="v2-model-options"
+            :disabled="!canManagePlugins"
+            autocomplete="off"
+            placeholder="如：chat-smart"
+            :class="shadowSameModelError ? 'og-input-error' : ''"
+            class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+          />
         </div>
-        <div>
+        <div class="lg:col-span-1 flex items-center justify-center">
+          <button
+            type="button"
+            :disabled="!canManagePlugins"
+            @click="swapShadowModels"
+            title="互换源模型与目标模型"
+            class="og-btn-ghost border px-2.5 py-1.5 rounded-lg font-mono text-[11px] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            ⇄ 互换
+          </button>
+        </div>
+        <div class="lg:col-span-4">
           <label class="block og-muted mb-1">异步对比的新模型（目标模型）</label>
-          <input v-model="shadowCfg.target_model" list="v2-model-options" :disabled="!canManagePlugins" autocomplete="off" placeholder="如：chat-fast" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+          <input
+            v-model="shadowCfg.target_model"
+            list="v2-model-options"
+            :disabled="!canManagePlugins"
+            autocomplete="off"
+            placeholder="如：chat-fast"
+            :class="shadowSameModelError ? 'og-input-error' : ''"
+            class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono"
+          />
         </div>
         <datalist id="v2-model-options">
           <option v-for="m in models" :key="m.model" :value="m.model" />
         </datalist>
-        <div>
-          <label class="block og-muted mb-1">采样比例 (0~1，如 0.1=10%)</label>
-          <input v-model.number="shadowCfg.sample_rate" :disabled="!canManagePlugins" type="number" step="0.05" min="0" max="1" class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono" />
+        <div class="lg:col-span-3">
+          <div class="flex items-center justify-between gap-1 mb-1">
+            <label class="og-muted">采样比例 (0~1)</label>
+            <div class="inline-flex items-center gap-1">
+              <button
+                v-for="chip in SHADOW_RATE_CHIPS"
+                :key="chip.label"
+                type="button"
+                :disabled="!canManagePlugins"
+                @click="shadowCfg.sample_rate = chip.value"
+                :class="Math.abs(Number(shadowCfg.sample_rate) - chip.value) < 0.001 ? 'og-seg-active' : 'og-btn-ghost border'"
+                class="px-1.5 py-0 rounded text-[10px] font-mono cursor-pointer disabled:opacity-50"
+              >
+                {{ chip.label }}
+              </button>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <input
+              v-model.number="shadowCfg.sample_rate"
+              :disabled="!canManagePlugins"
+              type="number"
+              step="0.05"
+              min="0"
+              max="1"
+              class="og-input w-full border rounded-lg px-2.5 py-1.5 font-mono og-tabular"
+            />
+            <button
+              v-if="canManagePlugins"
+              type="button"
+              :disabled="v2Busy === 'saveShadow' || !shadowCfgLoaded || shadowSameModelError"
+              @click="saveShadowConfig"
+              class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              {{ v2Busy === 'saveShadow' ? '保存中...' : '保存镜像配置' }}
+            </button>
+          </div>
         </div>
-        <button v-if="canManagePlugins" :disabled="v2Busy === 'saveShadow' || !shadowCfgLoaded" @click="saveShadowConfig" class="og-btn-primary px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-50">
-          {{ v2Busy === 'saveShadow' ? '保存中...' : '保存镜像配置' }}
-        </button>
+      </div>
+      <div v-if="shadowSameModelError" class="og-badge-danger px-3 py-1.5 rounded-lg text-[11px]">
+        源模型与目标对比模型相同（{{ shadowCfg.source_model }}），将产生无意义的重复请求与双倍费用，请更换其中一个模型。
       </div>
     </div>
 
     <div v-if="shadowByPair.length" class="grid grid-cols-1 md:grid-cols-2 gap-3">
-      <div v-for="p in shadowByPair" :key="`${p.primary_model}->${p.shadow_model}`" class="og-card border rounded-xl p-3.5 space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="font-mono font-semibold">{{ p.primary_model }} vs {{ p.shadow_model }}</span>
-          <span class="og-badge-accent px-2 py-0.5 rounded font-mono">{{ p.sample_count }} 次对比</span>
+      <button
+        v-for="p in shadowByPair"
+        :key="shadowPairKey(p.primary_model, p.shadow_model)"
+        type="button"
+        @click="toggleShadowPairFilter(p)"
+        :class="selectedShadowPair === shadowPairKey(p.primary_model, p.shadow_model) ? 'og-card-selected' : 'og-card'"
+        class="border rounded-xl p-3.5 space-y-2.5 text-left cursor-pointer transition hover:border-[var(--og-accent-border)]"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono font-semibold truncate">{{ p.primary_model }} vs {{ p.shadow_model }}</span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <span class="og-badge-accent px-2 py-0.5 rounded font-mono text-[10px]">{{ p.sample_count }} 次</span>
+            <span v-if="selectedShadowPair === shadowPairKey(p.primary_model, p.shadow_model)" class="og-seg-active px-1.5 py-0.5 rounded text-[10px]">筛选中</span>
+          </div>
         </div>
-        <div class="grid grid-cols-3 gap-2 text-[11px] og-surface rounded-lg p-2">
-          <div><div class="og-muted">平均延迟</div><div class="font-mono">{{ p.avg_primary_ms }}ms → {{ p.avg_shadow_ms }}ms</div></div>
-          <div><div class="og-muted">预计省费</div><div class="font-mono font-semibold" :style="p.cost_savings_pct >= 0 ? 'color: var(--og-success-text)' : 'color: var(--og-danger-text)'">{{ p.cost_savings_pct }}%</div></div>
-          <div><div class="og-muted">质检均分</div><div class="font-mono">{{ p.avg_primary_score }} vs {{ p.avg_shadow_score }}</div></div>
+        <div class="grid grid-cols-3 gap-2 text-[11px] og-surface rounded-lg p-2.5 og-tabular">
+          <div>
+            <div class="og-muted">平均延迟</div>
+            <div class="font-mono font-medium">{{ p.avg_primary_ms }}ms → {{ p.avg_shadow_ms }}ms</div>
+            <div
+              v-if="shadowLatencyDeltaPct(p.avg_primary_ms, p.avg_shadow_ms) !== null"
+              class="font-mono text-[10px] font-semibold"
+              :style="(shadowLatencyDeltaPct(p.avg_primary_ms, p.avg_shadow_ms) || 0) <= 0 ? 'color: var(--og-success-text)' : 'color: var(--og-danger-text)'"
+            >
+              Δ {{ (shadowLatencyDeltaPct(p.avg_primary_ms, p.avg_shadow_ms) || 0) > 0 ? '+' : '' }}{{ shadowLatencyDeltaPct(p.avg_primary_ms, p.avg_shadow_ms) }}%
+            </div>
+          </div>
+          <div>
+            <div class="og-muted">预计省费</div>
+            <div
+              class="font-mono font-semibold"
+              :style="p.cost_savings_pct >= 0 ? 'color: var(--og-success-text)' : 'color: var(--og-danger-text)'"
+            >
+              {{ p.cost_savings_pct >= 0 ? '+' : '' }}{{ p.cost_savings_pct }}%
+            </div>
+            <div class="font-mono text-[10px] og-muted">
+              ¥{{ p.total_primary_cost_cny.toFixed(4) }}→¥{{ p.total_shadow_cost_cny.toFixed(4) }}
+            </div>
+          </div>
+          <div>
+            <div class="og-muted">质检均分</div>
+            <div class="font-mono font-medium">
+              {{ p.avg_primary_score }} vs {{ p.avg_shadow_score }}
+              <span
+                class="text-[10px] font-semibold ml-0.5"
+                :style="shadowScoreDiff(p.avg_primary_score, p.avg_shadow_score) >= 0 ? 'color: var(--og-success-text)' : 'color: var(--og-danger-text)'"
+              >
+                ({{ shadowScoreDiff(p.avg_primary_score, p.avg_shadow_score) >= 0 ? '+' : '' }}{{ shadowScoreDiff(p.avg_primary_score, p.avg_shadow_score) }})
+              </span>
+            </div>
+            <div class="font-mono text-[10px] og-muted">
+              影子 胜{{ shadowPairWinStats(p.primary_model, p.shadow_model).win }} / 平{{ shadowPairWinStats(p.primary_model, p.shadow_model).tie }} / 负{{ shadowPairWinStats(p.primary_model, p.shadow_model).lose }}
+            </div>
+          </div>
         </div>
-      </div>
+      </button>
     </div>
 
-    <div class="space-y-2">
-      <div class="font-semibold">最近影子对比明细 ({{ shadowItems.length }})</div>
+    <div class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="font-semibold og-tabular">最近影子对比明细 ({{ filteredShadowItems.length }})</span>
+          <span v-if="selectedShadowPair" class="og-badge-accent px-2 py-0.5 rounded-md font-mono text-[10px] inline-flex items-center gap-1">
+            <span>组合：{{ selectedShadowPair }}</span>
+            <button type="button" @click="selectedShadowPair = null" class="cursor-pointer hover:opacity-75">✕</button>
+          </span>
+        </div>
+        <div v-if="shadowItems.length" class="flex items-center gap-1 flex-wrap">
+          <button
+            v-for="ft in [
+              { id: 'all' as const, label: `全部 (${shadowRowFilterCounts.all})` },
+              { id: 'error' as const, label: `仅异常 (${shadowRowFilterCounts.error})` },
+              { id: 'degraded' as const, label: `仅影子降质 (${shadowRowFilterCounts.degraded})` },
+            ]"
+            :key="ft.id"
+            type="button"
+            @click="shadowRowFilter = ft.id"
+            :class="shadowRowFilter === ft.id ? 'og-seg-active' : 'og-btn-ghost'"
+            class="px-2 py-0.5 rounded-md border text-[11px] cursor-pointer og-tabular"
+          >
+            {{ ft.label }}
+          </button>
+        </div>
+      </div>
       <div v-if="!shadowItems.length" class="og-surface border rounded-xl p-5 text-center og-muted">暂无影子对比记录。开启影子镜像并调用源模型即可自动生成对比结果。</div>
-      <div v-for="it in shadowItems" :key="it.id" class="og-card border rounded-xl px-4 py-2.5 space-y-2">
+      <div v-else-if="!filteredShadowItems.length" class="og-surface border rounded-xl p-5 text-center og-muted space-y-2">
+        <div>当前筛选条件下暂无影子对比明细</div>
+        <button type="button" @click="shadowRowFilter = 'all'; selectedShadowPair = null" class="og-btn-ghost border px-2.5 py-1 rounded-lg text-[11px] cursor-pointer">
+          重置筛选
+        </button>
+      </div>
+      <div v-for="it in filteredShadowItems" :key="it.id" class="og-card border rounded-xl px-4 py-2.5 space-y-2">
         <div class="flex items-center justify-between flex-wrap gap-2">
-          <div class="flex items-center gap-2 flex-wrap">
-            <span class="font-mono font-semibold">{{ it.primary_model }} ({{ it.primary_ms }}ms / {{ it.primary_score }}分) vs {{ it.shadow_model }} ({{ it.shadow_ms }}ms / {{ it.shadow_score }}分)</span>
-            <span :class="(it.shadow_status || 200) === 200 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded font-mono text-[10px]">
+          <div class="flex items-center gap-1.5 flex-wrap font-mono text-[11px] og-tabular">
+            <span class="og-surface border px-2 py-0.5 rounded-md">
+              主 {{ it.primary_model }} · {{ it.primary_ms }}ms · {{ it.primary_score }}分
+            </span>
+            <span class="og-muted">vs</span>
+            <span class="og-badge-violet px-2 py-0.5 rounded-md font-medium">
+              影 {{ it.shadow_model }} · {{ it.shadow_ms }}ms · {{ it.shadow_score }}分
+            </span>
+            <span
+              :class="shadowMsDelta(it) <= 0 ? 'og-badge-success' : 'og-badge-warn'"
+              class="px-1.5 py-0.5 rounded text-[10px]"
+            >
+              Δ{{ shadowMsDelta(it) > 0 ? '+' : '' }}{{ shadowMsDelta(it) }}ms
+            </span>
+            <span
+              :class="shadowCostDelta(it) <= 0 ? 'og-badge-success' : 'og-badge-danger'"
+              class="px-1.5 py-0.5 rounded text-[10px]"
+            >
+              Δ{{ shadowCostDelta(it) >= 0 ? '+' : '-' }}¥{{ Math.abs(shadowCostDelta(it)).toFixed(5) }}
+            </span>
+            <span :class="(it.shadow_status || 200) === 200 ? 'og-badge-success' : 'og-badge-danger'" class="px-1.5 py-0.5 rounded text-[10px]">
               HTTP {{ it.shadow_status || 200 }}
             </span>
           </div>
-          <div class="flex items-center gap-2">
-            <span class="og-muted font-mono text-[11px]">¥{{ it.primary_cost_cny.toFixed(5) }} vs ¥{{ it.shadow_cost_cny.toFixed(5) }}</span>
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="og-muted font-mono text-[10px] og-tabular">¥{{ it.primary_cost_cny.toFixed(5) }} / ¥{{ it.shadow_cost_cny.toFixed(5) }}</span>
             <button type="button" @click="toggleShadowExpand(it.id)" class="og-btn-ghost border px-2 py-0.5 rounded text-[10px] cursor-pointer">
               {{ expandedShadowIds[it.id] ? '收起对比' : '查看双栏回复' }}
             </button>
@@ -1154,7 +1678,34 @@ defineExpose({
 
     <!-- #7 Invoice Reconciliation -->
     <div class="og-surface border rounded-xl p-4 space-y-3">
-      <div class="font-semibold">上游供应商账单核对与偏差诊断</div>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold">上游供应商账单核对与偏差诊断</div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="og-muted text-[10px]">快捷账期：</span>
+          <button
+            v-for="rg in [
+              { id: 'this_month' as const, label: '本月' },
+              { id: 'last_month' as const, label: '上月' },
+              { id: '7d' as const, label: '近 7 天' },
+              { id: '30d' as const, label: '近 30 天' },
+            ]"
+            :key="rg.id"
+            type="button"
+            @click="applyInvoiceRange(rg.id)"
+            class="og-btn-ghost border px-2 py-0.5 rounded-md text-[11px] cursor-pointer"
+          >
+            {{ rg.label }}
+          </button>
+          <button
+            v-if="invoices.length"
+            type="button"
+            @click="exportInvoicesCsv"
+            class="og-badge-accent px-2.5 py-0.5 rounded-md text-[11px] font-medium cursor-pointer ml-1"
+          >
+            导出对账汇总 CSV
+          </button>
+        </div>
+      </div>
       <div class="space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <div>
@@ -1209,11 +1760,23 @@ defineExpose({
         </div>
       </div>
       <div v-if="invoices.length" class="space-y-1.5">
-        <div v-for="inv in invoices" :key="inv.id" class="og-card border rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
-          <div class="min-w-0">
-            <span class="font-semibold">{{ inv.provider_name }}</span>
-            <span class="og-muted font-mono ml-2">{{ inv.period_start }}~{{ inv.period_end }}</span>
-            <span class="ml-2 font-mono">网关 ¥{{ inv.gateway_cost_cny.toFixed(4) }} vs 官方 ¥{{ inv.official_cost_cny.toFixed(4) }} (偏差 {{ inv.diff_pct }}%)</span>
+        <div v-for="inv in invoices" :key="inv.id" class="og-card border rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+          <div class="min-w-0 space-y-1">
+            <div class="flex items-center gap-2 flex-wrap og-tabular">
+              <span class="font-semibold">{{ inv.provider_name }}</span>
+              <span class="og-muted font-mono text-[11px]">{{ inv.period_start }} ~ {{ inv.period_end }}</span>
+              <span class="font-mono text-[11px]">网关 ¥{{ inv.gateway_cost_cny.toFixed(4) }} vs 官方 ¥{{ inv.official_cost_cny.toFixed(4) }}</span>
+              <span
+                :class="Math.abs(inv.diff_pct) <= 2 ? 'og-badge-success' : 'og-badge-warn'"
+                class="px-1.5 py-0.5 rounded font-mono text-[10px]"
+              >
+                差额 {{ inv.diff_cny >= 0 ? '+' : '' }}¥{{ inv.diff_cny.toFixed(4) }} ({{ inv.diff_pct }}%)
+              </span>
+            </div>
+            <div v-if="inv.note || inv.diagnosis" class="og-muted text-[11px] flex items-center gap-2 flex-wrap">
+              <span v-if="inv.note" class="og-surface border px-1.5 py-0 rounded text-[10px]">备注：{{ inv.note }}</span>
+              <span v-if="inv.diagnosis">{{ inv.diagnosis }}</span>
+            </div>
           </div>
           <button v-if="canManageApps" @click="removeInvoice(inv.id)" class="og-badge-danger px-2 py-0.5 rounded cursor-pointer shrink-0">删除</button>
         </div>
@@ -1229,7 +1792,7 @@ defineExpose({
         选择扣费应用和目标模型，在文本框中<strong>每行写一条 Prompt</strong>，点击「提交批量队列」即可后台并发执行；若勾选「仅低谷时段执行」，遇到高峰期会自动暂停等待低谷折扣时段再跑。完成后可点「下载 JSONL」。
       </div>
     </div>
-    <div v-if="allowBatches" class="og-surface border rounded-xl p-4 space-y-3">
+    <div v-if="allowBatches" ref="batchFormRef" class="og-surface border rounded-xl p-4 space-y-3">
       <div class="font-semibold">创建离线批量推理任务</div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-end">
         <div>
@@ -1282,57 +1845,189 @@ defineExpose({
       </div>
     </div>
 
-    <div class="space-y-2">
-      <div class="font-semibold">批量任务队列 ({{ batches.length }})</div>
+    <div class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold og-tabular">
+          批量任务队列 ({{ batchStatusFilter === 'all' ? batches.length : `${filteredBatches.length} / ${batches.length}` }})
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <div v-if="batches.length" class="inline-flex items-center gap-1 flex-wrap">
+            <button
+              v-for="st in [
+                { id: 'all' as const, label: `全部 (${batchStatusCounts.all})` },
+                { id: 'active' as const, label: `进行中 (${batchStatusCounts.active})` },
+                { id: 'completed' as const, label: `已完成 (${batchStatusCounts.completed})` },
+                { id: 'failed' as const, label: `失败·已取消 (${batchStatusCounts.failed})` },
+              ]"
+              :key="st.id"
+              type="button"
+              @click="batchStatusFilter = st.id"
+              :class="batchStatusFilter === st.id ? 'og-seg-active' : 'og-btn-ghost'"
+              class="px-2 py-0.5 rounded-md border text-[11px] cursor-pointer og-tabular"
+            >
+              {{ st.label }}
+            </button>
+          </div>
+          <label class="inline-flex items-center gap-1.5 og-muted text-[11px] cursor-pointer select-none">
+            <input v-model="batchAutoRefresh" type="checkbox" />
+            <span>自动刷新 (3s)</span>
+          </label>
+        </div>
+      </div>
       <div v-if="loadingTab && !batches.length" class="space-y-2">
         <div v-for="n in 2" :key="n" class="og-skeleton h-16 rounded-xl" />
       </div>
       <div v-else-if="!batches.length" class="og-surface border rounded-xl p-6 text-center og-muted">暂无离线批量任务。</div>
-      <div v-for="b in batches" :key="b.batch_id" class="og-card border rounded-xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-        <div class="space-y-1.5 min-w-0 flex-1">
-          <div class="flex items-center gap-2 flex-wrap">
-            <span
-              :class="b.status === 'completed' ? 'og-badge-success' : b.status === 'failed' || b.status === 'cancelled' ? 'og-badge-danger' : 'og-badge-warn'"
-              class="px-2 py-0.5 rounded font-medium text-[10px] inline-flex items-center gap-1"
+      <div v-else-if="!filteredBatches.length" class="og-surface border rounded-xl p-5 text-center og-muted space-y-2">
+        <div>当前状态筛选下暂无批量任务</div>
+        <button type="button" @click="batchStatusFilter = 'all'" class="og-btn-ghost border px-2.5 py-1 rounded-lg text-[11px] cursor-pointer">
+          显示全部
+        </button>
+      </div>
+      <div v-for="b in filteredBatches" :key="b.batch_id" class="og-card border rounded-xl px-4 py-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="space-y-1.5 min-w-0 flex-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span
+                :class="b.status === 'completed' ? 'og-badge-success' : b.status === 'failed' || b.status === 'cancelled' ? 'og-badge-danger' : 'og-badge-warn'"
+                class="px-2 py-0.5 rounded font-medium text-[10px] inline-flex items-center gap-1"
+              >
+                <span v-if="b.status === 'running'" class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                <span>{{ BATCH_STATUS_LABELS[b.status] || b.status }}</span>
+              </span>
+              <span class="font-semibold">{{ b.name }}</span>
+              <span class="og-muted font-mono">{{ b.batch_id }} · {{ b.model_name }}</span>
+              <span v-if="b.off_peak_only" class="og-badge-accent px-1.5 py-0.5 rounded text-[10px]">低谷折扣调度</span>
+            </div>
+            <div class="og-muted text-[11px] font-mono og-tabular">
+              进度：{{ b.completed_items }}/{{ b.total_items }} 成功（{{ b.failed_items }} 失败 · {{ batchProgressPct(b) }}%） · {{ b.total_tokens.toLocaleString() }} tok · ¥{{ b.total_cost_cny.toFixed(5) }}
+            </div>
+            <div class="og-surface-2 w-full max-w-md h-2 rounded-full overflow-hidden flex">
+              <div
+                class="h-full bg-emerald-500 transition-all duration-300"
+                :style="{ width: `${batchSuccessPct(b)}%` }"
+                :title="`成功 ${b.completed_items} 条`"
+              />
+              <div
+                class="h-full bg-rose-500 transition-all duration-300"
+                :style="{ width: `${batchFailedPct(b)}%` }"
+                :title="`失败 ${b.failed_items} 条`"
+              />
+            </div>
+            <div v-if="b.error_message" class="text-[11px]" style="color: var(--og-warn-text)">{{ b.error_message }}</div>
+          </div>
+          <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+            <button
+              v-if="b.status === 'completed' || b.status === 'failed' || b.status === 'cancelled' || (b.completed_items + b.failed_items) > 0"
+              type="button"
+              @click="togglePreviewBatchResults(b)"
+              :class="expandedBatchId === b.batch_id ? 'og-seg-active' : 'og-btn-ghost border'"
+              class="px-2.5 py-1 rounded-lg cursor-pointer"
             >
-              <span v-if="b.status === 'running'" class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-              <span>{{ BATCH_STATUS_LABELS[b.status] || b.status }}</span>
-            </span>
-            <span class="font-semibold">{{ b.name }}</span>
-            <span class="og-muted font-mono">{{ b.batch_id }} · {{ b.model_name }}</span>
-            <span v-if="b.off_peak_only" class="og-badge-accent px-1.5 py-0.5 rounded text-[10px]">低谷折扣调度</span>
+              {{ loadingBatchResultId === b.batch_id ? '加载中...' : expandedBatchId === b.batch_id ? '收起结果' : '预览结果' }}
+            </button>
+            <button
+              v-if="allowBatches"
+              type="button"
+              @click="reuseBatchConfig(b)"
+              class="og-btn-ghost border px-2.5 py-1 rounded-lg cursor-pointer"
+            >
+              复用配置新建
+            </button>
+            <button
+              v-if="b.status === 'completed' || ((b.status === 'failed' || b.status === 'cancelled') && (b.completed_items + b.failed_items) > 0)"
+              @click="downloadBatchJsonl(b.batch_id)"
+              class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer"
+            >
+              {{ b.status === 'completed' ? '下载 JSONL' : '下载已完成结果' }}
+            </button>
+            <button
+              v-if="allowBatches && (b.status === 'queued' || b.status === 'paused_peak')"
+              type="button"
+              :disabled="v2Busy !== null"
+              @click="runBatchNow(b.batch_id)"
+              class="og-badge-success px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
+            >
+              {{ v2Busy === `runBatch:${b.batch_id}` ? '执行中...' : '立即执行' }}
+            </button>
+            <button v-if="allowBatches && (b.status === 'queued' || b.status === 'running' || b.status === 'paused_peak')" @click="cancelBatch(b.batch_id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">取消</button>
+            <button v-if="allowBatches && (b.status === 'completed' || b.status === 'failed' || b.status === 'cancelled')" @click="removeBatch(b.batch_id)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">删除</button>
           </div>
-          <div class="og-muted text-[11px] font-mono">
-            进度：{{ b.completed_items }}/{{ b.total_items }} 成功（{{ b.failed_items }} 失败 · {{ batchProgressPct(b) }}%） · {{ b.total_tokens.toLocaleString() }} tok · ¥{{ b.total_cost_cny.toFixed(5) }}
-          </div>
-          <div class="og-surface w-full max-w-md h-1.5 rounded-full overflow-hidden">
-            <div
-              class="h-full rounded-full transition-all duration-300"
-              :class="b.status === 'failed' || b.status === 'cancelled' ? 'bg-rose-500' : b.status === 'completed' ? 'bg-emerald-500' : 'bg-indigo-500'"
-              :style="{ width: `${batchProgressPct(b)}%` }"
-            />
-          </div>
-          <div v-if="b.error_message" class="text-[11px]" style="color: var(--og-warn-text)">{{ b.error_message }}</div>
         </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button
-            v-if="b.status === 'completed' || ((b.status === 'failed' || b.status === 'cancelled') && (b.completed_items + b.failed_items) > 0)"
-            @click="downloadBatchJsonl(b.batch_id)"
-            class="og-badge-accent px-2.5 py-1 rounded-lg cursor-pointer"
-          >
-            {{ b.status === 'completed' ? '下载 JSONL' : '下载已完成结果' }}
-          </button>
-          <button
-            v-if="allowBatches && (b.status === 'queued' || b.status === 'paused_peak')"
-            type="button"
-            :disabled="v2Busy !== null"
-            @click="runBatchNow(b.batch_id)"
-            class="og-badge-success px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
-          >
-            {{ v2Busy === `runBatch:${b.batch_id}` ? '执行中...' : '立即执行' }}
-          </button>
-          <button v-if="allowBatches && (b.status === 'queued' || b.status === 'running' || b.status === 'paused_peak')" @click="cancelBatch(b.batch_id)" class="og-badge-danger px-2.5 py-1 rounded-lg cursor-pointer">取消</button>
-          <button v-if="allowBatches && (b.status === 'completed' || b.status === 'failed' || b.status === 'cancelled')" @click="removeBatch(b.batch_id)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">删除</button>
+
+        <!-- Inline Batch Results Preview Viewer (R3-UE-08) -->
+        <div v-if="expandedBatchId === b.batch_id" class="border-t og-border pt-2.5 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                @click="batchResultFilter = 'all'"
+                :class="batchResultFilter === 'all' ? 'og-seg-active' : 'og-btn-ghost'"
+                class="px-2 py-0.5 rounded-md border cursor-pointer og-tabular"
+              >
+                全部 ({{ batchAllResults(b.batch_id).length }})
+              </button>
+              <button
+                type="button"
+                @click="batchResultFilter = 'failed'"
+                :class="batchResultFilter === 'failed' ? 'og-seg-active' : 'og-btn-ghost'"
+                class="px-2 py-0.5 rounded-md border cursor-pointer og-tabular"
+              >
+                仅看失败 ({{ batchFailedResultsCount(b.batch_id) }})
+              </button>
+            </div>
+            <span v-if="batchFilteredTotalCount(b.batch_id) > 50" class="og-muted text-[10px]">
+              仅预览前 50 条（共 {{ batchFilteredTotalCount(b.batch_id) }} 条），完整内容请点击「下载 JSONL」
+            </span>
+          </div>
+          <div v-if="loadingBatchResultId === b.batch_id" class="og-skeleton h-16 rounded-lg" />
+          <div v-else-if="!batchPreviewRows(b.batch_id).length" class="og-surface border rounded-lg p-3 text-center og-muted text-[11px]">
+            {{ batchAllResults(b.batch_id).length ? '无失败条目' : '暂无可预览结果条目' }}
+          </div>
+          <div v-else class="max-h-72 overflow-y-auto space-y-1.5 pr-1">
+            <div
+              v-for="(item, rIdx) in batchPreviewRows(b.batch_id)"
+              :key="item.custom_id + '-' + rIdx"
+              class="og-surface border rounded-lg px-3 py-2 space-y-1 text-[11px]"
+            >
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-1.5 font-mono">
+                  <span class="font-semibold">{{ item.custom_id }}</span>
+                  <span
+                    :class="item.status === 'ok' ? 'og-badge-success' : item.status === 'cancelled' ? 'og-surface border og-muted' : 'og-badge-danger'"
+                    class="px-1.5 py-0 rounded text-[10px]"
+                  >
+                    {{ item.status === 'ok' ? '成功' : item.status === 'cancelled' ? '已取消' : '失败' }}
+                  </span>
+                  <span v-if="item.cost_cny !== undefined" class="og-muted text-[10px] og-tabular">
+                    ¥{{ Number(item.cost_cny).toFixed(6) }}
+                  </span>
+                  <span v-if="item.prompt_tokens || item.completion_tokens" class="og-muted text-[10px] og-tabular">
+                    {{ (item.prompt_tokens || 0) + (item.completion_tokens || 0) }} tok
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  @click="copyResultText(item.status === 'ok' ? (item.content || '') : (item.error || item.status), item.custom_id)"
+                  class="og-action-link text-[10px] og-muted"
+                >
+                  复制{{ item.status === 'ok' ? '回复' : '错误' }}
+                </button>
+              </div>
+              <div
+                v-if="item.status === 'ok'"
+                class="og-code border rounded px-2 py-1.5 font-mono text-[10px] whitespace-pre-wrap break-all max-h-24 overflow-y-auto"
+              >
+                {{ item.content || '（空回复）' }}
+              </div>
+              <div
+                v-else
+                class="og-badge-danger rounded px-2 py-1 font-mono text-[10px] break-all"
+              >
+                {{ item.error || '任务条目未完成或已取消' }}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1395,66 +2090,113 @@ defineExpose({
         <div v-for="n in 2" :key="n" class="og-skeleton h-14 rounded-xl" />
       </div>
       <div v-else-if="!snapshots.length" class="og-muted py-2">暂无版本快照。修改路由规则或点击「立即打快照」即可自动留存版本。</div>
-      <div
-        v-for="s in snapshots"
-        :key="s.id"
-        :class="activeDiff?.snapshotId === s.id ? 'og-card-selected' : ''"
-        class="og-card border rounded-xl px-4 py-2.5 space-y-2.5"
-      >
-        <div class="flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <span class="og-badge-accent px-2 py-0.5 rounded font-mono font-semibold">{{ s.version_tag }}</span>
-            <span class="font-semibold ml-2">{{ s.change_summary }}</span>
-            <div class="og-muted text-[11px] mt-0.5">
-              操作人：{{ s.actor_username }} · 插件 {{ s.plugin_count }} / 规则 {{ s.rule_count }} / 模板 {{ s.prompt_count }} · {{ formatTime(s.created_at) }}
-            </div>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <button v-if="allowDiffSnapshots" type="button" @click="viewDiff(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
-              {{ activeDiff?.snapshotId === s.id ? '收起 Diff' : '对比 Diff' }}
-            </button>
-            <button
-              v-if="allowRollbackSnapshots"
-              type="button"
-              :disabled="v2Busy !== null"
-              @click="rollbackSnap(s)"
-              class="og-badge-warn px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
-            >
-              {{ v2Busy === `rollback:${s.id}` ? '回滚中...' : '一键回滚' }}
-            </button>
-          </div>
-        </div>
-        <div v-if="activeDiff && activeDiff.snapshotId === s.id" class="og-surface border rounded-xl p-3 space-y-2">
-          <div class="flex items-center justify-between">
-            <span class="font-semibold">与快照 {{ activeDiff.version }} 的实时差异：共 {{ activeDiff.changed_count }} 处变更</span>
-            <button type="button" @click="activeDiff = null" class="og-btn-ghost px-2 py-0.5 rounded border cursor-pointer">收起</button>
-          </div>
-          <div v-if="!activeDiff.changed_count" class="og-muted">当前线上配置与该快照完全一致。</div>
-          <div v-for="(c, idx) in activeDiff.changes" :key="idx" class="og-card border rounded-lg p-2.5 space-y-1.5">
-            <div class="flex items-center gap-2 font-mono text-[11px]">
-              <span
-                :class="
-                  diffChangeKind(c) === 'added'
-                    ? 'og-badge-success'
-                    : diffChangeKind(c) === 'removed'
-                      ? 'og-badge-danger'
-                      : 'og-badge-warn'
-                "
-                class="px-1.5 py-0.5 rounded text-[10px]"
-              >
-                {{ diffChangeKind(c) === 'added' ? '线上新增' : diffChangeKind(c) === 'removed' ? '快照独有' : '配置变更' }}
-              </span>
-              <span class="og-muted">[{{ c.section }}]</span>
-              <span class="font-semibold">{{ c.name }}</span>
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px]">
-              <div>
-                <div class="og-muted mb-0.5">快照版本 (回滚后将恢复为)</div>
-                <pre class="og-code border rounded p-2 font-mono overflow-x-auto max-h-36">{{ formatDiffVal(c.snapshot) }}</pre>
+      <div v-else class="relative pl-5 space-y-3">
+        <div class="absolute left-[7px] top-4 bottom-4 w-px bg-[var(--og-border-strong)]" aria-hidden="true" />
+        <div
+          v-for="(s, sIdx) in snapshots"
+          :key="s.id"
+          :class="activeDiff?.snapshotId === s.id ? 'og-card-selected' : ''"
+          class="relative og-card border rounded-xl px-4 py-3 space-y-3"
+        >
+          <span
+            class="absolute -left-[18px] top-4 w-2.5 h-2.5 rounded-full ring-2 ring-[var(--og-surface)]"
+            :class="sIdx === 0 || activeDiff?.snapshotId === s.id ? 'bg-[var(--og-accent)]' : 'bg-[var(--og-border-strong)]'"
+            aria-hidden="true"
+          />
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="og-badge-accent px-2 py-0.5 rounded font-mono font-semibold">{{ s.version_tag }}</span>
+                <span v-if="sIdx === 0" class="og-badge-success px-1.5 py-0.5 rounded text-[10px] font-medium">最新</span>
+                <span class="font-semibold">{{ s.change_summary }}</span>
               </div>
-              <div>
-                <div class="og-muted mb-0.5">当前线上版本</div>
-                <pre class="og-code border rounded p-2 font-mono overflow-x-auto max-h-36">{{ formatDiffVal(c.current) }}</pre>
+              <div class="og-muted text-[11px] mt-0.5 og-tabular">
+                操作人：{{ s.actor_username }} · 插件 {{ s.plugin_count }} / 规则 {{ s.rule_count }} / 模板 {{ s.prompt_count }} · {{ formatTime(s.created_at) }}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button v-if="allowDiffSnapshots" type="button" @click="viewDiff(s)" class="og-btn-ghost px-2.5 py-1 rounded-lg border cursor-pointer">
+                {{ activeDiff?.snapshotId === s.id ? '收起 Diff' : '对比 Diff' }}
+              </button>
+              <button
+                v-if="allowRollbackSnapshots"
+                type="button"
+                :disabled="v2Busy !== null"
+                @click="rollbackSnap(s)"
+                class="og-badge-warn px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {{
+                  v2Busy === `rollbackCheck:${s.id}`
+                    ? '检查差异...'
+                    : v2Busy === `rollback:${s.id}`
+                      ? '回滚中...'
+                      : '一键回滚'
+                }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Flattened Diff Viewer with Section Tabs & Color-Coded Left Borders (R3-UI-07 + R3-UE-09) -->
+          <div v-if="activeDiff && activeDiff.snapshotId === s.id" class="border-t og-border pt-3 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-[11px]">与快照 {{ activeDiff.version }} 的实时差异：共 {{ activeDiff.changed_count }} 处变更</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <template v-if="activeDiff.changed_count > 0">
+                  <button
+                    v-for="tabSec in [
+                      { id: 'all' as const, label: `全部 (${diffSectionCounts.all})` },
+                      { id: 'plugin' as const, label: `插件 (${diffSectionCounts.plugin})` },
+                      { id: 'routing_rule' as const, label: `路由 (${diffSectionCounts.routing_rule})` },
+                      { id: 'prompt' as const, label: `模板 (${diffSectionCounts.prompt})` },
+                    ]"
+                    :key="tabSec.id"
+                    type="button"
+                    @click="diffSectionFilter = tabSec.id"
+                    :class="diffSectionFilter === tabSec.id ? 'og-seg-active' : 'og-btn-ghost'"
+                    class="px-2 py-0.5 rounded-md border text-[10px] cursor-pointer og-tabular"
+                  >
+                    {{ tabSec.label }}
+                  </button>
+                </template>
+                <button type="button" @click="activeDiff = null" class="og-btn-ghost px-2 py-0.5 rounded border text-[10px] cursor-pointer">收起</button>
+              </div>
+            </div>
+            <div v-if="!activeDiff.changed_count" class="og-muted text-[11px]">当前线上配置与该快照完全一致。</div>
+            <div v-else-if="!filteredDiffChanges.length" class="og-muted text-[11px]">该分类下无差异项。</div>
+            <div v-else class="divide-y og-border">
+              <div v-for="(c, idx) in filteredDiffChanges" :key="idx" class="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                <div class="flex items-center gap-2 font-mono text-[11px] flex-wrap">
+                  <span
+                    :class="
+                      diffChangeKind(c) === 'added'
+                        ? 'og-badge-success'
+                        : diffChangeKind(c) === 'removed'
+                          ? 'og-badge-danger'
+                          : 'og-badge-warn'
+                    "
+                    class="px-1.5 py-0.5 rounded text-[10px]"
+                  >
+                    {{ diffChangeKind(c) === 'added' ? '线上新增' : diffChangeKind(c) === 'removed' ? '快照独有' : '配置变更' }}
+                  </span>
+                  <span class="og-surface border px-1.5 py-0 rounded text-[10px] og-muted">{{ diffSectionLabel(c.section) }}</span>
+                  <span class="font-semibold">{{ c.name }}</span>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[10px]">
+                  <div class="space-y-1">
+                    <div class="font-medium" style="color: var(--og-accent-text)">快照版本（回滚后将恢复为）</div>
+                    <pre
+                      class="og-code border rounded-lg p-2 font-mono overflow-x-auto max-h-36"
+                      style="border-left: 3px solid var(--og-accent)"
+                    >{{ formatDiffVal(c.snapshot) }}</pre>
+                  </div>
+                  <div class="space-y-1">
+                    <div class="font-medium" style="color: var(--og-warn-text)">当前线上版本</div>
+                    <pre
+                      class="og-code border rounded-lg p-2 font-mono overflow-x-auto max-h-36"
+                      style="border-left: 3px solid var(--og-warn-text)"
+                    >{{ formatDiffVal(c.current) }}</pre>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
