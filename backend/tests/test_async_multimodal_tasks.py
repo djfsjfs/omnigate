@@ -635,3 +635,49 @@ def test_admin_async_protocols_simulate_tasks_reconcile_cancel_and_ttl_expiry(cl
     # Cleanup
     assert client.delete(f"/api/models/{m['id']}").status_code == 200
     assert client.delete(f"/api/keys/{vk['id']}").status_code == 200
+
+
+def test_async_task_self_links_and_models_discovery_metadata(client: TestClient):
+    mock_pid = _get_mock_provider_id(client)
+    ts = int(time.time() * 1000)
+    m = _create_async_video_model(client, mock_pid, f"vidu-discover-{ts}")
+    vk = _create_app_key(client, f"app-discover-{ts}", budget_cny=50.0)
+
+    # 1. GET /v1/models advertises execution_mode + endpoints for external callers
+    models_res = client.get("/v1/models", headers={"Authorization": f"Bearer {vk['plain_key']}"})
+    assert models_res.status_code == 200, models_res.text
+    found = next((x for x in models_res.json()["data"] if x["id"] == m["model_name"]), None)
+    assert found is not None
+    assert found["execution_mode"] == "async"
+    assert found["endpoints"] == {
+        "submit": "/v1/videos/generations",
+        "poll": "/v1/videos/generations/{task_id}",
+        "cancel": "/v1/videos/generations/{task_id}",
+    }
+
+    # 2. POST /v1/videos/generations returns 202 with poll_url, cancel_url, Location & Retry-After
+    sub_res = client.post(
+        "/v1/videos/generations",
+        headers={"Authorization": f"Bearer {vk['plain_key']}"},
+        json={"model": m["model_name"], "prompt": "self-link check", "resolution": "720p", "duration": 5},
+    )
+    assert sub_res.status_code == 202, sub_res.text
+    sub_json = sub_res.json()
+    tid = sub_json["task_id"]
+    expected_url = f"/v1/videos/generations/{tid}"
+    assert sub_json["poll_url"] == expected_url
+    assert sub_json["cancel_url"] == expected_url
+    assert sub_res.headers.get("Location") == expected_url
+    assert sub_res.headers.get("X-OmniGate-Poll-Url") == expected_url
+    assert sub_res.headers.get("X-OmniGate-Cancel-Url") == expected_url
+    assert int(sub_res.headers.get("Retry-After") or "0") >= 1
+
+    # 3. Caller can directly GET resp["poll_url"] without manually assembling path
+    poll_res = client.get(sub_json["poll_url"], headers={"Authorization": f"Bearer {vk['plain_key']}"})
+    assert poll_res.status_code == 200, poll_res.text
+    assert poll_res.json()["status"] == "succeeded"
+    assert poll_res.json()["poll_url"] == expected_url
+
+    # Cleanup
+    assert client.delete(f"/api/models/{m['id']}").status_code == 200
+    assert client.delete(f"/api/keys/{vk['id']}").status_code == 200

@@ -163,6 +163,15 @@ def _extract_exec_cfg_from_task(task: GatewayTask) -> dict[str, Any]:
     return merge_preset_execution_config({"execution_mode": "async"})
 
 
+def _task_self_links(task: GatewayTask) -> tuple[str, str]:
+    cap = (task.capability or "videos").strip().lower()
+    if cap == "videos":
+        base = f"/v1/videos/generations/{task.task_id}"
+    else:
+        base = f"/v1/tasks/{task.task_id}"
+    return base, base
+
+
 def format_gateway_task_response(
     task: GatewayTask,
     *,
@@ -187,6 +196,7 @@ def format_gateway_task_response(
         usage = dict(result_payload["usage"])
     if extracted.get("video_tokens") is not None and "video_tokens" not in usage:
         usage["video_tokens"] = extracted["video_tokens"]
+    poll_url, cancel_url = _task_self_links(task)
 
     return {
         "id": task.task_id,
@@ -198,6 +208,8 @@ def format_gateway_task_response(
         "status": task.status,
         "upstream_status": task.upstream_status,
         "progress": int(task.progress or 0),
+        "poll_url": poll_url,
+        "cancel_url": cancel_url,
         "billing_status": task.billing_status,
         "reserved_cny": round(float(task.reserved_cny or 0.0), 6),
         "final_cost_cny": round(float(task.final_cost_cny or 0.0), 6),
@@ -902,7 +914,10 @@ async def submit_async_video_task(
                 latest = (
                     await final_db.execute(select(GatewayTask).where(GatewayTask.task_id == task_id))
                 ).scalar_one_or_none()
-                out_payload = format_gateway_task_response(latest or gw_task, exec_cfg=exec_cfg)
+                target_task = latest or gw_task
+                out_payload = format_gateway_task_response(target_task, exec_cfg=exec_cfg)
+            self_poll_url, self_cancel_url = _task_self_links(gw_task)
+            retry_after_sec = str(max(1, int(exec_cfg.get("poll_interval_sec", 3) or 3)))
             return (
                 202,
                 out_payload,
@@ -910,14 +925,27 @@ async def submit_async_video_task(
                     "X-OmniGate-Request-Id": request_id,
                     "X-OmniGate-Task-Id": task_id,
                     "X-OmniGate-Fallback-Async": "true",
+                    "Location": self_poll_url,
+                    "Retry-After": retry_after_sec,
+                    "X-OmniGate-Poll-Url": self_poll_url,
+                    "X-OmniGate-Cancel-Url": self_cancel_url,
                 },
             )
 
         out_payload = format_gateway_task_response(gw_task, exec_cfg=exec_cfg)
+        self_poll_url, self_cancel_url = _task_self_links(gw_task)
+        retry_after_sec = str(max(1, int(exec_cfg.get("poll_interval_sec", 3) or 3)))
         return (
             202,
             out_payload,
-            {"X-OmniGate-Request-Id": request_id, "X-OmniGate-Task-Id": task_id},
+            {
+                "X-OmniGate-Request-Id": request_id,
+                "X-OmniGate-Task-Id": task_id,
+                "Location": self_poll_url,
+                "Retry-After": retry_after_sec,
+                "X-OmniGate-Poll-Url": self_poll_url,
+                "X-OmniGate-Cancel-Url": self_cancel_url,
+            },
         )
 
     raise last_err or UpstreamError(502, "所有上游异步视频生成渠道均失败", "gateway")
